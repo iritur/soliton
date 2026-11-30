@@ -1,0 +1,14 @@
+[package]
+name = "sol-driver-virtio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "virtio transport and devices: block, network, GPU, input, console, RNG."
+
+[dependencies]
+sol-runtime = { path = "../../runtime" }
+sol-component = { path = "../../component" }
+
+[lints]
+workspace = true

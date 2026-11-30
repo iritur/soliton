@@ -1,0 +1,22 @@
+[package]
+name = "sol-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Application runtime: window and event loop, theming, localisation, accessibility."
+
+[dependencies]
+sol-widgets = { path = "../widgets" }
+sol-render = { path = "../render" }
+sol-text = { path = "../text" }
+sol-layout = { path = "../layout" }
+
+[target.'cfg(target_os = "soliton")'.dependencies]
+sol-runtime = { path = "../../system/runtime" }
+
+# Planned for M3: winit, wgpu (or softbuffer), accesskit, icu, fluent.
+# On a Linux host this crate uses the host back end; on Soliton the runtime above.
+
+[lints]
+workspace = true

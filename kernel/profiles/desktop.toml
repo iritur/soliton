@@ -1,0 +1,18 @@
+# The kernel a desktop ships with.
+# Every profile is built and booted by CI on every change (R-MOD-1).
+
+[profile]
+name = "desktop"
+scheduler = "eevdf"
+frames = "buddy-percpu"
+iommu = "required"          # fail closed where the hardware has an IOMMU (R-SEC-2)
+smp = { max_cpus = 256 }
+huge_pages = ["2M", "1G"]
+
+[features]
+pager = true
+rings = true
+intel_vtd = true
+amd_vi = true
+debug-tracing = false
+fault-injection = false

@@ -1,0 +1,15 @@
+[package]
+name = "soliton-shell"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "The shell: panel, dock, launcher, notifications, lock screen."
+
+[dependencies]
+sol-app = { path = "../app" }
+sol-compositor = { path = "../compositor" }
+sol-runtime = { path = "../../system/runtime" }
+
+[lints]
+workspace = true

@@ -1,0 +1,29 @@
+# Illustrative component manifest. The schema is fixed by the component SDK in M1;
+# until then these fields are provisional (docs/plan/17-architecture.md, §4).
+# A tool compiles this file into a fixed-layout record; the component's identity
+# is the hash of that record plus its image.
+
+[component]
+name = "driver-virtio"
+version = "0.0.0"
+program = "sol-driver-virtio"
+isolation = "isolated"            # frame | fused | isolated | sandboxed — declared, never inferred
+
+[bind]                            # the devices this driver declares it binds
+pci = [{ vendor = 0x1af4, class = 0xff00 }]
+
+[provides]
+endpoints = ["block", "net", "display", "input", "console", "rng"]
+
+[needs]
+resources = ["pci-device", "interrupt", "iommu-domain"]
+
+[restart]
+policy = "on_fault"               # never | on_fault | always
+backoff_ms = 10
+max_restarts = 5
+budget_window_ms = 60000
+
+[quota]
+memory_bytes = 67_108_864
+threads = 8

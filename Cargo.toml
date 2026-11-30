@@ -1,0 +1,72 @@
+# Soliton — one workspace, six top-level directories.
+#
+# Rules that live here and nowhere else:
+#   * `unsafe` is forbidden workspace-wide; only the kernel crates that opt
+#     back in below may use it (docs/plan/18-decisions.md, ADR-001).
+#   * a crate belongs to exactly one group and depends only downward:
+#     kernel → system → ui → apps. Tools stand apart and depend on nothing.
+#   * nothing is published: these crates are an operating system, not a
+#     library set.
+
+[workspace]
+resolver = "3"
+members = [
+  # the frame — the only code permitted to use `unsafe`
+  "kernel/abi",
+  "kernel/arch",
+  "kernel/core",
+  "kernel/sched",
+  "kernel/mem",
+
+  # the user-space half of the kernel interface, the component SDK and the heap
+  "system/runtime",
+  "system/component",
+  "system/heap",
+
+  # drivers: one crate and one manifest each
+  "system/drivers/bus-pci",
+  "system/drivers/virtio",
+  "system/drivers/nvme",
+  "system/drivers/xhci",
+  "system/drivers/display-intel",
+
+  # services (the graphics service lives in `ui/compositor`, because it depends on the UI layer)
+  "system/services/boot",
+  "system/services/devmgr",
+  "system/services/storage",
+  "system/services/net",
+  "system/services/pkg",
+
+  # the UI framework, the compositor library and the shell
+  "ui/render",
+  "ui/text",
+  "ui/layout",
+  "ui/widgets",
+  "ui/app",
+  "ui/compositor",
+  "ui/shell",
+
+  # applications
+  "apps/terminal",
+  "apps/files",
+  "apps/editor",
+
+  # developer tooling
+  "tools/xtask",
+  "tools/sim",
+  "tools/bench",
+]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"
+missing_safety_doc = "deny"

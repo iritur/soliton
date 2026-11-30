@@ -1,0 +1,12 @@
+[package]
+name = "sol-text"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Text: shaping and layout through Parley, font fallback, caches, input-method state."
+
+# Planned for M3: parley, fontique, swash, skrifa, icu (bidi and line breaking).
+
+[lints]
+workspace = true

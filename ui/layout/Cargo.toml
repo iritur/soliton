@@ -1,0 +1,12 @@
+[package]
+name = "sol-layout"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Layout: flexbox and grid through Taffy, with incremental relayout."
+
+# Planned for M3: taffy.
+
+[lints]
+workspace = true

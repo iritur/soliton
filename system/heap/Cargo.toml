@@ -1,0 +1,13 @@
+[package]
+name = "sol-heap"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "The user-space heap: per-thread heaps of 64 KiB slabs carved from 2 MiB chunks."
+
+[lints]
+workspace = true
+
+# No dependency on Soliton: the heap runs on a Linux host for its benchmarks, and on Soliton
+# it asks the kernel for 2 MiB-aligned chunks through a thin trait.

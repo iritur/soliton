@@ -1,0 +1,10 @@
+[package]
+name = "sol-abi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Wire types and the syscall definition shared by the kernel and every component."
+
+[lints]
+workspace = true

@@ -1,0 +1,20 @@
+# The smallest kernel that boots: one CPU, no pager, no debug features.
+# Every profile is built and booted by CI on every change (R-MOD-1).
+# `cargo xtask profile <name>` turns a profile into Cargo features and refuses
+# an inconsistent set with the conflict named.
+
+[profile]
+name = "minimal"
+scheduler = "eevdf"
+frames = "buddy-percpu"
+iommu = "optional"          # required | optional | off
+smp = { max_cpus = 1 }
+huge_pages = []
+
+[features]
+pager = false
+rings = true
+intel_vtd = false
+amd_vi = false
+debug-tracing = false
+fault-injection = false

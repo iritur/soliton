@@ -1,0 +1,13 @@
+[package]
+name = "sol-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "The command-stream trait and its back ends: vello_cpu, Vello on wgpu, glyph atlas, damage."
+
+# Planned for M3, versions fixed by measurement at M0: vello, vello_cpu, wgpu.
+# The command stream is the seam: a back end can be replaced without touching a widget.
+
+[lints]
+workspace = true

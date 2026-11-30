@@ -1,0 +1,17 @@
+# The desktop kernel with every instrument on: slower, and honest about it.
+
+[profile]
+name = "debug"
+scheduler = "eevdf"
+frames = "buddy-percpu"
+iommu = "required"
+smp = { max_cpus = 256 }
+huge_pages = ["2M", "1G"]
+
+[features]
+pager = true
+rings = true
+intel_vtd = true
+amd_vi = true
+debug-tracing = true
+fault-injection = true

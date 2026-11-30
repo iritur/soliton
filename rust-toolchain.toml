@@ -1,0 +1,6 @@
+# Pinned so that a toolchain bump is a change of its own (docs/plan/18-decisions.md, ADR-006).
+# `rust-src` is needed only by `cargo xtask`, for `-Zbuild-std`.
+
+[toolchain]
+channel = "1.100.1"
+components = ["rust-src"]

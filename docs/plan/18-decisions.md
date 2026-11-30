@@ -1,0 +1,506 @@
+# 18 — Decision records
+
+| | |
+|---|---|
+| Status | v1 (2026-11-30). Each record is *accepted*; where a record depends on a measurement, the dependency is written into its reversal condition |
+| Form | context → options with scores → decision → consequences → **what would reverse this** (the section that matters, after F's RFCs, study `06` P05) |
+| Scoring | 1–5 on the criteria of `docs/research/00-methodology.md` §5: C1 correctness & safety ×0.20, C2 delivery velocity ×0.15, C3 reuse & licence ×0.10, C4 performance ×0.25, C5 future-proofness ×0.15, C6 delivery risk ×0.10, C7 operability ×0.05. An option scoring 1 on C1 or C6 cannot win on the total. |
+
+Every score cites the study that justifies it. Scores are engineering judgements over
+evidence, not measurements; the measurements that would make them firmer are listed in
+`21-roadmap.md`.
+
+---
+
+## ADR-001 — Kernel structure: a small capability kernel with components whose isolation is a declared profile
+
+**Context.** Four structures exist among the projects studied: everything in one address space
+with the compiler as the boundary (Theseus, F); a monolith whose components are isolated by
+`#![deny(unsafe_code)]` (Asterinas, edos); a microkernel with every service a separate process
+(Redox); and Zircon's capability kernel with drivers in user-space hosts. The evidence against
+the first two is that a single logic bug halts the machine — Asterinas ships
+`PANIC_ON_OOPS = true` and Theseus has one privilege level (`01`, `04`). The evidence against
+the third, taken to the extreme, is cost: NOVA was dropped as Sculpt OS's default kernel over
+scheduling and kernel-memory deficiencies (`11`), and Redox carries a lattice of locks with
+deadlock fixes in 2026 (`07`). The evidence for the fourth is that it is the only structure
+deployed at product scale.
+
+| Option | C1 | C2 | C3 | C4 | C5 | C6 | C7 | Weighted |
+|--------|----|----|----|----|----|----|----|----------|
+| A. Single address space, language boundary (F bet 01, Theseus) | 3 | 4 | 3 | 4 | 2 | 3 | 3 | 3.25 |
+| B. Monolith with components inside the kernel (Asterinas, edos) | 3 | 4 | 4 | 3 | 3 | 3 | 3 | 3.25 |
+| C. Pure microkernel, every service separate | 5 | 2 | 3 | 2 | 4 | 3 | 3 | 3.15 |
+| **D. Capability kernel + components with isolation profiles + rings** | 4 | 4 | 4 | 4 | 5 | 4 | 4 | **4.15** |
+
+**Decision.** D. The kernel contains scheduling, address spaces, capabilities, IPC, interrupts,
+DMA and nothing else (`17-architecture.md` §3.1). Every other part is a component with a
+declared isolation profile — `frame`, `fused`, `isolated` or `sandboxed` — so that the same
+component can be measured alone and fused (§4.2).
+
+**Consequences.** The kernel stays small enough to gate its size and its `unsafe` share. The
+price is that the team must design component protocols before the first driver, and that two
+configurations (fused and isolated) must be tested for each component. It gains: a driver crash
+is a restart; untrusted applications and WebAssembly have a real boundary; and performance is
+a measured decision per path rather than an architectural bet.
+
+**What would reverse this.** If, at the end of M3, the storage or the network path cannot
+reach 90 % of Linux on the reference machine even with its components fused into one domain,
+that path moves into the kernel as a *profile* option, recorded as a deviation with its own
+reversal condition. A reversal of the whole decision would require the capability model to
+prove unable to express a device class that bare metal needs.
+
+---
+
+## ADR-002 — Modularity: build-time kernel profiles, a runtime component manager, versioned interfaces — and no code loaded into the running kernel
+
+**Context.** The owner requires that parts be switchable on and off and extendable, with
+drivers and UI modules first, and asked for the question of loadable kernel code to be decided
+from the research. Three precedents exist. Linux-style loadable modules need a frozen
+kernel-internal ABI. Theseus swaps crates in place by copying `.data`/`.bss` and rewriting
+dependents' relocations; the study found it pinned to `nightly-2023-10-27`, documented
+"correctness not guaranteed", and untested for years, and its verification found that the
+fault-triggered path rewrites every task's stack at unsafe constant offsets (`04`,
+verification T6). Asterinas refuses modules
+outright (`01`). Redox configures its kernel with Cargo features; F composes the system from
+compiled manifests and changes the kernel only by a generation swap (`06`, `07`). DragonOS
+has no loadable modules either (`init_module` is a stub), gates its one crate with 12 Cargo
+features, and started and abandoned a Kconfig-like scheme whose code is still in the tree
+(`05`).
+
+| Option | C1 | C2 | C3 | C4 | C5 | C6 | C7 | Weighted |
+|--------|----|----|----|----|----|----|----|----------|
+| **A. Profiles + components + versioned interfaces** | 5 | 4 | 4 | 5 | 5 | 4 | 4 | **4.60** |
+| B. A, plus loadable kernel modules | 2 | 2 | 2 | 3 | 3 | 2 | 2 | 2.40 |
+| C. A, plus in-place crate swapping | 2 | 1 | 1 | 4 | 2 | 1 | 1 | 2.10 |
+
+**Decision.** A, on three levels:
+
+1. **Kernel profile (build time).** One declarative file per profile selects each kernel
+   subsystem's implementation and switches features; the validator refuses an inconsistent set
+   (R-MOD-1). `minimal`, `desktop` and `debug` are built and booted in CI on every change.
+2. **Component manager (runtime).** Drivers, services and shell modules are components with
+   manifests: enabled, disabled, restarted, reconfigured or added at runtime, without
+   rebuilding the kernel (R-MOD-2).
+3. **Versioned interfaces.** Every boundary is an interface with a floor, a ceiling and
+   features; components are bound only if they negotiate (R-MOD-3, R-MOD-4).
+
+**Consequences.** The kernel's internal interfaces never have to be stable, which is what
+keeps the kernel refactorable by agents — the opposite of DragonOS, where one crate holds
+the whole kernel, `force_mut()` appears at 155 call sites, and `lib.rs` calls the type graph
+"one strongly-connected component" (`05`).
+Switching a kernel *profile* needs a reboot — warm reboot is a later work item, not an
+assumption. An in-tree extension never edits another crate; a CI job proves it. A profile
+mechanism rots unless every profile is exercised by every build (DragonOS's lesson), which is
+why R-MOD-1 makes the three profiles a CI gate rather than a convenience.
+
+**What would reverse this.** A driver demonstrated to need execution inside the kernel to
+meet a hard real-time bound that a fused domain cannot meet — the remedy is a new fused
+domain, not a module loader. Nothing found in the studies approaches that need.
+
+---
+
+## ADR-003 — Native interface: an object-capability ABI defined once and generated everywhere, with rights as per-type method masks
+
+**Context.** Zircon's documentation still marks the generic `READ`/`WRITE` rights "to be
+removed" while every object type carries a `ZX_DEFAULT_<TYPE>_RIGHTS` mask and rights can
+only be reduced at duplication (`11`, verification R1). Zircon declares syscalls in
+IDL with handle ownership in the signature; seL4 generates headers from XML. Redox routes
+`openat` to whichever scheme owns the descriptor and resolves no names in the kernel. F's
+capabilities derive and revoke over a tree in which a copy is a child (`06`).
+
+| Option | C1 | C2 | C3 | C4 | C5 | C6 | C7 | Weighted |
+|--------|----|----|----|----|----|----|----|----------|
+| A. POSIX-shaped syscalls in the kernel | 3 | 3 | 4 | 3 | 3 | 3 | 3 | 3.10 |
+| **B. Object-capability ABI, generated from one definition** | 5 | 3 | 3 | 4 | 5 | 4 | 4 | **4.10** |
+| C. Rings as the only interface, eight door calls (F) | 4 | 2 | 3 | 5 | 4 | 3 | 3 | 3.70 |
+
+**Decision.** B, with rings as the hot-path complement (ADR-004). About 25 object types and
+60–70 operations, declared once in `abi`; dispatcher, wrappers, handle ownership and the
+reference table are generated from that declaration. No POSIX in the kernel: no global names,
+no fork semantics, no integer signals, no `ioctl`.
+
+**Consequences.** The ABI is explicit and auditable, and POSIX becomes a library (ADR-005).
+The cost is a slightly larger kernel surface than Redox's 23 syscalls, paid back by not
+having to encode object semantics through file operations.
+
+**What would reverse this.** Nothing short of abandoning capability security; the ABI is
+versioned by negotiation (F A19).
+
+---
+
+## ADR-004 — Hot paths use single-producer single-consumer rings with registered buffers; control uses messages
+
+**Context.** F implemented and hardened a ring protocol (no lock in shared memory, copy-out
+before validation, an epoch in the header, `NEED_WAKEUP` suppression, Release/Acquire with a
+`SeqCst` fence) but never measured it (`06`). io_uring's gains are real where they are
+measured and not automatic everywhere; container runtimes disable it over its attack surface
+(`11`, `12`). Asterinas pays 1.4–1.7× per syscall and loses every data path (`01`).
+
+**Decision.** F's ring rules are adopted as specified in `17-architecture.md` §3.4, with one
+addition drawn from io_uring's history: **a ring operates only on handles its owner already
+holds** — it is a transport, never a second namespace. Above it, an ordinary blocking and
+asynchronous API.
+
+**Consequences.** A steady-state frame, packet or block request crosses no boundary and copies
+no bulk data (invariant I1). The rings need a weak-memory model check from the start, because
+F's own litmus suite failed to catch the relaxed ordering it guards (`06`, A04).
+
+**What would reverse this.** A ring path that measures worse than the message path on a
+reference workload keeps both and defaults to the better one; the protocol itself is reversed
+only by a defect the model check cannot reproduce.
+
+---
+
+## ADR-005 — Platform: a Rust `std` target on the Redox template, `relibc` as the POSIX layer, a dynamic linker, and no Linux ABI in the kernel
+
+**Context.** Everything in the Rust GUI ecosystem presumes a Unix-shaped `std` (`09`).
+`std` is the highest-leverage reuse decision: Redox reached Tier 2 with about 35 `cfg` sites
+on the shared Unix layer; edos's own port is a fork of 63 files with about 2,850 added lines
+(`03`, verification E9); Hermit's own layer is ~230 lines but cannot mix C and Rust (`08`).
+`relibc` — MIT, 73k lines of Rust — already runs GCC 13 natively (GCC builds on Redox), CPython,
+nginx, OpenSSH and Git, and has a dynamic linker, `dlopen`, descriptor passing, epoll and shared
+memory (`07`, verification L2–L3). Self-hosting the Rust toolchain requires a C and C++ platform because LLVM is C++
+(R-APP-3). Starnix shows a Linux ABI needs nothing from the kernel (`11`). DragonOS spent
+about two years on its own C library before deleting it and using the distribution's (`05`):
+Soliton ports an existing one and never writes a libc.
+
+| Option | C1 | C2 | C3 | C4 | C5 | C6 | C7 | Weighted |
+|--------|----|----|----|----|----|----|----|----------|
+| **A. `std` via the Unix layer + `relibc`** | 4 | 4 | 5 | 3 | 4 | 4 | 4 | **3.85** |
+| B. `std` via the Unix layer + a C library port (musl) | 3 | 2 | 4 | 4 | 4 | 3 | 3 | 3.35 |
+| C. Native `std` layer, no libc (Hermit) | 5 | 3 | 2 | 4 | 2 | 4 | 4 | 3.55 * |
+| D. Linux ABI in the kernel (Asterinas) | 3 | 2 | 3 | 3 | 3 | 3 | 3 | 2.85 |
+
+**Decision.** A. Target `x86_64-unknown-soliton`; `relibc` with a Soliton back end, including
+its own dynamic linker for `dlopen` (GPU loaders, Mesa, the C/C++ toolchain); system programs
+statically linked; a user-space Linux personality possible later and out of scope. The record
+was provisional on whether `relibc` supports dynamic linking; the verification established
+that it does (`07`, L2h), so the provisional mark is removed.
+
+**Consequences.** Rust programs, POSIX programs and the C/C++ toolchain all target one
+platform. Soliton maintains a fork of `rust-lang/rust` (`library/std`) and of `relibc` until
+changes are upstreamed. Nothing in Soliton is written twice for dynamic linking: the linker
+is `relibc`'s.
+
+**What would reverse this.** If `relibc`'s dynamic linker or the C++ runtime does not work on
+Soliton within the M3 budget, the C platform moves to option B while the `std` target stays.
+
+---
+
+## ADR-006 — Toolchain: pinned stable Rust for everything that builds on a host; nightly only where no stable path exists, isolated in `xtask`
+
+**Context.** Stable Rust is sufficient for a kernel; `build-std`, JSON targets, `lang_items`
+and the custom test framework are the remaining nightly needs (`08`). Every dormant project
+studied is pinned to an old nightly (Fomos "fails to build" on an unpinned one, Theseus to
+2023, edos to a forked `std`) (`02`–`04`). Hand-written entry points name an explicit ABI —
+`"C"` or `"SysV"` — as practice, because the `Rust` ABI is not stable: it changed in 1.88
+and again in 1.100 for small SIMD arguments (`x86_64-unknown-none`, being soft-float, is
+unaffected by the latter — `08`, verification B2).
+
+**Decision.** Pin stable in `rust-toolchain.toml`. Kernel crates build with `-Zbuild-std`
+through `cargo xtask`, which owns the nightly pin. Every crate that can build and test on a
+host does so on stable.
+
+**What would reverse this.** A stabilisation that removes the remaining nightly uses is
+adopted, not resisted.
+
+---
+
+## ADR-007 — Scheduling: per-CPU run queues, EEVDF by default, a refusing real-time class, capacity lent when idle — and tail latency as a merge gate
+
+**Context.** Redox and edos both moved to EEVDF with per-CPU queues in 2026; Linux did in 6.6
+(`03`, `07`). Asterinas keeps a CFS-style class and publishes a p99 request latency 30× Linux's
+at 8 CPUs, ungated (`01`). edos measured a p95 wake latency of 11 µs behind two CPU hogs for
+a thread that requests a 250 µs slice — and about 1 ms at the default slice (`03`,
+verification E8): slice requests are mandatory for latency-sensitive work. F has no run queue
+by design (`06`, A13) — right for a datapath proof, wrong for a desktop. seL4's scheduling-context kernel triples the cost of a signal
+(`11`), so a scheduling-context split is not adopted.
+
+| Option | C1 | C2 | C3 | C4 | C5 | C6 | C7 | Weighted |
+|--------|----|----|----|----|----|----|----|----------|
+| A. CFS-style per-CPU (Asterinas) | 4 | 3 | 3 | 2 | 3 | 3 | 3 | 2.95 |
+| **B. EEVDF per-CPU + refusing RT + background lending** | 4 | 3 | 4 | 4 | 4 | 4 | 4 | **3.85** |
+| C. No run queue; cores allocated to runtimes (F) | 4 | 3 | 2 | 4 | 2 | 2 | 3 | 3.10 |
+
+**Decision.** B. Work stealing between queues; kernel entries counted per bucket and
+published; deadline carried in ring entries orders work inside the default class.
+
+**What would reverse this.** A scheduling policy that beats EEVDF on Soliton's own tail-latency
+and throughput gates on the reference machine replaces it — which is what a profile is for.
+
+---
+
+## ADR-008 — Memory: memory objects with copy-on-write, per-CPU frame caches, huge pages first-class, per-component accounts, user-space demand paging
+
+**Context.** Theseus's owning-resource types measured 1.02 µs against Linux's 2.04 µs for
+map/write/unmap (`04`); Asterinas faults a page in 0.098 µs against 0.127 µs (`01`). None of
+the projects has huge pages, reclaim, or both (`01`, `04`). F buys every kernel object a
+component causes from that component's own quota, so exhaustion is a local refusal (`06`,
+A21). Theseus's papers report a frame-allocator bug that lived four years because linear
+types cannot prove two handles disjoint (`04`).
+
+**Decision.** Memory objects with copy-on-write, per-CPU frame caches over a buddy
+allocator, per-component accounts and user-space demand paging — and, from study `13`: huge
+pages by **utilisation-aware promotion rather than by default** (Linux's transparent huge
+pages bloated Redis by 69 %, Ingens 0.8 %), a pure-Rust `sol-heap` whose chunk counters make
+promotion a lookup rather than a page-table scan — starting from `rusty_alloc` or `rallocator`
+if either proves adequate, otherwise from the mimalloc design (`13`, verification M7) — and
+template processes measured before they become the default. The promotion policy is built in
+Soliton: no general-purpose system ships it and nothing in Rust realises it. So is the heap's
+cooperation with it; the allocator underneath it may be reused.
+
+**What would reverse this.** Measurements on Soliton's own workloads that contradict the
+defaults — for example a frame allocator that beats per-CPU caches plus buddy, or a
+promotion policy that costs more in tail latency than it returns in page-table memory.
+
+---
+
+## ADR-009 — Drivers are components that declare the devices they bind, each with its own IOMMU domain
+
+**Context.** The owner's first modularity priority. Drivers are the worst part of a kernel by
+defect density, and no studied project has a GPU or Wi-Fi driver (`07`, `10`). F binds a
+driver by manifest, never by scan order (A41), gives each component one IOMMU domain (A30),
+and keeps the licence boundary equal to the isolation boundary (A33). Asterinas treats an
+IOMMU initialisation failure as a warning (`01`).
+
+**Decision.** A driver is one crate and one manifest. The device manager spawns it with the
+device handle, its interrupts, a DMA mapping and a control channel; it publishes versioned
+service endpoints on its place. IOMMU fails closed where the hardware has one. Register-level
+code is ported from edos, Redox and Asterinas; the structure is Soliton's.
+
+**What would reverse this.** A device class whose latency a user-space driver cannot meet —
+handled per ADR-002's reversal clause.
+
+---
+
+## ADR-010 — Display protocol: the Wayland wire, implemented natively, with a native fast path for the shell
+
+**Context.** The GUI survey found that core + xdg-shell + shared memory alone makes
+`winit-wayland`, `softbuffer` and `vello_cpu` work with zero porting, that `wgpu` only knows
+the standard surface extensions, and that smithay's protocol state machines (35k lines) are
+reusable as-is (`09`). Redox's Orbital is the counter-example: a small custom protocol got
+`winit` in 1,558 lines and no hardware acceleration years later. The costs are real: about 45
+protocol modules in a full desktop, Linux-named extensions that encode DRM vocabulary, and XKB
+on the wire — where the keymap library every Rust toolkit uses is the C `libxkbcommon`: there
+is no C-free keyboard path in winit or smithay (`09`, verification G13).
+
+| Option | C1 | C2 | C3 | C4 | C5 | C6 | C7 | Weighted |
+|--------|----|----|----|----|----|----|----|----------|
+| A. Custom native protocol (Orbital) | 4 | 2 | 2 | 4 | 3 | 3 | 3 | 3.20 |
+| **B. Wayland wire, native implementation + native shell path** | 3 | 4 | 5 | 3 | 4 | 3 | 4 | **3.55** |
+
+**Decision.** B. wayland-rs's Rust backend over a capability-channel transport — selected
+explicitly, because the toolkits' default features load the C `libwayland`; keymaps through
+`libxkbcommon` on the C platform, or the `xkbcommon-rs` port if it proves adequate; smithay's
+state machines unmodified; native renderer, allocator and output behind smithay's traits;
+kernel buffers and sync objects with dmabuf and syncobj semantics; Soliton-specific behaviour
+added as new versioned extensions. The shell talks to the compositor in process.
+
+**What would reverse this.** If the Tier 1 and Tier 2 protocol set is not complete within its
+M4 budget, the shell moves to the native path only and third-party clients get Tier 1 only.
+
+---
+
+## ADR-011 — GPU path: excellent CPU rendering first, Venus in virtual machines later, native display controllers on bare metal, no bare-metal 3D in the first stable release
+
+**Context.** No hobby-scale project has written a hardware 3D kernel driver; the smallest
+demonstrated DRM surface for a software-rendered desktop is 25 ioctls without vblank; a
+real display driver is therefore on the critical path even if the CPU stays the compositor
+(`10`). A custom `wgpu` backend is 10–20k lines and gains no CPU path (`09`). Bare-metal 3D
+by hosting Linux's permissively licensed drivers is 60–150 person-months (`10`). A single
+full-screen copy at 2560×1440 takes 12–22 ms of single-core time, so a 120 Hz frame must be
+damage-limited whichever rung renders it (`14` §2, verification R14). All of Mesa — Asahi's driver included — is C (`10`,
+verification C7), so the graphics stack needs the C platform of ADR-005 whichever rung is
+chosen. Linux's virtio-gpu kernel driver and its Intel, AMD and nouveau drivers are MIT by
+header (`10`, verification C2–C3), which keeps the hosting option open. The owner
+deferred GPU 3D and games.
+
+**Decision.** `vello_cpu` behind an in-house command-stream trait from the first frame; a
+fallback ladder of four rungs that refuses rather than degrades silently (F A46), whose GPU
+rung is `vello_gpu` — fragment shaders, no compute — once it has a benchmark;
+virtio-gpu with Venus once the C platform exists; native modesetting, vblank and colour
+pipelines for Intel, then AMD; no `wgpu` backend of our own.
+
+**What would reverse this.** A Vulkan driver on Soliton that makes the Venus path unnecessary,
+or a measurement showing the CPU compositor misses its frame budget at the reference
+resolution — which changes the milestone order, not the ladder.
+
+---
+
+## ADR-012 — UI framework: an owned retained widget engine on Vello, Parley, Taffy and AccessKit
+
+**Context.** The Rust ecosystem converged on one substrate — `winit`, `wgpu`, Parley, Taffy,
+AccessKit, Vello, smithay, the Wayland wire (`09`). Iced has no accessibility code and one
+maintainer; Slint's royalty-free licence forbids exposing its APIs, which rules it out as an
+SDK; Masonry on `main` uses no Taffy and reaches Vello only through a git-pinned crate whose
+sole release lacks current `wgpu` support, with
+49 commits in six months (`09`).
+
+| Option | C1 | C2 | C3 | C4 | C5 | C6 | C7 | Weighted |
+|--------|----|----|----|----|----|----|----|----------|
+| A. Iced / libcosmic as the base | 3 | 4 | 4 | 3 | 3 | 2 | 3 | 3.15 |
+| B. Slint | 4 | 4 | 1 | 4 | 4 | 2 | 3 | 3.45* |
+| C. Masonry as a dependency | 4 | 3 | 4 | 3 | 3 | 2 | 3 | 3.20 |
+| **D. Owned widget engine modelled on Masonry, stable foundations as dependencies** | 4 | 3 | 4 | 4 | 4 | 4 | 4 | **3.85** |
+
+\* option B is excluded by C3 = 1 (licence), not by its total.
+
+**Decision.** D. Detail in `19-ui-library.md`.
+
+**What would reverse this.** Masonry stabilising on Taffy, a released renderer and a release
+cadence above Soliton's own would turn the fork back into a dependency.
+
+---
+
+## ADR-013 — Storage: RedoxFS after a durability fix, a content-addressed system image, signed packages
+
+**Context.** RedoxFS is 11.5k lines, copy-on-write, encrypted and checksummed, and already
+runs on Linux behind a four-method disk interface — but it writes data blocks and the header
+that points to them without a flush between, and its `fsync` is a no-op (`07`). edos's EFS is
+the only journaling file system written in Rust this year that ships `mkfs` and `fsck` (`03`).
+F proves a publish is a barrier sequence by cutting power at every write boundary (`06`,
+A38). Its generations — a closed tree folding to one root hash — make an update a swap and a
+rollback a selection (A34, A35).
+
+**Decision.** RedoxFS, vendored, with the pre-header flush barrier and a power-cut model test;
+a content-addressed, immutable system image with atomic switching; packages with signed
+headers and per-entry hashes after Redox's `pkgar`.
+
+**What would reverse this.** RedoxFS failing its crash tests after the fix, in which case EFS
+(`03`) is the fallback.
+
+---
+
+## ADR-014 — Networking: one network domain, `smoltcp` first behind a versioned interface, zero-copy rings to the driver
+
+**Context.** `smoltcp` is the convergent choice of four independent projects and the only
+healthy Rust stack found (`07`, `08`). Asterinas is 1.5–3.8× slower than Linux on virtio-net
+with a global lock (`01`).
+
+**Decision.** NIC driver, stack and socket service fused in one domain; `smoltcp` behind the
+socket service's interface; a higher-performance Rust stack replaces it once one qualifies
+(`12`).
+
+**What would reverse this.** Nothing structural; the stack is a component.
+
+---
+
+## ADR-015 — Application model: native Rust processes with capability sandboxes, WebAssembly components for extensions, a powerbox for user grants, no superuser
+
+**Context.** The owner chose Rust-native plus WebAssembly extensions. Fomos's one good idea is
+that an application's whole interface is an explicit capability `Context` (`02`). F routes or
+asks for authority and never makes it ambient, with a user-visible broker (`06`, A22).
+Redox's `pkgar` and F's compiled manifests give component identity as a hash (`07`, `06`).
+
+**Decision.** As the title says. `wasmtime` — upstream, not a fork — is the extension runtime;
+interfaces are published in WIT; a component built against an incompatible version is refused
+at bind time. Upstream `wasmtime` has an official `no_std` path (`15b`): the host implements a
+small C-ABI platform header (thread-local get and set are mandatory; memory-mapping and trap
+hooks are optional), and modules are compiled ahead of time, because the compilers need `std`.
+Soliton compiles a component once, when its package is installed into the content-addressed
+store, and loads the compiled artefact thereafter.
+
+**What would reverse this.** None foreseen.
+
+---
+
+## ADR-016 — Reliability: a supervision tree, restart as a new spawn, state outlives code, copy-on-write checkpoints
+
+**Context.** Hubris supervises from an ordinary task and stamps task identity with a
+generation (`07`). F separates a place from its occupant so that a driver bug becomes a
+restart (`06`, A25). Theseus shows in-place code replacement is real and unguaranteed (`04`).
+Fomos's store-swapping never persisted anything (`02`).
+
+**Decision.** As the title says. Code is replaced by restarting processes.
+
+**What would reverse this.** A service whose restart cost is measured as unacceptable to the
+user — addressed by in-place transfer of state through a fixed-width record window (F A40),
+not by patching code.
+
+---
+
+## ADR-017 — Boot and platform baseline: UEFI, the Limine boot protocol, x86-64-v3, a signed chain
+
+**Context.** F boots via Multiboot 1 and searches for ACPI in legacy windows, so its IOMMU
+"never met real firmware, and under UEFI it cannot" (`06`, A67). The owner requires UEFI bare
+metal and VMs.
+
+**Decision.** Boot through UEFI with the Limine boot protocol; the kernel takes the memory
+map, framebuffer, RSDP and EFI system table from the bootloader's reply, declared in-tree (the
+protocol is a handful of linker-section markers; the third-party `limine` crate is not a
+dependency). CPU baseline x86-64-v3 for code generation (AVX2, BMI, FMA — 2013 onward),
+kernel code without floating point or SIMD in line with Asterinas. Firmware → bootloader →
+kernel → system image verified at boot.
+
+**What would reverse this.** Reference hardware older than x86-64-v3 — in which case the
+baseline drops to v2 for the kernel and stays v3 for rendering.
+
+---
+
+## ADR-018 — Security posture: capabilities, IOMMU failing closed, mitigations adopted where their measured cost is recorded
+
+**Context.** edos and Theseus have no boundary (`03`, `04`); Asterinas lacks seccomp,
+io_uring, KASLR and treats IOMMU failure as a warning (`01`).
+
+**Decision.** No superuser (R-SEC-3); IOMMU mandatory where present (R-SEC-2); signed boot
+(R-SEC-1); WebAssembly for untrusted code; the mitigation list is decided per item against
+the costs in the memory study (`13`).
+
+**What would reverse this.** None.
+
+---
+
+## ADR-019 — Efficiency is measured against Linux on the same machine, and gates merges
+
+**Context.** The owner's directive of 2026-11-30: Soliton must be as efficient as possible in
+I/O, memory speed and footprint. Asterinas's benchmark alert does not block merges and its
+baseline is weakened (one vCPU, and a Linux booted without transparent huge pages, without
+PCID and with every virtio-net offload disabled — since August 2024; `01`, verification A9);
+its own advice, adopted
+here, is to report both a feature-matched and a default-configured Linux (`01`, lesson 6). F
+specifies a machine class nobody has bought and has therefore never recorded a time (`06`).
+
+**Decision.** Every efficiency budget in `16` §5 names Linux on the same machine as its
+baseline, in default configuration and feature-matched; multicore tail latency and data-path
+throughput are merge gates; kernel entries and copies are counted per path; a count may gate
+on any machine, a time only on the named measurement machine.
+
+**What would reverse this.** None.
+
+---
+
+## ADR-020 — Development apparatus: F's process in light form, from the first commit
+
+**Context.** F's process is the strongest part of that project: policy lints with fixtures,
+declared gaps as constants, RFCs with reversal conditions, mutation features, a hostile-peer
+fuzzer where a hang is a count, seed sweeps whose findings are command lines, "a count may
+gate, a time may not", hooks over instructions (`06`, P01–P24). Its cost is visible too: a
+`xtask` whose main file is 40k lines, and 139 RFCs in five weeks. edos shows the other pole — fast, broad, and
+untested exactly where it hurts (`03`).
+
+**Decision.** Adopt: the determinism substrate from commit one (relaxed per F A17); lints as
+policy with fixtures, starting with the eight that encode Soliton's invariants; declared gaps
+as constants; decision records with reversal conditions and a lint for unpaid ones; a claims
+registry with Linux baselines; mutation features; hostile-peer fuzzing of rings and channels;
+a deterministic component simulator; `tests-hold` and `release-gate` hooks; evals for the agent
+configuration; a one-page `AGENTS.md`. Adapt: the intent → spec → plan → diff → review →
+claim route for anything larger than a one-line fix. Not adopted: the single-file `xtask`.
+
+**What would reverse this.** None; the apparatus is trimmed by measurement if it exceeds its
+budgeted share of a milestone (`21` §2).
+
+---
+
+## ADR-021 — Repository: six top-level directories, seven root files, one purpose per crate
+
+**Context.** The owner asked for a logically transparent, short, maintainable structure and
+dislikes clutter at the root.
+
+**Decision.** `kernel/`, `system/`, `ui/`, `apps/`, `tools/`, `docs/`; root files `README.md`,
+`AGENTS.md`, `Cargo.toml`, `Cargo.lock` (committed: the workspace builds binaries),
+`rust-toolchain.toml`, `.gitignore`, `LICENSE-APACHE`, `LICENSE-MIT`. Tool configuration lives
+under `tools/`. Every crate's stub states what it owns, what it must not do, and when it
+arrives. The skeleton is 31 crates and compiles on a host with `cargo check --workspace`.
+
+**What would reverse this.** A directory growing past about twelve entries is regrouped; the
+root gains a file only when no directory can honestly hold it.

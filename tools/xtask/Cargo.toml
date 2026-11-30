@@ -1,0 +1,10 @@
+[package]
+name = "soliton-xtask"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Build orchestration and policy as code: verify, profiles, lints, claims."
+
+[lints]
+workspace = true

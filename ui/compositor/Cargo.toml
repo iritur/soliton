@@ -1,0 +1,26 @@
+[package]
+name = "sol-compositor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "The graphics service: Wayland wire, scene graph, damage, frame clock, colour pipeline."
+autobins = false
+
+[lib]
+name = "sol_compositor"
+path = "src/lib.rs"
+
+[[bin]]
+name = "soliton-graphics"
+path = "src/main.rs"
+
+[dependencies]
+sol-render = { path = "../render" }
+sol-runtime = { path = "../../system/runtime" }
+sol-component = { path = "../../system/component" }
+
+# Planned for M3: smithay (protocol state machines), wayland-backend (Rust back end).
+
+[lints]
+workspace = true

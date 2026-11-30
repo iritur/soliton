@@ -1,0 +1,13 @@
+[package]
+name = "sol-sched"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Scheduling: run queues, the policy trait, EEVDF, real-time admission."
+
+[dependencies]
+sol-abi = { path = "../abi" }
+
+[lints]
+workspace = true

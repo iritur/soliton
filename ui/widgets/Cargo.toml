@@ -1,0 +1,17 @@
+[package]
+name = "sol-widgets"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "The retained widget engine and the standard widget set."
+
+[dependencies]
+sol-render = { path = "../render" }
+sol-text = { path = "../text" }
+sol-layout = { path = "../layout" }
+
+# Planned for M3: accesskit.
+
+[lints]
+workspace = true

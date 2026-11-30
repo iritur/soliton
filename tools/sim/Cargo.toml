@@ -1,0 +1,10 @@
+[package]
+name = "soliton-sim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Deterministic component simulator: seeded scenarios, sweeps, corpus, mutation."
+
+[lints]
+workspace = true
