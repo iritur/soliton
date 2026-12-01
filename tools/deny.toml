@@ -1,0 +1,43 @@
+# Soliton `cargo-deny` policy (ADR-024, `docs/plan/22-dev-workflow.md` §2).
+# Split execution (Hermit pattern):
+#   Hard gate (T2/T3): cargo deny --manifest-path Cargo.toml -c tools/deny.toml check bans licenses sources
+#   Advisory (T2 warn, T3/T4 gate): cargo deny -c tools/deny.toml check advisories
+
+[graph]
+all-features = false
+no-default-features = false
+
+[advisories]
+version = 2
+ignore = []
+
+[licenses]
+version = 2
+confidence-threshold = 0.85
+# Permissive allow-list compatible with MIT OR Apache-2.0; MPL-2.0 allowed per
+# 20-reuse-map.md Rule 2 (file-level copyleft, obligations honoured per file).
+# GPL / LGPL / AGPL are strictly denied in workspace crates.
+allow = [
+  "MIT",
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "0BSD",
+  "ISC",
+  "Zlib",
+  "CC0-1.0",
+  "Unicode-3.0",
+  "MPL-2.0",
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

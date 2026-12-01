@@ -1,0 +1,21 @@
+# Soliton anti-silent-skip manifest (DragonOS `no_skip.txt` pattern, ADR-024).
+# Every entry listed here MUST execute and pass in T2/T3 verification; a suite
+# that silently skips any listed test or check fails the gate.
+# Format: <suite>:<test_or_check_name>
+
+# M0 host & policy checks (active now)
+xtask:toml_lite::tests::parses_sections_lists_and_inline_tables
+xtask:profile::tests::rejects_iommu_required_without_driver
+xtask:profile::tests::rejects_minimal_with_debug_tracing
+xtask:size::tests::parses_synthetic_elf64_load_segment
+xtask:setup::tests::renders_single_target_table_for_each_linker
+xtask:lint::tests::negative_fixtures_all_fail
+policy:lint_no_shell
+policy:guard_edits
+policy:guard_bash
+policy:guard_post_bash
+policy:guard_stop
+policy:memory_index_fresh
+policy:setup_dev_selftest
+
+# M1+ KVM guest tests will append here (`ktest:...`, `neg:...`) as each lands.

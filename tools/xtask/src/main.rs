@@ -15,6 +15,7 @@
 //! `docs/plan/22-dev-workflow.md`).
 
 mod doctor;
+mod lint;
 mod profile;
 mod setup;
 mod size;
@@ -68,6 +69,7 @@ USAGE:
 COMMANDS:
     help                    this text
     toolchain               show the pinned stable/nightly toolchain contract (ADR-006)
+    lint [--selftest]       run policy lints (unsafe, zero-#![feature], layer graph, per-CPU, ADRs)
     profile check [NAME]    validate kernel profiles, print their Cargo features (R-MOD-1)
     size [ELF]              ELF64 PT_LOAD footprint vs the `minimal` ≤ 2 MiB budget (R-EFF-5)
     setup-cargo [--dry-run] enable the fast host linker in .cargo/config.toml (mold/wild)
@@ -89,10 +91,12 @@ fn cmd_selftest(root: &Path) -> Result<(), String> {
         }
         other => return Err(format!("selftest: conflict fixture must fail, got {other:?}")),
     }
+    println!("selftest: policy lints (7 negative fixtures + live tree)");
+    lint::run_selftest(root)?;
     println!("selftest: size (synthetic ELF64)");
     size::run_selftest()?;
     println!("selftest: doctor probes (pure fs/PATH, non-failing on fresh host)");
-    let outcomes = doctor::collect();
+    let outcomes = doctor::collect(root);
     if outcomes.is_empty() {
         return Err("doctor returned zero probes".into());
     }
@@ -143,6 +147,13 @@ fn run(root: &Path, args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "toolchain" => toolchain::print_summary(root),
+        "lint" => {
+            if args.iter().any(|a| a == "--selftest") {
+                lint::run_selftest(root)
+            } else {
+                lint::check_repo(root)
+            }
+        }
         "profile" => match args.get(1).map(String::as_str) {
             Some("check") | None => profile::check_all(root, args.get(2).map(String::as_str)),
             Some(other) => Err(format!("unknown profile subcommand `{other}` (expected `check [NAME]`)")),

@@ -7,6 +7,8 @@ docs/research/19-bench/target
 *.vmdk
 *.efi
 *.log
+__pycache__/
+*.pyc
 .zcode/workflow-drafts/
 .zcode/workflow-runs/
 .zcode/plans/
