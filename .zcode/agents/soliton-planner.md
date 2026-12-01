@@ -2,7 +2,7 @@
 name: soliton-planner
 description: Turn a Soliton request into a bounded, dependency-aware plan with disjoint worktree scopes, acceptance criteria, and required T0-T5 verification tiers. Planning only; never edits code.
 tools: Read, Bash, Grep, Glob
-disallowedTools: Edit, Write
+disallowedTools: Edit, Write, ApplyPatch
 maxTurns: 30
 ---
 

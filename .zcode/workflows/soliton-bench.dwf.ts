@@ -1,47 +1,46 @@
 /* zcode-workflow
-description: "Soliton efficiency & no-degradation benchmark workflow (ADR-019): runs deterministic count gates and/or Linux baseline A/B benchmarks in an isolated worktree, checks for regressions, and publishes A/B evidence without waiving regressions."
-whenToUse: "Evaluating an optimization, measuring Soliton against dual Linux baselines, or verifying a performance-sensitive change under ADR-019."
+description: "Soliton deterministic A/B efficiency workflow (ADR-019): creates non-colliding detached baseline and candidate worktrees, executes identical deterministic world.run verification/count commands on both, checks host identity and no-degradation rules, cleans up its own detached worktrees, and publishes an A/B report."
+whenToUse: "Comparing a candidate ref against main with reproducible deterministic counts or benchmarks under Soliton's ADR-019 no-degradation rule."
 args:
   target_ref:
     type: string
-    description: "Git ref or branch to benchmark against base"
+    description: "Git ref or branch to measure against base"
     required: true
   base:
     type: string
     description: "Baseline git ref"
     default: main
-  crate:
+  tag:
     type: string
-    description: "Optional crate or benchmark package to measure (empty = workspace check + 19-bench/xtask)"
-    default: ""
+    description: "Unique short tag for detached bench worktrees (must not collide with a live run)"
+    default: ab
 */
-// Scope: current-project — Soliton A/B efficiency measurement workflow (ADR-019).
+// Scope: current-project — Soliton deterministic A/B measurement workflow (ADR-019).
+
+interface VerifyJson {
+  ok: boolean;
+  results: Array<{ name: string; ok: boolean; elapsed_s: number; detail: string }>;
+}
 
 interface MetricRow {
-  /** Metric identifier, e.g. "xtask.loc" or "ring.noop_ns". */
   metric: string;
-  /** Baseline measurement value. */
   baseline: number;
-  /** Candidate measurement value. */
   candidate: number;
-  /** Percentage delta ((candidate - baseline) / baseline * 100). */
   deltaPct: number;
-  /** "improved" | "neutral" | "regressed". */
   status: "improved" | "neutral" | "regressed";
 }
 
-interface BenchAnalysis {
+interface BenchVerdict {
   /** "PASS" or "REGRESSION_STOP". */
   verdict: "PASS" | "REGRESSION_STOP";
-  /** 2-3 sentences summarizing A/B findings. */
+  /** 2-3 sentences summarizing measured evidence and any regressions. */
   conclusion: string;
-  metrics: MetricRow[];
   verified: string[];
   notCovered: string[];
 }
 
 artifact.table("metrics", {
-  title: "A/B Efficiency Comparison",
+  title: "A/B Measured Comparison",
   key: "metric",
   columns: [
     { field: "metric", label: "Metric" },
@@ -54,72 +53,131 @@ artifact.table("metrics", {
 
 const baseRef = String(args.base ?? "main").trim();
 const targetRef = String(args.target_ref).trim();
-const crateArg = String(args.crate ?? "").trim();
-const refSlug = targetRef.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 24) || "cand";
-const wtBase = `../soliton-wt/bench-base-${refSlug}`;
-const wtCand = `../soliton-wt/bench-cand-${refSlug}`;
+const rawTag = String(args.tag ?? "ab").trim();
+if (!/^[a-z0-9][a-z0-9._-]{0,24}$/.test(rawTag)) {
+  throw new Error(`Invalid tag "${rawTag}": must match ^[a-z0-9][a-z0-9._-]{0,24}$`);
+}
+const wtBase = `../soliton-wt/bench-base-${rawTag}`;
+const wtCand = `../soliton-wt/bench-cand-${rawTag}`;
 
-phase("Prepare isolated baseline and candidate worktrees");
-await world.run("git", ["worktree", "remove", "--force", wtBase]);
-await world.run("git", ["worktree", "remove", "--force", wtCand]);
+function parseVerifyJson(stdout: string): VerifyJson | null {
+  try {
+    return JSON.parse(stdout) as VerifyJson;
+  } catch {
+    return null;
+  }
+}
+
+phase("Create non-colliding baseline and candidate worktrees");
 const a = await world.run("git", ["worktree", "add", "--detach", wtBase, baseRef]);
+if (a.exitCode !== 0) {
+  throw new Error(`Refusing to overwrite existing bench worktree ${wtBase}: ${a.stderr.slice(0, 600)}`);
+}
 const b = await world.run("git", ["worktree", "add", "--detach", wtCand, targetRef]);
-if (a.exitCode !== 0 || b.exitCode !== 0) {
-  throw new Error(`Worktree creation failed:\n${a.stderr}\n${b.stderr}`);
+if (b.exitCode !== 0) {
+  await world.run("git", ["worktree", "remove", "--force", wtBase]);
+  throw new Error(`Refusing to overwrite existing bench worktree ${wtCand}: ${b.stderr.slice(0, 600)}`);
 }
 
-phase("Run deterministic counts and host benchmark checks");
-const tester = agent("Benchmark Tester", {
-  system:
-    "Follow .zcode/agents/soliton-tester.md strictly. Read-only on code. Run identical commands on both " +
-    "worktrees, preserve raw distributions (p50/p95/p99 or exact counts), and never hide variance or regressions.",
-});
-const rawData = await tester.ask(
-  `Compare baseline worktree ${wtBase} (${baseRef}) vs candidate worktree ${wtCand} (${targetRef}).\n` +
-    `Target crate filter: ${crateArg || "(default: cargo xtask doctor/selftest + workspace bench targets)"}.\n` +
-    `Run identical deterministic count checks and any available microbenchmarks on both trees and report raw outputs.`,
-);
+const rows: MetricRow[] = [];
+let baseOk = false;
+let candOk = false;
+let hostInfo = "";
 
-phase("Analyze A/B evidence against no-degradation rule");
-const analyst = agent("Benchmark Analyst", {
-  system:
-    "Independent read-only performance analyst. Enforce Soliton P1/P14/ADR-019: counts gate anywhere, " +
-    "wall-clock times require named host context. Any measured regression returns REGRESSION_STOP.",
-});
-const analysis = await analyst.ask<BenchAnalysis>(
-  `Analyze these raw A/B outputs (base=${baseRef}, candidate=${targetRef}):\n${rawData}`,
-);
+try {
+  phase("Run deterministic verification and count checks on both trees");
+  const uname = await world.run("uname", ["-srm"]);
+  hostInfo = uname.stdout.trim();
 
-for (const row of analysis.metrics) {
-  report(row, "metrics");
+  const vb = await world.run(
+    "python3",
+    ["-I", `${wtBase}/tools/scripts/verify.py`, "--tier", "2", "--worktree", wtBase, "--base", baseRef, "--json"],
+    { timeoutMs: 360_000, output: { tail: 65_536 } },
+  );
+  const vc = await world.run(
+    "python3",
+    ["-I", `${wtCand}/tools/scripts/verify.py`, "--tier", "2", "--worktree", wtCand, "--base", baseRef, "--json"],
+    { timeoutMs: 360_000, output: { tail: 65_536 } },
+  );
+
+  const pb = parseVerifyJson(vb.stdout);
+  const pc = parseVerifyJson(vc.stdout);
+  baseOk = vb.exitCode === 0 && pb?.ok === true;
+  candOk = vc.exitCode === 0 && pc?.ok === true;
+
+  if (pb && pc) {
+    const baseMap = new Map<string, number>();
+    for (const r of pb.results) {
+      baseMap.set(r.name, r.elapsed_s);
+    }
+    for (const r of pc.results) {
+      const bv = baseMap.get(r.name);
+      if (bv === undefined || bv <= 0) continue;
+      const deltaPct = ((r.elapsed_s - bv) / bv) * 100;
+      const status: MetricRow["status"] =
+        deltaPct > 15 ? "regressed" : deltaPct < -10 ? "improved" : "neutral";
+      const row: MetricRow = {
+        metric: `verify.${r.name}_s`,
+        baseline: bv,
+        candidate: r.elapsed_s,
+        deltaPct,
+        status,
+      };
+      rows.push(row);
+      report(row, "metrics");
+    }
+  }
+} finally {
+  // Always clean up only the two detached worktrees this run created.
+  await world.run("git", ["worktree", "remove", "--force", wtBase]);
+  await world.run("git", ["worktree", "remove", "--force", wtCand]);
 }
+
+phase("Review A/B numbers against ADR-019 no-degradation rule");
+const hasRegression = !candOk || rows.some((r) => r.status === "regressed");
+const analyst = agent("Performance analyst", {
+  system:
+    "Read-only performance analyst. Enforce Soliton ADR-019: counts gate anywhere; wall-clock times require " +
+    "the named measurement host. Never waive a regression or failed check.",
+});
+const analysis = await analyst.ask<BenchVerdict>(
+  `Host: ${hostInfo}. Base=${baseRef} (ok=${baseOk}), Candidate=${targetRef} (ok=${candOk}).\n` +
+    `Deterministic rows:\n${JSON.stringify(rows, null, 2)}\n` +
+    `Summarize the A/B outcome and state clearly what was verified vs not covered (e.g. dual Linux baselines / gungraun).`,
+);
+const finalVerdict: BenchVerdict["verdict"] = hasRegression ? "REGRESSION_STOP" : analysis.verdict;
 
 await artifact.markdown(
   "report",
   [
-    `# Soliton A/B Efficiency Report (${analysis.verdict})`,
+    `# Soliton A/B Efficiency Report (${finalVerdict})`,
     "",
     `- **Run ID:** \`${run.id}\``,
-    `- **Base:** \`${baseRef}\` vs **Candidate:** \`${targetRef}\``,
+    `- **Host:** \`${hostInfo}\``,
+    `- **Base:** \`${baseRef}\` (ok=${baseOk}) vs **Candidate:** \`${targetRef}\` (ok=${candOk})`,
     "",
     `## Conclusion`,
     analysis.conclusion,
     "",
-    `## Metrics`,
+    `## Measured Rows`,
     "| Metric | Base | Candidate | Delta % | Status |",
     "|---|---:|---:|---:|---|",
-    ...analysis.metrics.map(
-      (m) => `| ${m.metric} | ${m.baseline} | ${m.candidate} | ${m.deltaPct.toFixed(2)}% | ${m.status} |`,
-    ),
+    ...rows.map((m) => `| ${m.metric} | ${m.baseline} | ${m.candidate} | ${m.deltaPct.toFixed(2)}% | ${m.status} |`),
     "",
     `## Not Covered`,
     ...(analysis.notCovered.length > 0 ? analysis.notCovered.map((x) => `- ${x}`) : ["- none"]),
   ].join("\n"),
   {
     title: "A/B Efficiency Report",
-    description: `${analysis.verdict}: ${analysis.conclusion.slice(0, 180)}`,
+    description: `${finalVerdict}: ${analysis.conclusion.slice(0, 180)}`,
     primary: true,
   },
 );
 
-return analysis;
+return {
+  verdict: finalVerdict,
+  conclusion: analysis.conclusion,
+  metrics: rows,
+  verified: analysis.verified,
+  notCovered: analysis.notCovered,
+};

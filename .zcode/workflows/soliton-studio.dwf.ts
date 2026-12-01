@@ -1,6 +1,6 @@
 /* zcode-workflow
-description: "Multi-task Soliton development studio workflow: plans a disjoint task DAG, optionally pauses for plan approval, executes independent tasks in parallel isolated worktrees (../soliton-wt/<id>) with logical commits and per-task review/confirmation, integrates onto a merged gate branch and re-gates the merged tree, records durable memories, and publishes a primary report."
-whenToUse: "Non-trivial or multi-task Soliton feature/milestone delivery where parallel isolated worktrees and a merged-tree re-gate are required. For one bounded task use soliton-gated-change."
+description: "Multi-task Soliton development studio workflow: plans a disjoint task DAG with explicit dependencies, reviews the plan with fresh eyes, executes tasks wave-by-wave in isolated worktrees (../soliton-wt/<id>) with full verify.py T2 gates + review + per-finding confirmation + bounded fixes, integrates onto a fresh non-colliding merge worktree and re-gates the merged tree, records durable memories when lessons emerge, and publishes a primary report."
+whenToUse: "Non-trivial or multi-task Soliton feature/milestone delivery where parallel isolated worktrees, dependency waves, and a merged-tree re-gate are required. For one bounded task use soliton-gated-change."
 args:
   request:
     type: string
@@ -18,11 +18,13 @@ args:
 // Scope: current-project — Soliton multi-task studio workflow (ADR-020, ADR-024, ADR-025).
 
 interface TaskSpec {
-  /** Short file-safe id used for ../soliton-wt/<id> and zcode/task/<id>. */
+  /** Short file-safe id matching ^[a-z0-9][a-z0-9._-]{0,30}$ for ../soliton-wt/<id>. */
   id: string;
   /** One-line task title. */
   title: string;
-  /** Explicit disjoint paths this task may edit. */
+  /** Task ids that must finish READY before this task begins (empty for wave 1). */
+  deps: string[];
+  /** Explicit disjoint path prefixes this task may edit. */
   writeScope: string[];
   /** Acceptance criteria and tests required. */
   criteria: string;
@@ -31,14 +33,33 @@ interface TaskSpec {
 interface StudioPlan {
   /** 2-3 sentence architectural summary. */
   summary: string;
-  /** Disjoint parallelizable tasks (at most 5). */
+  /** Disjoint tasks forming an acyclic DAG (1-6 tasks). */
   tasks: TaskSpec[];
 }
 
 interface PlanCritique {
   approved: boolean;
-  /** Concrete risks, overlapping scopes, or missing tests. */
+  /** Concrete risks, overlapping scopes, missing deps, or missing tests. */
   issues: string[];
+}
+
+interface Finding {
+  where: string;
+  what: string;
+  evidence: string;
+  severity: "low" | "medium" | "high";
+}
+
+interface TaskReview {
+  approved: boolean;
+  summary: string;
+  findings: Finding[];
+}
+
+interface Confirmation {
+  holds: boolean;
+  preexisting: boolean;
+  reason: string;
 }
 
 interface TaskOutcome {
@@ -48,13 +69,7 @@ interface TaskOutcome {
   verdict: "READY" | "NOT_READY" | "BLOCKED" | "NEEDS_REDESIGN";
   summary: string;
   commits: string[];
-}
-
-interface TaskReview {
-  /** True when the task diff satisfies AGENTS.md, ADRs, and test rules. */
-  approved: boolean;
-  /** Short review summary naming any blockers. */
-  summary: string;
+  trapNote: string;
 }
 
 interface MergedGate {
@@ -77,33 +92,90 @@ const requestText = String(args.request).trim();
 const baseRef = String(args.base ?? "main").trim();
 const pauseForPlan = Boolean(args.confirm_plan ?? false);
 
-phase("Plan disjoint tasks and review plan with fresh eyes");
+function sanitizeId(raw: string, fallbackIdx: number): string {
+  const clean = raw
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 30);
+  return clean.length > 0 ? clean : `task-${fallbackIdx}`;
+}
+
+function buildWaves(tasks: TaskSpec[]): TaskSpec[][] {
+  const byId = new Map<string, TaskSpec>();
+  for (const t of tasks) {
+    if (byId.has(t.id)) {
+      throw new Error(`Duplicate task id in plan: ${t.id}`);
+    }
+    byId.set(t.id, t);
+  }
+  const done = new Set<string>();
+  const remaining = [...tasks];
+  const waves: TaskSpec[][] = [];
+  for (let w = 0; w < 6 && remaining.length > 0; w += 1) {
+    const wave = remaining.filter((t) => t.deps.every((d) => done.has(d)));
+    if (wave.length === 0) {
+      throw new Error(`Task DAG has a cycle or unknown dependency among: ${remaining.map((t) => t.id).join(", ")}`);
+    }
+    waves.push(wave);
+    for (const t of wave) {
+      done.add(t.id);
+    }
+    for (let i = remaining.length - 1; i >= 0; i -= 1) {
+      if (done.has(remaining[i].id)) {
+        remaining.splice(i, 1);
+      }
+    }
+  }
+  if (remaining.length > 0) {
+    throw new Error(`Task DAG exceeded maximum wave depth (6).`);
+  }
+  return waves;
+}
+
+function withinWriteScope(changedFiles: string[], scopes: string[]): string[] {
+  if (scopes.length === 0) return [];
+  const outOfScope: string[] = [];
+  for (const f of changedFiles) {
+    const ok = scopes.some((s) => {
+      const norm = s.replace(/\/+$/, "");
+      return f === norm || f.startsWith(`${norm}/`);
+    });
+    if (!ok) outOfScope.push(f);
+  }
+  return outOfScope;
+}
+
+phase("Plan disjoint task DAG and review with fresh eyes");
 const planner = agent("Planner", {
   system:
-    "Follow .zcode/agents/soliton-planner.md strictly. Decompose into disjoint write scopes so parallel " +
-    "worktrees never conflict on files. Escalate plainly if requirements are ambiguous.",
+    "Follow .zcode/agents/soliton-planner.md strictly. Decompose into disjoint write scopes and explicit `deps` " +
+    "so parallel worktrees never conflict. Escalate plainly if requirements are ambiguous.",
 });
 let plan = await planner.ask<StudioPlan>(
-  `Create a bounded parallelizable plan (1-5 disjoint tasks) for:\n${requestText}\nBase ref: ${baseRef}.`,
+  `Create a bounded DAG plan (1-6 tasks, explicit disjoint writeScope and deps) for:\n${requestText}\nBase ref: ${baseRef}.`,
 );
 
-const planReviewer = agent("Independent Plan Reviewer", {
+const planReviewer = agent("Independent plan reviewer", {
   system:
-    "Read-only plan critique. Read the referenced files, check for overlapping write scopes, ADR violations, " +
-    "or missing test criteria. Ask what would break this plan.",
+    "Read-only plan critique. Read the referenced files, check for overlapping write scopes, missing deps, " +
+    "ADR violations, or missing test criteria. Ask what would break this plan.",
 });
-const critique = await planReviewer.ask<PlanCritique>(
-  `Critique this Soliton plan (read-only):\n${JSON.stringify(plan, null, 2)}`,
-);
-if (!critique.approved && critique.issues.length > 0) {
+for (let r = 1; r <= 2; r += 1) {
+  const critique = await planReviewer.ask<PlanCritique>(
+    `Critique this Soliton plan (read-only, pass ${r}):\n${JSON.stringify(plan, null, 2)}`,
+  );
+  if (critique.approved || critique.issues.length === 0) break;
   plan = await planner.ask<StudioPlan>(
-    `Address these plan review issues and return the revised disjoint plan:\n${JSON.stringify(critique.issues)}`,
+    `Address these plan review issues and return the revised disjoint DAG plan:\n${JSON.stringify(critique.issues)}`,
   );
 }
 
-for (const t of plan.tasks) {
-  report({ id: t.id, title: t.title, status: "planned", detail: t.writeScope.join(", ") }, "tasks");
-}
+// Normalize IDs deterministically before optional approval or card emission.
+plan = {
+  summary: plan.summary,
+  tasks: plan.tasks.map((t, i) => ({ ...t, id: sanitizeId(t.id, i + 1) })),
+};
 
 if (pauseForPlan) {
   plan = await hole<StudioPlan>(
@@ -112,62 +184,154 @@ if (pauseForPlan) {
   );
 }
 
-phase("Execute tasks in parallel isolated worktrees");
-// All tasks in `plan.tasks` have disjoint write scopes; run end-to-end per task before merged integration.
-const outcomes: TaskOutcome[] = await Promise.all(
-  plan.tasks.map(async (t) => {
-    const wt = `../soliton-wt/${t.id}`;
-    const branch = `zcode/task/${t.id}`;
-    report({ id: t.id, title: t.title, status: "implementing", detail: wt }, "tasks");
+const waves = buildWaves(plan.tasks);
+for (const t of plan.tasks) {
+  report({ id: t.id, title: t.title, status: "planned", detail: t.writeScope.join(", ") }, "tasks");
+}
 
-    const add = await world.run("git", ["worktree", "add", "-b", branch, wt, baseRef]);
-    if (add.exitCode !== 0) {
-      report({ id: t.id, title: t.title, status: "blocked", detail: "worktree add failed" }, "tasks");
-      return { id: t.id, worktree: wt, branch, verdict: "BLOCKED", summary: add.stderr.slice(0, 400), commits: [] };
-    }
+phase("Execute dependency waves in isolated worktrees");
+const outcomeById = new Map<string, TaskOutcome>();
+const allOutcomes: TaskOutcome[] = [];
 
-    const implAgent = agent(`Implementer-${t.id}`, {
-      system:
-        "Follow .zcode/agents/soliton-implementer.md strictly. Edit ONLY assigned writeScope inside your " +
-        "worktree, run T0/T1, commit every tested logical unit, never push. Escalate plainly if blocked.",
-    });
-    await implAgent.ask(
-      `Worktree: ${wt} (branch ${branch}).\nTask: ${t.title}\nWrite scope: ${t.writeScope.join(", ")}\n` +
-        `Acceptance criteria:\n${t.criteria}\nCommit every tested logical unit.`,
-    );
+for (const wave of waves) {
+  const waveOutcomes = await Promise.all(
+    wave.map(async (t): Promise<TaskOutcome> => {
+      const wt = `../soliton-wt/${t.id}`;
+      const branch = `zcode/task/${t.id}`;
+      const blockedDep = t.deps.find((d) => outcomeById.get(d)?.verdict !== "READY");
+      if (blockedDep !== undefined) {
+        report({ id: t.id, title: t.title, status: "blocked", detail: `dependency ${blockedDep} not READY` }, "tasks");
+        return {
+          id: t.id,
+          worktree: wt,
+          branch,
+          verdict: "BLOCKED",
+          summary: `Blocked by predecessor ${blockedDep}`,
+          commits: [],
+          trapNote: "",
+        };
+      }
 
-    const check = await world.run("cargo", ["check", "--manifest-path", `${wt}/Cargo.toml`, "--workspace"], {
-      timeoutMs: 300_000,
-      output: { tail: 16_384 },
-    });
-    const noShell = await world.run("python3", ["-I", `${wt}/tools/scripts/lint_no_shell.py`, "--selftest"]);
+      report({ id: t.id, title: t.title, status: "implementing", detail: wt }, "tasks");
+      const add = await world.run("git", ["worktree", "add", "-b", branch, wt, baseRef]);
+      if (add.exitCode !== 0) {
+        report({ id: t.id, title: t.title, status: "blocked", detail: "worktree/branch already exists" }, "tasks");
+        return { id: t.id, worktree: wt, branch, verdict: "BLOCKED", summary: add.stderr.slice(0, 400), commits: [], trapNote: "" };
+      }
 
-    report({ id: t.id, title: t.title, status: "reviewing", detail: `check=${check.exitCode}` }, "tasks");
-    const rev = agent(`Reviewer-${t.id}`, {
-      system: "Follow .zcode/agents/soliton-reviewer.md strictly. Read-only.",
-    });
-    const revOut = await rev.ask<TaskReview>(
-      `Review ${wt} against ${baseRef}. Workspace check exit=${check.exitCode}, no-shell exit=${noShell.exitCode}.`,
-    );
+      // Integrate READY predecessor branches into this task's worktree before implementing.
+      for (const depId of t.deps) {
+        const depBranch = `zcode/task/${depId}`;
+        const m = await world.run("git", ["-C", wt, "merge", "--no-ff", "-m", `merge(${t.id}): integrate ${depId}`, depBranch]);
+        if (m.exitCode !== 0) {
+          await world.run("git", ["-C", wt, "merge", "--abort"]);
+          report({ id: t.id, title: t.title, status: "blocked", detail: `merge conflict with ${depId}` }, "tasks");
+          return { id: t.id, worktree: wt, branch, verdict: "BLOCKED", summary: `Merge conflict integrating ${depId}`, commits: [], trapNote: "" };
+        }
+      }
 
-    const logRes = await world.run("git", ["-C", wt, "log", `${baseRef}..HEAD`, "--oneline"]);
-    const commits = logRes.stdout
-      .split("\n")
-      .map((s) => s.trim())
-      .filter((s) => s.length > 0);
-    const ok = check.exitCode === 0 && noShell.exitCode === 0 && revOut.approved && commits.length > 0;
-    const verdict: TaskOutcome["verdict"] = ok ? "READY" : "NOT_READY";
-    report({ id: t.id, title: t.title, status: ok ? "ready" : "blocked", detail: revOut.summary.slice(0, 80) }, "tasks");
-    return { id: t.id, worktree: wt, branch, verdict, summary: revOut.summary, commits };
-  }),
-);
+      const implAgent = agent(`Implementer-${t.id}`, {
+        system:
+          "Follow .zcode/agents/soliton-implementer.md strictly. Edit ONLY assigned writeScope inside your " +
+          "worktree, run T0/T1, commit every tested logical unit, never push. Escalate plainly if blocked.",
+      });
+      await implAgent.ask(
+        `Worktree: ${wt} (branch ${branch}).\nTask: ${t.title}\nWrite scope: ${t.writeScope.join(", ")}\n` +
+          `Acceptance criteria:\n${t.criteria}\nCommit every tested logical unit.`,
+      );
+
+      const fixer = agent(`Fixer-${t.id}`, {
+        system: "Follow .zcode/agents/soliton-fixer.md strictly. Minimal fixes in your worktree, commit each fix.",
+      });
+      let t2Green = false;
+      for (let round = 1; round <= 2; round += 1) {
+        const v = await world.run(
+          "python3",
+          ["-I", `${wt}/tools/scripts/verify.py`, "--tier", "2", "--worktree", wt, "--base", baseRef],
+          { timeoutMs: 360_000, output: { tail: 16_384 } },
+        );
+        if (v.exitCode === 0) {
+          t2Green = true;
+          break;
+        }
+        await fixer.ask(`Worktree ${wt} failed T2 verification:\n${(v.stdout + "\n" + v.stderr).slice(-5000)}\nFix and commit.`);
+      }
+      if (!t2Green) {
+        const re = await world.run(
+          "python3",
+          ["-I", `${wt}/tools/scripts/verify.py`, "--tier", "2", "--worktree", wt, "--base", baseRef],
+          { timeoutMs: 360_000, output: { tail: 16_384 } },
+        );
+        t2Green = re.exitCode === 0;
+      }
+
+      const diffNames = await world.run("git", ["-C", wt, "diff", "--name-only", `${baseRef}..HEAD`]);
+      const touched = diffNames.stdout.split("\n").map((s) => s.trim()).filter((s) => s.length > 0);
+      const outOfScope = withinWriteScope(touched, t.writeScope);
+
+      report({ id: t.id, title: t.title, status: "reviewing", detail: `T2=${t2Green ? "pass" : "fail"}` }, "tasks");
+      const rev = agent(`Reviewer-${t.id}`, {
+        system: "Follow .zcode/agents/soliton-reviewer.md strictly. Read-only: do not edit files.",
+      });
+      const revOut = await rev.ask<TaskReview>(
+        `Review ${wt} against ${baseRef}. T2 green=${t2Green}. Out-of-scope files=${JSON.stringify(outOfScope)}.`,
+      );
+
+      const confirmedOpen: Finding[] = [];
+      for (let fi = 0; fi < revOut.findings.length; fi += 1) {
+        const f = revOut.findings[fi];
+        const conf = agent(`Verifier-${t.id}-${fi + 1}`, {
+          system: "Follow .zcode/agents/soliton-confirmer.md strictly. Read-only.",
+        });
+        const c = await conf.ask<Confirmation>(`Worktree: ${wt}, base: ${baseRef}.\nVerify: ${JSON.stringify(f)}`);
+        if (c.holds && !c.preexisting && f.severity !== "low") {
+          confirmedOpen.push(f);
+        }
+      }
+      if (confirmedOpen.length > 0) {
+        await fixer.ask(`Worktree ${wt}: fix confirmed review findings and commit:\n${JSON.stringify(confirmedOpen)}`);
+        const postFix = await world.run(
+          "python3",
+          ["-I", `${wt}/tools/scripts/verify.py`, "--tier", "2", "--worktree", wt, "--base", baseRef],
+          { timeoutMs: 360_000, output: { tail: 16_384 } },
+        );
+        t2Green = postFix.exitCode === 0;
+      }
+
+      const cleanRes = await world.run("git", ["-C", wt, "status", "--short"]);
+      const logRes = await world.run("git", ["-C", wt, "log", `${baseRef}..HEAD`, "--oneline"]);
+      const commits = logRes.stdout.split("\n").map((s) => s.trim()).filter((s) => s.length > 0);
+      const isClean = cleanRes.stdout.trim().length === 0;
+      const ok = t2Green && isClean && outOfScope.length === 0 && commits.length > 0 && (revOut.approved || confirmedOpen.length === 0);
+      const verdict: TaskOutcome["verdict"] = ok ? "READY" : "NOT_READY";
+      report(
+        { id: t.id, title: t.title, status: ok ? "ready" : "blocked", detail: revOut.summary.slice(0, 80) },
+        "tasks",
+      );
+      return {
+        id: t.id,
+        worktree: wt,
+        branch,
+        verdict,
+        summary: revOut.summary,
+        commits,
+        trapNote: outOfScope.length > 0 ? `Out-of-scope edits: ${outOfScope.join(", ")}` : "",
+      };
+    }),
+  );
+
+  for (const o of waveOutcomes) {
+    outcomeById.set(o.id, o);
+    allOutcomes.push(o);
+  }
+}
 
 phase("Re-gate merged integration worktree");
-// Join barrier: merged integration requires every ready task branch to be known.
-const readyTasks = outcomes.filter((o) => o.verdict === "READY");
+// Join barrier: merged integration requires every wave outcome to be settled.
+const readyTasks = allOutcomes.filter((o) => o.verdict === "READY");
 const mergeSlug =
   readyTasks
-    .map((t) => t.id.replace(/[^A-Za-z0-9_-]/g, ""))
+    .map((t) => t.id)
     .join("-")
     .slice(0, 32) || "studio";
 const mergeWt = `../soliton-wt/merge-${mergeSlug}`;
@@ -176,56 +340,66 @@ let mergedOk = false;
 let mergeNotes = "No READY tasks to integrate.";
 
 if (readyTasks.length > 0) {
-  await world.run("git", ["worktree", "remove", "--force", mergeWt]);
-  await world.run("git", ["branch", "-D", mergeBranch]);
   const mk = await world.run("git", ["worktree", "add", "-b", mergeBranch, mergeWt, baseRef]);
   if (mk.exitCode === 0) {
     let cleanMerge = true;
     for (const rt of readyTasks) {
       const m = await world.run("git", ["-C", mergeWt, "merge", "--no-ff", "-m", `merge(${rt.id}): integrate ${rt.branch}`, rt.branch]);
       if (m.exitCode !== 0) {
+        await world.run("git", ["-C", mergeWt, "merge", "--abort"]);
         cleanMerge = false;
         mergeNotes = `Merge conflict integrating ${rt.branch}: ${m.stderr.slice(0, 800)}`;
         break;
       }
     }
     if (cleanMerge) {
-      const mLint = await world.run("python3", ["-I", `${mergeWt}/tools/scripts/lint_no_shell.py`, "--selftest"]);
-      const mXtask = await world.run("cargo", ["test", "--manifest-path", `${mergeWt}/Cargo.toml`, "-p", "soliton-xtask"], {
-        timeoutMs: 180_000,
-        output: { tail: 16_384 },
-      });
-      const mCheck = await world.run("cargo", ["check", "--manifest-path", `${mergeWt}/Cargo.toml`, "--workspace"], {
-        timeoutMs: 300_000,
-        output: { tail: 16_384 },
-      });
-      mergedOk = mLint.exitCode === 0 && mXtask.exitCode === 0 && mCheck.exitCode === 0;
-      mergeNotes = `merged ${readyTasks.length} branch(es) into ${mergeWt}: lint=${mLint.exitCode} xtask=${mXtask.exitCode} check=${mCheck.exitCode}`;
+      const mv = await world.run(
+        "python3",
+        ["-I", `${mergeWt}/tools/scripts/verify.py`, "--tier", "2", "--worktree", mergeWt, "--base", baseRef],
+        { timeoutMs: 360_000, output: { tail: 16_384 } },
+      );
+      mergedOk = mv.exitCode === 0;
+      mergeNotes = `merged ${readyTasks.length} branch(es) into ${mergeWt}: verify.py T2 exit=${mv.exitCode}`;
     }
   } else {
-    mergeNotes = `Could not create integration worktree: ${mk.stderr.slice(0, 600)}`;
+    mergeNotes = `Refused to clobber existing integration worktree ${mergeWt}: ${mk.stderr.slice(0, 400)}`;
   }
 }
 
-const gatekeeper = agent("Studio Gatekeeper", {
+const gatekeeper = agent("Studio gatekeeper", {
   system: "Follow .zcode/agents/soliton-gatekeeper.md strictly. Read-only. Never waive regressions.",
 });
 const finalGate = await gatekeeper.ask<MergedGate>(
-  `Task outcomes:\n${JSON.stringify(outcomes, null, 2)}\n` +
+  `Task outcomes:\n${JSON.stringify(allOutcomes, null, 2)}\n` +
     `Merged integration gate: ok=${mergedOk} (${mergeNotes}).\nIssue final verdict.`,
+);
+const enforcedVerdict: MergedGate["verdict"] =
+  finalGate.verdict === "READY" && !(mergedOk && readyTasks.length === allOutcomes.length && allOutcomes.length > 0)
+    ? "NOT_READY"
+    : finalGate.verdict;
+
+phase("Record durable lessons if any emerged");
+const traps = allOutcomes.map((o) => o.trapNote).filter((s) => s.length > 0);
+const memWriter = agent("Memory writer", {
+  system: "Follow .zcode/agents/soliton-memory-writer.md strictly. Write ONLY durable non-obvious traps; skip if none.",
+});
+await memWriter.ask(
+  `Studio delivery verdict=${enforcedVerdict}. Summary: ${plan.summary}.\n` +
+    `Observed traps/notes: ${traps.length > 0 ? traps.join("; ") : "none"}.\n` +
+    `If any durable non-obvious lesson exists, record it and regenerate INDEX.md; otherwise confirm no record needed.`,
 );
 
 await artifact.markdown(
   "report",
   [
-    `# Soliton Studio Delivery Report (${finalGate.verdict})`,
+    `# Soliton Studio Delivery Report (${enforcedVerdict})`,
     "",
     `- **Run ID:** \`${run.id}\``,
     `- **Integration worktree:** \`${mergeWt}\` (\`${mergeBranch}\`)`,
     `- **Summary:** ${plan.summary}`,
     "",
     `## Task Outcomes`,
-    ...outcomes.map((o) => `- **${o.id}** (\`${o.branch}\`): **${o.verdict}** — ${o.summary} (${o.commits.length} commit(s))`),
+    ...allOutcomes.map((o) => `- **${o.id}** (\`${o.branch}\`): **${o.verdict}** — ${o.summary} (${o.commits.length} commit(s))`),
     "",
     `## Merged Tree Gate`,
     mergeNotes,
@@ -235,16 +409,16 @@ await artifact.markdown(
   ].join("\n"),
   {
     title: "Soliton Studio Report",
-    description: `${finalGate.verdict}: ${readyTasks.length}/${outcomes.length} tasks ready`,
+    description: `${enforcedVerdict}: ${readyTasks.length}/${allOutcomes.length} tasks ready`,
     primary: true,
   },
 );
 
 return {
   conclusion: finalGate.conclusion,
-  verdict: finalGate.verdict,
+  verdict: enforcedVerdict,
   integrationWorktree: mergeWt,
-  tasks: outcomes,
+  tasks: allOutcomes,
   verified: finalGate.verified,
   notCovered: finalGate.notCovered,
 };

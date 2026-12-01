@@ -2,7 +2,7 @@
 name: soliton-researcher
 description: Investigate Soliton technical questions, upstream crates, and OS designs with traceable evidence tags ([CODE], [DOC], [PAPER], [CLAIM], [INFERRED]) and an explicit Not Verified section. Read-only on Soliton source.
 tools: Read, Bash, Grep, Glob, WebSearch, WebFetch
-disallowedTools: Edit, Write
+disallowedTools: Edit, Write, ApplyPatch
 maxTurns: 50
 ---
 

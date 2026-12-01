@@ -8,11 +8,12 @@ scripts (`*.sh`, `*.bash`, `*.zsh`)** are permitted anywhere in this repository.
 |--------|------|-----------|
 | `setup_dev.py` | Arch Linux dev/test environment bootstrapper with interactive `curses` dialogs (M0/M1/Full presets, checkbox selector, plan preview, `--check`/`--dry-run`/`--selftest`), sharing `tools/toolchain-pins.toml` with `cargo xtask` | M0 (live) |
 | `lint_no_shell.py` | enforces ADR-025: forbids `*.sh`/shell shebangs repo-wide and `shell=True`/`os.system` in Python scripts, with `--selftest` negative fixtures | M0 (live) |
-| `verify.py` | T0–T3 verification driver with automated diff blast-radius classifier (`docs/plan/22-dev-workflow.md`) | M0 |
-| `vm.py` | QEMU/KVM + OVMF VVFAT/GPT runner with `flock` slot locking and QMP JSON control | M0 |
+| `verify.py` | T0–T3 verification driver with diff blast-radius classifier & `tools/no_skip.txt` enforcement (`docs/plan/22-dev-workflow.md`) | M0 (live) |
+| `lock.py` | POSIX `flock` concurrency lock manager for QEMU slots, merges, and memory commits | M0 (live) |
+| `vm.py` | QEMU/KVM + OVMF VVFAT/GPT runner with `flock` slot locking and QMP JSON control (never VMware) | M0 (live) |
+| `image.py` | UEFI ESP / GPT / Limine image builder emitting QEMU `.img` (automated) and VMware `.vmdk`/`.iso` (human interactive) | M0 (live) |
 | `wedge_probe.py` | non-destructive QMP deadlock-vs-livelock counter double-sampler | M1 |
 | `gdb/soliton_gdb.py` | GDB Python pretty-printers (`sol-pt`, `sol-handles`, `sol-ring`, `sol-eevdf`, `sol-diag-dump`) | M1 |
-| `image.py` | UEFI ESP / GPT / Limine image builder emitting QEMU `.img` (automated) and VMware `.vmdk`/`.iso` (human interactive) | M0 |
 | `bench.py` | benchmark orchestration, Linux dual-baseline capture, quantiles and claim tables | M0 |
 | `hil.py` | `Labgrid` + iPXE + PDU + USB-UART bare-metal runner (Ref A & B) | M2 |
 

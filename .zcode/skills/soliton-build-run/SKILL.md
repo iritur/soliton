@@ -1,6 +1,7 @@
 ---
 name: soliton-build-run
-description: Build, configure, boot, and debug Soliton on Arch Linux — host tool setup, pinned stable vs isolated nightly, worktree builds, QEMU/KVM for automated/AI tests vs VMware Workstation/Player for owner human interactive tests. Use before any build, VM boot, or benchmark.
+description: Build, configure, boot, and debug Soliton on Arch Linux — toolchains, worktrees, QEMU/KVM (automated) vs VMware (human).
+when_to_use: Load before any Soliton build, setup_dev/xtask invocation, VM boot, or disk-image task.
 ---
 
 # Soliton build, boot & VM targets

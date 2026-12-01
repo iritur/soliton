@@ -1,6 +1,7 @@
 ---
 name: soliton-testing
-description: Soliton's T0-T5 tiered verification matrix, diff blast-radius rules, count-vs-time gating (ADR-019), QEMU-only automation, no_skip.txt, mutation builds, and no-degradation rules. Use when choosing or analyzing tests and benchmarks.
+description: Soliton T0-T5 verification tiers, verify.py diff classifier, no_skip.txt, count-vs-time gating (ADR-019), and QEMU-only automation.
+when_to_use: Load when choosing verification tiers, running verify.py, analyzing failures, or evaluating benchmark A/B regressions.
 ---
 
 # Soliton tiered verification (ADR-024, `docs/plan/22-dev-workflow.md`)

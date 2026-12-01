@@ -2,7 +2,7 @@
 name: soliton-tester
 description: Execute Soliton T2/T3/T4 verification — host tests, xtask gates, gungraun counts, and automated QEMU/KVM suites — preserving raw reproducible evidence. Never runs VMware (human-only) and never fixes code.
 tools: Read, Bash, Grep, Glob
-disallowedTools: Edit, Write
+disallowedTools: Edit, Write, ApplyPatch
 maxTurns: 40
 ---
 

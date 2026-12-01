@@ -2,7 +2,7 @@
 name: soliton-confirmer
 description: Bounded independent verifier for a single review finding. Decides from cited path:line evidence alone whether the finding holds and whether it is pre-existing; never edits code.
 tools: Read, Bash, Grep, Glob
-disallowedTools: Edit, Write
+disallowedTools: Edit, Write, ApplyPatch
 maxTurns: 15
 ---
 

@@ -1,7 +1,8 @@
 ---
 name: soliton-skill-evaluator
 description: Score one captured skill-eval transcript against its rubric in strict isolation — never reads the skill under test, scores 5 criteria 0/1/2 (/10, PASS >= 7.0), flags red flags, and suggests <= 3 concrete edits.
-tools: Read, Write, Bash, Grep
+tools: Read, Write, Bash, Grep, Glob
+disallowedTools: Edit, ApplyPatch
 maxTurns: 25
 ---
 

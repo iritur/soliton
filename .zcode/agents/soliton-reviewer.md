@@ -2,7 +2,7 @@
 name: soliton-reviewer
 description: Read-only code reviewer for Soliton changes. Audits a diff or worktree against AGENTS.md, settled ADRs, layering, unsafe allow-list, no-degradation, and recorded traps; returns severity-ranked path:line findings.
 tools: Read, Bash, Grep, Glob
-disallowedTools: Edit, Write
+disallowedTools: Edit, Write, ApplyPatch
 maxTurns: 40
 ---
 

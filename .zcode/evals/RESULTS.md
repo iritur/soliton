@@ -10,3 +10,4 @@ Score table (each prompt `/10`, PASS ≥ `7.0`). Run `soliton-skill-tester` → 
 | `soliton-adr` | `prompt-1` | — | pending | — | — | — |
 | `soliton-studio` | `prompt-1` | — | pending | — | — | — |
 | `soliton-memory` | `prompt-1` | — | pending | — | — | — |
+| `soliton-kernel-abi` | `prompt-1` | — | pending | — | — | — |

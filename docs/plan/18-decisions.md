@@ -578,8 +578,9 @@ package-shipped. KDL is the configuration language for what a person edits to sh
 their desktop: shell modules, keybindings, window rules, panel layouts, per-application
 settings — small files, parsed by UI components in their own sandboxed processes, so the
 kdl-rs defects are containment problems for the supervisor rather than kernel problems.
-JSON only as generated interchange. No YAML anywhere (its own ecosystem's deprecation
-and the survey's findings).
+JSON only as generated interchange. No YAML anywhere in Soliton's own formats (platform-mandated
+YAML in third-party host tooling — GitHub Actions `.github/workflows/*.yml` and ZCode `.zcode/`
+frontmatter/workflow headers — is the sole narrow carve-out).
 
 **Refinement (2026-12-01, when the owner asked whether JSON should be the main format
 given its measured speed).** JSON is the fastest of the three (typed 278 MB/s against

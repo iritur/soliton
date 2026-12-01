@@ -1,6 +1,7 @@
 ---
 name: soliton-decisions
-description: Compact lookup of Soliton's 26 settled ADRs and memory retrieval rules. Load before proposing architecture, tooling, config, packaging, diagnostics, or toolchain changes so settled choices are never re-litigated without meeting their reversal conditions.
+description: Compact lookup of Soliton's 26 settled ADRs and memory retrieval rules so settled choices are never re-litigated.
+when_to_use: Load before proposing architecture, tooling, config, packaging, diagnostics, or toolchain changes.
 ---
 
 # Soliton settled decisions (ADR-001..026)

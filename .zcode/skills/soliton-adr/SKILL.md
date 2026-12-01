@@ -1,6 +1,7 @@
 ---
 name: soliton-adr
-description: When a Soliton choice requires an Architecture Decision Record in docs/plan/18-decisions.md and how to write one with weighted criteria C1-C7 and a mandatory reversal condition.
+description: When a Soliton choice needs an ADR in docs/plan/18-decisions.md and how to score C1-C7 with a mandatory reversal condition.
+when_to_use: Load when drafting, amending, or reversing an Architecture Decision Record in docs/plan/18-decisions.md.
 ---
 
 # Writing a Soliton ADR (`docs/plan/18-decisions.md`)

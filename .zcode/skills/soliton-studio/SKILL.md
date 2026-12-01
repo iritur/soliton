@@ -1,6 +1,7 @@
 ---
 name: soliton-studio
-description: Orchestrate Soliton development — route requests between direct role agents and saved workflows (soliton-gated-change, soliton-studio, soliton-bench), enforce dedicated git worktrees (../soliton-wt/<id>), logical commits on green tests, QEMU-only automation, and memory updates.
+description: Orchestrate Soliton development — route agents vs saved workflows, enforce ../soliton-wt/<id> worktrees, logical commits, and QEMU-only automation.
+when_to_use: Load when coordinating multi-step Soliton changes, launching or amending workflows, or landing worktree branches.
 ---
 
 # Soliton development studio

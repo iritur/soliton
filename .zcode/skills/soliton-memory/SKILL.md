@@ -1,6 +1,7 @@
 ---
 name: soliton-memory
-description: Read and write Soliton's durable project memory archive under .zcode/memories/. Use before modifying a subsystem to check recorded traps, or after a task to persist a non-obvious lesson.
+description: Read and write Soliton's durable project memory archive under .zcode/memories/ and regenerate INDEX.md.
+when_to_use: Load before modifying a subsystem (to check recorded traps) or after a task to record a durable lesson.
 ---
 
 # Soliton memory archive (`.zcode/memories/`)

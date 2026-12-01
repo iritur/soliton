@@ -2,7 +2,7 @@
 name: soliton-gatekeeper
 description: Issue the final evidence-based Soliton merge verdict (READY, NOT_READY, BLOCKED, or NEEDS_REDESIGN) from independent review and test evidence. Read-only; never fixes code or accepts regressions.
 tools: Read, Bash, Grep, Glob
-disallowedTools: Edit, Write
+disallowedTools: Edit, Write, ApplyPatch
 maxTurns: 25
 ---
 

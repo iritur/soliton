@@ -12,11 +12,10 @@ Read, in this order: `README.md`, `docs/README.md`, `docs/plan/17-architecture.m
 
 ```
 cargo metadata --no-deps                              # the workspace parses
-cargo check --workspace                               # every stub compiles on a host
-python3 -I tools/scripts/setup_dev.py                 # Arch Linux interactive TUI env setup (--check / --dry-run)
-python3 -I tools/scripts/lint_no_shell.py --selftest  # zero-shell policy lint + negative fixture
+python3 -I tools/scripts/verify.py --tier 2           # authoritative T2 gate (lint, hooks, fmt, clippy, xtask, tests, no_skip)
+python3 -I tools/scripts/setup_dev.py                 # Arch Linux interactive TUI env setup (--check / --kvm / --tune-sysctl)
 cargo xtask doctor                                    # host readiness audit against ADR-024 (tools/toolchain-pins.toml)
-cargo xtask selftest                                  # profile validator, ELF size check, toml_lite, xtask LOC cap
+cargo xtask lint --selftest                           # unsafe allow-list, zero-#![feature], layer graph, per-CPU, ADRs
 ```
 
 ## Architecture
@@ -50,7 +49,7 @@ the plan and the decisions.
 - **Config languages** (ADR-022). Machine-facing files — kernel profiles, component
   manifests, package recipes/metadata, tool config — are TOML. KDL is for human-edited UI
   configuration (shell, keybindings, window rules) only; JSON is generated interchange;
-  no YAML.
+  no YAML in Soliton formats (narrow carve-out only for GitHub CI and ZCode `.zcode/` headers).
 - **Dev scripting** (ADR-025). **Zero shell scripts (`*.sh`, `shell=True`, `os.system`)**
   anywhere. Python 3 (`python3 -I`, stdlib-first + PEP 723/`uv`, `tools/scripts/`) owns all
   dev scripting (QEMU/QMP, GDB, images, hooks, CI, stats, HIL); no `asyncio` in sync hooks.
@@ -70,12 +69,12 @@ the plan and the decisions.
 
 ## ZCode harness (`.zcode/`)
 
-- **Roles:** `.zcode/agents/soliton-*.md` (planner, implementer, fixer, reviewer, confirmer,
-  tester, gatekeeper, researcher, memory-writer, skill-tester, skill-evaluator).
-- **Skills:** `.zcode/skills/soliton-{build-run,testing,decisions,adr,studio,memory}/`.
+- **Roles:** `.zcode/agents/soliton-*.md` (12 roles: planner, architect, implementer, fixer,
+  reviewer, confirmer, tester, gatekeeper, researcher, memory-writer, skill-tester, skill-evaluator).
+- **Skills:** `.zcode/skills/soliton-{build-run,testing,decisions,adr,studio,memory,kernel-abi}/`.
 - **Workflows:** `.zcode/workflows/soliton-{gated-change,studio,bench}.dwf.ts`.
-- **Hooks:** `.zcode/config.json` runs fail-closed Python `PreToolUse` guards
-  (`guard_edits.py`, `guard_bash.py`) — zero `.sh`, tests-hold, policy pins, release-gate.
+- **Hooks:** `.zcode/config.json` runs shell-free `"type": "process"` Python hooks
+  (`guard_{edits,bash,post_bash,stop}.py`) — zero `.sh`, tests-hold, policy/harness pins, worktree & release-gate.
 - **Memories & evals:** grep `.zcode/memories/INDEX.md` before changing a subsystem; run
   `.zcode/evals/` after editing any skill.
 

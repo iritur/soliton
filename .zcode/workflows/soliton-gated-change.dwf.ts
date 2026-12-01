@@ -1,10 +1,10 @@
 /* zcode-workflow
-description: "Gated single-task workflow for Soliton: creates a dedicated git worktree under ../soliton-wt/<task_id>, verifies baseline, implements with logical commits, runs deterministic T1/T2/QEMU gates in a bounded fix loop, performs read-only review with pipelined per-finding confirmation, re-gates, and delivers a gate verdict + markdown report."
+description: "Gated single-task workflow for Soliton: validates task_id, creates an isolated git worktree under ../soliton-wt/<task_id>, verifies the baseline inside the worktree, implements with logical commits, runs deterministic verify.py T2 gates in a bounded fix loop, performs read-only review with per-finding independent confirmation (re-running full T2 after any review fix), verifies read-only diff integrity, and delivers a strict gate verdict + primary markdown report."
 whenToUse: "One bounded Soliton feature, bug fix, or optimization that needs isolated worktree execution, independent review/confirmation, and a strict gate verdict. Use soliton-studio for multi-task delivery."
 args:
   task_id:
     type: string
-    description: "Short slug for worktree ../soliton-wt/<task_id> and branch zcode/task/<task_id>"
+    description: "File-safe slug (lowercase letters, digits, dot, dash, underscore) for ../soliton-wt/<task_id>"
     required: true
   task:
     type: string
@@ -83,28 +83,47 @@ artifact.table("stages", {
   ],
 });
 
-const taskId = String(args.task_id).trim();
+const rawTaskId = String(args.task_id).trim();
+if (!/^[a-z0-9][a-z0-9._-]{0,40}$/.test(rawTaskId)) {
+  throw new Error(`Invalid task_id "${rawTaskId}": must match ^[a-z0-9][a-z0-9._-]{0,40}$`);
+}
 const taskPrompt = String(args.task).trim();
 const baseRef = String(args.base ?? "main").trim();
-const wtPath = `../soliton-wt/${taskId}`;
-const branch = `zcode/task/${taskId}`;
+const wtPath = `../soliton-wt/${rawTaskId}`;
+const branch = `zcode/task/${rawTaskId}`;
+
+async function runFullVerify(): Promise<{ ok: boolean; output: string }> {
+  const res = await world.run(
+    "python3",
+    ["-I", `${wtPath}/tools/scripts/verify.py`, "--tier", "2", "--worktree", wtPath, "--base", baseRef],
+    { timeoutMs: 360_000, output: { tail: 16_384 } },
+  );
+  return {
+    ok: res.exitCode === 0,
+    output: [res.stdout, res.stderr].filter((s) => s.length > 0).join("\n"),
+  };
+}
 
 phase("Create isolated worktree and verify baseline");
-log(`Setting up worktree ${wtPath} on branch ${branch} from ${baseRef}`);
+log(`Creating worktree ${wtPath} on branch ${branch} from ${baseRef}`);
 const wt = await world.run("git", ["worktree", "add", "-b", branch, wtPath, baseRef]);
 if (wt.exitCode !== 0) {
-  throw new Error(`Failed to create worktree ${wtPath}: ${wt.stderr.slice(0, 1200)}`);
+  throw new Error(
+    `Refusing to overwrite existing worktree/branch ${wtPath} (${branch}): ${wt.stderr.slice(0, 800)}`,
+  );
 }
-const baseLint = await world.run("python3", ["-I", `${wtPath}/tools/scripts/lint_no_shell.py`, "--selftest"]);
-const baseXtask = await world.run("cargo", ["xtask", "selftest"], { timeoutMs: 120_000 });
+const baseCheck = await runFullVerify();
 report(
   {
     stage: "baseline",
-    status: baseLint.exitCode === 0 && baseXtask.exitCode === 0 ? "pass" : "warn",
-    detail: `worktree=${wtPath} lint=${baseLint.exitCode} xtask=${baseXtask.exitCode}`,
+    status: baseCheck.ok ? "pass" : "fail",
+    detail: baseCheck.ok ? `baseline T2 green in ${wtPath}` : "baseline T2 failed on base ref",
   },
   "stages",
 );
+if (!baseCheck.ok) {
+  throw new Error(`Baseline T2 failed in ${wtPath} before any edits:\n${baseCheck.output.slice(-2500)}`);
+}
 
 phase("Implement task in isolated worktree");
 const implementer = agent("Implementer", {
@@ -119,9 +138,12 @@ const impl = await implementer.ask<ImplSummary>(
     `Implement cleanly, add tests for new behavior (P12), run T0/T1 checks inside ${wtPath}, ` +
     `and commit each tested logical unit.`,
 );
-report({ stage: "implement", status: "done", detail: `${impl.commits.length} commit(s), ${impl.changedFiles.length} file(s)` }, "stages");
+report(
+  { stage: "implement", status: "done", detail: `${impl.commits.length} commit(s), ${impl.changedFiles.length} file(s)` },
+  "stages",
+);
 
-phase("Run deterministic verification and bounded fix loop");
+phase("Verify implementation with bounded fix loop");
 const fixer = agent("Fixer", {
   system:
     "Follow .zcode/agents/soliton-fixer.md strictly. Apply minimal fixes in the assigned worktree, " +
@@ -130,83 +152,99 @@ const fixer = agent("Fixer", {
 let gatesGreen = false;
 let lastGateErr = "";
 for (let round = 1; round <= 3; round += 1) {
-  const noShell = await world.run("python3", ["-I", `${wtPath}/tools/scripts/lint_no_shell.py`, "--selftest"]);
-  const check = await world.run("cargo", ["check", "--manifest-path", `${wtPath}/Cargo.toml`, "--workspace"], {
-    timeoutMs: 300_000,
-    output: { tail: 16_384 },
-  });
-  const xtask = await world.run("cargo", ["test", "--manifest-path", `${wtPath}/Cargo.toml`, "-p", "soliton-xtask"], {
-    timeoutMs: 180_000,
-    output: { tail: 16_384 },
-  });
-  if (noShell.exitCode === 0 && check.exitCode === 0 && xtask.exitCode === 0) {
+  const check = await runFullVerify();
+  if (check.ok) {
     gatesGreen = true;
     break;
   }
-  lastGateErr = [noShell.stderr, check.stderr, xtask.stderr].filter((s) => s.length > 0).join("\n---\n");
-  log(`Verification round ${round} failed; dispatching fixer.`);
+  lastGateErr = check.output;
+  log(`T2 verification failed (round ${round}); dispatching fixer.`);
   await fixer.ask(
-    `Worktree ${wtPath} failed deterministic verification (round ${round}):\n${lastGateErr.slice(-6000)}\n` +
+    `Worktree ${wtPath} failed deterministic T2 verification (round ${round}):\n${lastGateErr.slice(-6000)}\n` +
       `Fix the root cause cleanly and commit the fix inside ${wtPath}.`,
   );
 }
-report({ stage: "verify", status: gatesGreen ? "pass" : "fail", detail: gatesGreen ? "lint + workspace check + xtask tests passed" : "fix loop exhausted" }, "stages");
+if (!gatesGreen) {
+  // Always re-check after the final round's fixer commit.
+  const finalCheck = await runFullVerify();
+  gatesGreen = finalCheck.ok;
+  lastGateErr = finalCheck.output;
+}
+report(
+  { stage: "verify", status: gatesGreen ? "pass" : "fail", detail: gatesGreen ? "verify.py T2 green" : "fix loop exhausted" },
+  "stages",
+);
 
-phase("Independent review and pipelined finding confirmation");
-const reviewer = agent("Reviewer", {
+phase("Review changes and confirm each finding");
+const beforeReviewStatus = await world.run("git", ["-C", wtPath, "status", "--porcelain"]);
+const reviewer = agent("Code reviewer", {
   system:
     "Follow .zcode/agents/soliton-reviewer.md strictly. Read-only: do not edit any file. " +
     "Ask what breaks, violates ADRs/layering/unsafe rules, or misses tests. Escalate plainly if blocked.",
 });
 const review = await reviewer.ask<ReviewResult>(
   `Review worktree ${wtPath} against ${baseRef} (changed files: ${impl.changedFiles.join(", ")}). ` +
-    `Focus: ${impl.reviewFocus}. Do not edit files.`,
+    `Focus: ${impl.reviewFocus}. Do not edit any file.`,
 );
 
 const confirmed: ConfirmedFinding[] = await Promise.all(
   review.findings.map(async (f, i) => {
-    const confirmer = agent(`Confirmer-${i + 1}`, {
+    const confirmer = agent(`Finding verifier ${i + 1}`, {
       system:
         "Follow .zcode/agents/soliton-confirmer.md strictly. Read-only: verify this one finding from cited lines alone.",
     });
     const c = await confirmer.ask<Confirmation>(
       `Worktree: ${wtPath}, base: ${baseRef}.\nVerify finding: ${JSON.stringify(f)}`,
     );
-    return {
+    const entry: ConfirmedFinding = {
       ...f,
       status: c.holds ? "verified" : "unconfirmed",
       preexisting: c.preexisting,
       disposition: !c.holds ? "refuted" : c.preexisting ? "pre-existing" : "open",
     };
+    report(entry);
+    return entry;
   }),
 );
 
+const afterReviewStatus = await world.run("git", ["-C", wtPath, "status", "--porcelain"]);
+if (afterReviewStatus.stdout !== beforeReviewStatus.stdout) {
+  throw new Error(`Read-only review stage modified worktree ${wtPath} unexpectedly.`);
+}
+
 const actionable = confirmed.filter((f) => f.disposition === "open" && f.severity !== "low");
 if (actionable.length > 0) {
-  log(`Applying ${actionable.length} confirmed review finding(s).`);
+  log(`Fixing ${actionable.length} confirmed review finding(s) and re-running full T2.`);
   await fixer.ask(
     `Worktree ${wtPath}: fix these confirmed review findings and commit each logical fix:\n` +
       JSON.stringify(actionable, null, 2),
   );
-  const recheck = await world.run("cargo", ["check", "--manifest-path", `${wtPath}/Cargo.toml`, "--workspace"], {
-    timeoutMs: 300_000,
-    output: { tail: 16_384 },
-  });
-  if (recheck.exitCode === 0) {
-    for (const item of actionable) {
-      item.disposition = "fixed";
-    }
-    gatesGreen = true;
-  } else {
-    gatesGreen = false;
-    lastGateErr = recheck.stderr;
+  const recheck = await runFullVerify();
+  gatesGreen = recheck.ok;
+  lastGateErr = recheck.output;
+  if (recheck.ok) {
+    // Independently verify each actionable finding was actually resolved in the diff.
+    await Promise.all(
+      actionable.map(async (item, i) => {
+        const reconfirm = agent(`Fix verifier ${i + 1}`, {
+          system: "Read-only: verify whether the cited finding has been resolved in the worktree.",
+        });
+        const res = await reconfirm.ask<Confirmation>(
+          `Worktree: ${wtPath}, base: ${baseRef}.\nDoes this defect STILL hold after the fix? ${JSON.stringify(item)}`,
+        );
+        if (!res.holds) {
+          item.disposition = "fixed";
+        }
+      }),
+    );
   }
 }
+const openActionable = confirmed.filter((f) => f.disposition === "open" && f.severity !== "low");
 report(
   {
     stage: "review",
-    status: actionable.every((f) => f.disposition === "fixed") ? "pass" : "warn",
-    detail: `${confirmed.length} finding(s), ${actionable.length} actionable`,
+    status: openActionable.length === 0 ? "pass" : "warn",
+    detail: `${confirmed.length} finding(s), ${openActionable.length} still open`,
   },
   "stages",
 );
@@ -214,35 +252,48 @@ report(
 if (!gatesGreen) {
   await hole<void>(
     "Manual escalation for failing gate",
-    `Worktree ${wtPath} failed deterministic gates after bounded retries.\nError tail:\n${lastGateErr.slice(-3000)}`,
+    `Worktree ${wtPath} failed deterministic T2 verification after bounded retries.\nError tail:\n${lastGateErr.slice(-3000)}`,
   );
+  const afterHole = await runFullVerify();
+  gatesGreen = afterHole.ok;
+  lastGateErr = afterHole.output;
 }
 
 phase("Final gate verdict and report");
 const gitStatus = await world.run("git", ["-C", wtPath, "status", "--short"]);
 const gitLog = await world.run("git", ["-C", wtPath, "log", `${baseRef}..HEAD`, "--oneline"]);
+const isClean = gitStatus.stdout.trim().length === 0;
+const hasCommits = gitLog.stdout.trim().length > 0;
 const gatekeeper = agent("Gatekeeper", {
   system:
-    "Follow .zcode/agents/soliton-gatekeeper.md strictly. Read-only. Issue READY only when all evidence is green, " +
-    "working tree is clean (all logical units committed), and zero open confirmed medium/high findings remain.",
+    "Follow .zcode/agents/soliton-gatekeeper.md strictly. Read-only. Issue READY only when verify.py T2 is green, " +
+    "the worktree is clean with committed logical units, and zero open confirmed medium/high findings remain.",
 });
 const gate = await gatekeeper.ask<GateVerdict>(
   `Issue final verdict for ${wtPath} (branch ${branch}).\n` +
-    `Gates green: ${gatesGreen}\n` +
-    `Clean status output:\n${gitStatus.stdout || "(clean)"}\n` +
+    `Deterministic T2 green: ${gatesGreen}\n` +
+    `Clean working tree: ${isClean}\n` +
+    `Has commits: ${hasCommits}\n` +
     `Commits:\n${gitLog.stdout}\n` +
     `Confirmed findings:\n${JSON.stringify(confirmed)}`,
 );
-report({ stage: "gate", status: gate.verdict, detail: gate.conclusion }, "stages");
+
+// Enforce deterministic gate floor programmatically: Gatekeeper cannot override a red T2 or dirty tree.
+const finalVerdict: GateVerdict["verdict"] =
+  gate.verdict === "READY" && (!gatesGreen || !isClean || !hasCommits || openActionable.length > 0)
+    ? "NOT_READY"
+    : gate.verdict;
+report({ stage: "gate", status: finalVerdict, detail: gate.conclusion }, "stages");
 
 await artifact.markdown(
   "report",
   [
-    `# Soliton Gated Change — \`${taskId}\` (${gate.verdict})`,
+    `# Soliton Gated Change — \`${rawTaskId}\` (${finalVerdict})`,
     "",
     `- **Run ID:** \`${run.id}\``,
     `- **Worktree:** \`${wtPath}\` (branch \`${branch}\`)`,
-    `- **Verdict:** **${gate.verdict}**`,
+    `- **Verdict:** **${finalVerdict}**`,
+    `- **T2 green:** ${gatesGreen} · **Clean tree:** ${isClean}`,
     "",
     `## Conclusion`,
     gate.conclusion,
@@ -259,15 +310,15 @@ await artifact.markdown(
     ...(gate.notCovered.length > 0 ? gate.notCovered.map((v) => `- ${v}`) : ["- none"]),
   ].join("\n"),
   {
-    title: `Gated Change Report (${taskId})`,
-    description: `${gate.verdict}: ${gate.conclusion.slice(0, 180)}`,
+    title: `Gated Change Report (${rawTaskId})`,
+    description: `${finalVerdict}: ${gate.conclusion.slice(0, 180)}`,
     primary: true,
   },
 );
 
 return {
   conclusion: gate.conclusion,
-  verdict: gate.verdict,
+  verdict: finalVerdict,
   worktree: wtPath,
   branch,
   findings: confirmed,
