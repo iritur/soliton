@@ -668,6 +668,19 @@ and closes signature, versioned-interface and Wasm AOT requirements in one unifi
 Estimated new glue is ~5–8k lines because solver, chunker, generation tree and Linux build
 container are all reused.
 
+**Refinement (2026-12-01, after auditing Elpe `pmeunier/elpe` & `elpe/elpe`, study `17` §5.1).**
+Elpe's Rust backend (`pmeunier/elpe/Cargo.toml`) is `AGPL-3.0-or-later` and its OCaml
+bytecode recipe VM + `.deb`/`elfedit` + gRPC split are rejected for Soliton. Five of Elpe's
+mechanisms strengthen `sol-pkg` and `sol-forge` cleanly: (1) **dual input→output hash
+pinning (`forge.outputs.lock`)** for early cutoff and incremental non-determinism detection;
+(2) **CycloneDX SBOM** derived directly from `Cargo.lock`/`recipe.toml` plus optional
+**ISO/IEC 18670 SWHID** source-tree archival fallback for dead upstream URLs; (3) **zero
+arbitrary maintainer/install scripts** — users, service records and `/var` skeletons are
+declarative build data only; (4) **ephemeral `sol pkg shell <pkgs...>`** via temporary
+zero-blit `.solgen` overlays without mutating `refs/active`; and (5) **stage-0 QEMU
+`-snapshot` double-build bootstrap** plus optional cgroup-v2 NUMA/L3 job placement for
+parallel `sol-forge` builds.
+
 **What would reverse this.** If AerynOS ships a signed, cryptographic-CAS `stone` v2 with
 SAT version constraints and zero-blit mounts — or if `sol-storage` Pager projection cannot
 match direct RedoxFS read throughput within 5 % at M4, forcing a materialized-generation

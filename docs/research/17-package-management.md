@@ -178,6 +178,43 @@ activation and read-time integrity), F (`A34` swap-not-patch, `A35` closed depth
 tree folding to one root hash, `A36` content-defined chunking, `A38` power-cut-tested
 barrier-sequenced publish — 108,280 cuts, zero third states).
 
+### 5.1 Addendum — Elpe (`nest.pijul.com/pmeunier/elpe` & `elpe/elpe`, audited 2026-12-01)
+
+Elpe (Pierre-Marie Meunier, experimental — *"not for production"*) combines Nix-like
+immutable stores (`/opt/elpe/<blake3>`) with conventional Debian/Ubuntu binary packages,
+pairing an embedded sandboxed OCaml bytecode VM frontend (`eval-vm`, no ambient I/O — only
+curated C-stub host callbacks) with a Rust gRPC daemon (`elped`, Linux namespaces/cgroups,
+`elfedit`, `elpe-sched`) `[DOC nest.pijul.com/elpe/elpe/tree/README.md; doc/internals/design.md]`.
+
+* **Licence & code verdict — REJECT code:** `pmeunier/elpe`'s Rust workspace `Cargo.toml`
+  declares **`license = "AGPL-3.0-or-later"`** `[CODE pmeunier/elpe:Cargo.toml]` (while the
+  reorganized `elpe/elpe` root/OCaml tree carries `Apache-2.0` `[CODE elpe/elpe:LICENSE]`).
+  `AGPL-3.0-or-later` is incompatible with Soliton's `MIT OR Apache-2.0` tree (`20-reuse-map.md`
+  Rule 2). We also reject Elpe's OCaml recipe language (violates ADR-022 TOML + F `A35`
+  non-Turing-complete trees), `.deb` wrapping / `elfedit` RPATH patching (unnecessary on a
+  greenfield OS with `Pager`-projected generation views), and cross-language gRPC
+  (Elpe's own README notes error-translation edge cases across OCaml/Rust).
+* **Five best-in-class design patterns adopted into Soliton (`sol-pkg` / `sol-forge`, ADR-023 refinement):**
+  1. **Dual input-hash → output-hash Merkle lock (`outputs.lock`)**: pins both input closure
+     hash and output hash (`blake3sums`), giving both early cutoff (skip downstream rebuilds
+     on identical output) and immediate CI detection of non-deterministic builds
+     `[DOC elpe/elpe:README.md; design.org]`.
+  2. **Zero-drift CycloneDX SBOM + ISO/IEC 18670 SWHID archival fallback**: derive SBOMs
+     directly from `Cargo.lock`/`recipe.toml` and allow optional `swhid` (`swh:1:dir:...`)
+     source-tree verification so builds survive dead upstream URLs via Software Heritage
+     `[DOC elpe/elpe:doc/operations/software-heritage.md]`.
+  3. **Zero maintainer scripts — offline declarative state synthesis**: users/groups, service
+     records and `/var` skeletons are pure build-output data, never arbitrary install scripts
+     `[DOC elpe/elpe:doc/internals/design.md]` (reinforces ADR-025 zero-`.sh` & ADR-023
+     sandboxed hooks).
+  4. **Ephemeral zero-install shells (`sol pkg shell <pkgs...>`)**: trivial and zero-blit on
+     Soliton — `sol-pkg` projects a temporary in-memory `.solgen` overlay over `/sol/store/chunks/`
+     for the shell's lifetime without mutating `refs/active` or needing privilege.
+  5. **Stage-0 QEMU double-build bootstrap & `elpe-sched` disjoint CPU placement**: boot a
+     read-only seed VM (`-snapshot`), rebuild the builder twice, assert bit-for-bit identity
+     (M3/M5 gate); pin parallel `sol-forge` jobs to disjoint L3/NUMA cores via cgroup-v2 on
+     Linux dev hosts `[DOC elpe/elpe:README.md; doc/operations/farm.md]`.
+
 ---
 
 ## 6. Best-in-class: what Soliton builds (ADR-023)
