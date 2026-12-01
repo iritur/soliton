@@ -12,6 +12,8 @@ auditing, Cargo linker setup, and kernel-profile validation to `cargo xtask`.
 Usage:
   python3 -I tools/scripts/setup_dev.py                     # interactive curses TUI
   python3 -I tools/scripts/setup_dev.py --check             # audit host readiness only
+  python3 -I tools/scripts/setup_dev.py --kvm enable        # enable KVM modules + persist + usermod -aG kvm
+  python3 -I tools/scripts/setup_dev.py --kvm disable       # unload/blacklist KVM + remove user from kvm group
   python3 -I tools/scripts/setup_dev.py --tune-sysctl       # inspect/lower perf_event_paranoid now
   python3 -I tools/scripts/setup_dev.py --tune-sysctl --perf-paranoid 0 --yes
   python3 -I tools/scripts/setup_dev.py --profile m0 --dry-run
@@ -41,12 +43,35 @@ REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 PINS_PATH = (REPO_ROOT / "tools" / "toolchain-pins.toml").resolve()
 LINT_NO_SHELL = (REPO_ROOT / "tools" / "scripts" / "lint_no_shell.py").resolve()
 SYSCTL_DEST = "/etc/sysctl.d/99-soliton-dev.conf"
+KVM_LOAD_CONF = "/etc/modules-load.d/99-soliton-kvm.conf"
+KVM_DISABLE_CONF = "/etc/modprobe.d/99-soliton-kvm-disable.conf"
+VALID_KVM_MODES = ("enable", "disable")
 VALID_PERF_LEVELS = (1, 0, -1)
 PERF_LEVEL_LABELS: dict[int, str] = {
     1: "1 (rr & samply user+kernel sampling; blocks system-wide CPU tracepoints)",
     0: "0 (recommended: +perf kvm --guest & raw CPU events without root)",
     -1: "-1 (unrestricted: all perf events allowed for single-user dev workstation)",
 }
+
+
+def render_kvm_load_conf(vendor_mod: str) -> str:
+    if vendor_mod not in ("kvm_intel", "kvm_amd"):
+        raise ValueError(f"unsupported KVM vendor module: {vendor_mod}")
+    return (
+        "# Soliton OS — auto-load KVM modules at boot (ADR-024)\n"
+        "kvm\n"
+        f"{vendor_mod}\n"
+    )
+
+
+def render_kvm_disable_conf() -> str:
+    return (
+        "# Soliton OS — disable KVM kernel modules at boot\n"
+        "blacklist kvm\n"
+        "blacklist kvm_intel\n"
+        "blacklist kvm_amd\n"
+        "install kvm /usr/bin/false\n"
+    )
 
 
 def render_sysctl_conf(perf_level: int, kptr_restrict: int = 0) -> str:
@@ -101,6 +126,11 @@ class HostSnapshot:
     rustup_toolchains: set[str]
     kvm_rw: bool
     in_kvm_group: bool
+    kvm_session_active: bool
+    cpu_virt_module: str | None
+    kvm_module_loaded: bool
+    kvm_disabled_conf: bool
+    virt_env: str
     perf_paranoid: int | None
     kptr_restrict: int | None
     doctor: dict[str, Any] | None
@@ -176,19 +206,15 @@ def _run_python(args: list[str], *, check: bool = True) -> subprocess.CompletedP
     return subprocess.run(["/usr/bin/python3", "-I", *args], cwd=REPO_ROOT, shell=False, check=check)
 
 
-def _install_sysctl_conf(perf_level: int, kptr_restrict: int = 0) -> None:
-    content = render_sysctl_conf(perf_level, kptr_restrict)
-    with tempfile.NamedTemporaryFile("w", encoding="utf-8", prefix="soliton-sysctl-", delete=False) as tf:
+def _sudo_install_text(content: str, dest: str) -> None:
+    if dest not in {SYSCTL_DEST, KVM_LOAD_CONF, KVM_DISABLE_CONF}:
+        raise ValueError(f"disallowed root config destination: {dest}")
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", prefix="soliton-conf-", delete=False) as tf:
         tf.write(content)
         tmp_path = tf.name
     try:
         subprocess.run(
-            ["/usr/bin/sudo", "/usr/bin/install", "-m", "0644", tmp_path, SYSCTL_DEST],
-            shell=False,
-            check=True,
-        )
-        subprocess.run(
-            ["/usr/bin/sudo", "/usr/bin/sysctl", "--load", SYSCTL_DEST],
+            ["/usr/bin/sudo", "/usr/bin/install", "-m", "0644", tmp_path, dest],
             shell=False,
             check=True,
         )
@@ -196,9 +222,49 @@ def _install_sysctl_conf(perf_level: int, kptr_restrict: int = 0) -> None:
         Path(tmp_path).unlink(missing_ok=True)
 
 
+def _sudo_remove_conf(dest: str) -> None:
+    if dest not in {KVM_LOAD_CONF, KVM_DISABLE_CONF}:
+        raise ValueError(f"disallowed root config removal target: {dest}")
+    subprocess.run(["/usr/bin/sudo", "/usr/bin/rm", "-f", dest], shell=False, check=True)
+
+
+def _install_sysctl_conf(perf_level: int, kptr_restrict: int = 0) -> None:
+    _sudo_install_text(render_sysctl_conf(perf_level, kptr_restrict), SYSCTL_DEST)
+    subprocess.run(
+        ["/usr/bin/sudo", "/usr/bin/sysctl", "--load", SYSCTL_DEST],
+        shell=False,
+        check=True,
+    )
+
+
+def _enable_kvm_modules(vendor_mod: str) -> None:
+    if vendor_mod not in ("kvm_intel", "kvm_amd"):
+        raise ValueError(f"unsupported KVM vendor module: {vendor_mod}")
+    if Path(KVM_DISABLE_CONF).is_file():
+        _sudo_remove_conf(KVM_DISABLE_CONF)
+    _sudo_install_text(render_kvm_load_conf(vendor_mod), KVM_LOAD_CONF)
+    subprocess.run(["/usr/bin/sudo", "/usr/bin/modprobe", "kvm"], shell=False, check=True)
+    subprocess.run(["/usr/bin/sudo", "/usr/bin/modprobe", vendor_mod], shell=False, check=True)
+
+
+def _disable_kvm_modules() -> None:
+    for mod in ("kvm_intel", "kvm_amd", "kvm"):
+        subprocess.run(["/usr/bin/sudo", "/usr/bin/modprobe", "-r", mod], shell=False, check=False)
+    if Path(KVM_LOAD_CONF).is_file():
+        _sudo_remove_conf(KVM_LOAD_CONF)
+    _sudo_install_text(render_kvm_disable_conf(), KVM_DISABLE_CONF)
+
+
 def _add_user_kvm_group() -> None:
     user = pwd.getpwuid(os.getuid()).pw_name
     subprocess.run(["/usr/bin/sudo", "/usr/bin/usermod", "-aG", "kvm", user], shell=False, check=True)
+    print(c(YELLOW, f"  Note: added `{user}` to group `kvm`. Run `newgrp kvm` or re-login to activate in current shell."))
+
+
+def _remove_user_kvm_group() -> None:
+    user = pwd.getpwuid(os.getuid()).pw_name
+    subprocess.run(["/usr/bin/sudo", "/usr/bin/gpasswd", "-d", user, "kvm"], shell=False, check=True)
+    print(c(YELLOW, f"  Note: removed `{user}` from group `kvm` (takes full effect on next login)."))
 
 
 # ---------------------------------------------------------------------------
@@ -298,12 +364,52 @@ def probe_host(pins: dict[str, Any], *, run_xtask: bool = True) -> HostSnapshot:
     except OSError:
         kvm_rw = False
 
+    user_name = pwd.getpwuid(os.getuid()).pw_name
     in_kvm_group = False
+    kvm_session_active = False
     try:
-        kvm_gid = grp.getgrnam("kvm").gr_gid
-        in_kvm_group = kvm_gid in os.getgroups()
+        kvm_entry = grp.getgrnam("kvm")
+        kvm_session_active = kvm_entry.gr_gid in os.getgroups()
+        in_kvm_group = kvm_session_active or (user_name in kvm_entry.gr_mem)
     except KeyError:
         in_kvm_group = False
+        kvm_session_active = False
+
+    cpu_virt_module: str | None = None
+    cpuinfo = Path("/proc/cpuinfo")
+    if cpuinfo.is_file():
+        for line in cpuinfo.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if line.startswith("flags"):
+                tokens = set(line.split(":", 1)[1].split())
+                if "vmx" in tokens:
+                    cpu_virt_module = "kvm_intel"
+                elif "svm" in tokens:
+                    cpu_virt_module = "kvm_amd"
+                break
+
+    kvm_module_loaded = False
+    proc_mods = Path("/proc/modules")
+    if proc_mods.is_file():
+        loaded = {
+            line.split()[0]
+            for line in proc_mods.read_text(encoding="utf-8", errors="ignore").splitlines()
+            if line.strip()
+        }
+        kvm_module_loaded = bool(loaded & {"kvm", "kvm_intel", "kvm_amd"})
+
+    kvm_disabled_conf = Path(KVM_DISABLE_CONF).is_file()
+
+    virt_env = "none"
+    if Path("/usr/bin/systemd-detect-virt").is_file():
+        vr = subprocess.run(
+            ["/usr/bin/systemd-detect-virt"],
+            shell=False,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if vr.stdout.strip():
+            virt_env = vr.stdout.strip()
 
     perf_paranoid: int | None = None
     pfile = Path("/proc/sys/kernel/perf_event_paranoid")
@@ -344,6 +450,11 @@ def probe_host(pins: dict[str, Any], *, run_xtask: bool = True) -> HostSnapshot:
         rustup_toolchains=rustup_toolchains,
         kvm_rw=kvm_rw,
         in_kvm_group=in_kvm_group,
+        kvm_session_active=kvm_session_active,
+        cpu_virt_module=cpu_virt_module,
+        kvm_module_loaded=kvm_module_loaded,
+        kvm_disabled_conf=kvm_disabled_conf,
+        virt_env=virt_env,
         perf_paranoid=perf_paranoid,
         kptr_restrict=kptr_restrict,
         doctor=doctor_data,
@@ -351,7 +462,11 @@ def probe_host(pins: dict[str, Any], *, run_xtask: bool = True) -> HostSnapshot:
 
 
 def group_status(
-    g: GroupSpec, snap: HostSnapshot, pins: dict[str, Any], target_perf: int = 0
+    g: GroupSpec,
+    snap: HostSnapshot,
+    pins: dict[str, Any],
+    target_perf: int = 0,
+    kvm_mode: str = "enable",
 ) -> tuple[str, int, int]:
     """Returns ('OK'|'PARTIAL'|'MISS', ready_count, total_count)."""
     total = 0
@@ -386,10 +501,18 @@ def group_status(
                 ready += 1
             if snap.kptr_restrict is not None and snap.kptr_restrict <= 0:
                 ready += 1
-        elif act == "kvm_group":
-            total += 1
-            if snap.kvm_rw:
-                ready += 1
+        elif act == "kvm_toggle":
+            total += 2
+            if kvm_mode == "enable":
+                if snap.kvm_rw and snap.kvm_module_loaded and not snap.kvm_disabled_conf:
+                    ready += 1
+                if snap.in_kvm_group:
+                    ready += 1
+            else:
+                if (not snap.kvm_module_loaded) and snap.kvm_disabled_conf:
+                    ready += 1
+                if not snap.in_kvm_group:
+                    ready += 1
         elif act == "xtask_setup_cargo":
             total += 1
             cfg = (REPO_ROOT / ".cargo" / "config.toml")
@@ -415,12 +538,79 @@ def group_status(
 # Execution plan builder
 # ---------------------------------------------------------------------------
 
+def build_kvm_steps(snap: HostSnapshot, kvm_mode: str) -> list[PlanStep]:
+    if kvm_mode not in VALID_KVM_MODES:
+        raise ValueError(f"unsupported kvm mode: {kvm_mode}")
+    steps: list[PlanStep] = []
+    if kvm_mode == "enable":
+        if snap.cpu_virt_module is not None:
+            need_mod = (
+                (not snap.kvm_module_loaded)
+                or (not snap.kvm_rw)
+                or snap.kvm_disabled_conf
+                or (not Path(KVM_LOAD_CONF).is_file())
+            )
+            if need_mod:
+                steps.append(
+                    PlanStep(
+                        phase="Host KVM",
+                        label=f"Enable & persist KVM modules (`kvm`, `{snap.cpu_virt_module}` -> {KVM_LOAD_CONF})",
+                        needs_sudo=True,
+                        kind="kvm_enable",
+                        args=(snap.cpu_virt_module,),
+                        preview=(
+                            f"sudo rm -f {KVM_DISABLE_CONF} && sudo install -m 0644 <conf> {KVM_LOAD_CONF} "
+                            f"&& sudo modprobe kvm && sudo modprobe {snap.cpu_virt_module}"
+                        ),
+                    )
+                )
+        if not snap.in_kvm_group:
+            steps.append(
+                PlanStep(
+                    phase="Host KVM",
+                    label="Add current user to `kvm` group (`usermod -aG kvm`)",
+                    needs_sudo=True,
+                    kind="kvm_group_add",
+                    args=(),
+                    preview="sudo usermod -aG kvm $USER",
+                )
+            )
+    else:
+        if snap.kvm_module_loaded or (not snap.kvm_disabled_conf) or Path(KVM_LOAD_CONF).is_file():
+            steps.append(
+                PlanStep(
+                    phase="Host KVM",
+                    label=f"Unload KVM modules & persist blacklist ({KVM_DISABLE_CONF})",
+                    needs_sudo=True,
+                    kind="kvm_disable",
+                    args=(),
+                    preview=(
+                        f"sudo modprobe -r kvm_intel kvm_amd kvm; sudo rm -f {KVM_LOAD_CONF} "
+                        f"&& sudo install -m 0644 <blacklist> {KVM_DISABLE_CONF}"
+                    ),
+                )
+            )
+        if snap.in_kvm_group:
+            steps.append(
+                PlanStep(
+                    phase="Host KVM",
+                    label="Remove current user from `kvm` group (`gpasswd -d $USER kvm`)",
+                    needs_sudo=True,
+                    kind="kvm_group_remove",
+                    args=(),
+                    preview="sudo gpasswd -d $USER kvm",
+                )
+            )
+    return steps
+
+
 def build_plan(
     selected_ids: set[str],
     groups: list[GroupSpec],
     snap: HostSnapshot,
     pins: dict[str, Any],
     target_perf: int = 0,
+    kvm_mode: str = "enable",
 ) -> list[PlanStep]:
     steps: list[PlanStep] = []
     chosen = [g for g in groups if g.group_id in selected_ids]
@@ -551,17 +741,8 @@ def build_plan(
                 preview="uv tool install labgrid",
             )
         )
-    if "kvm_group" in chosen_actions and not snap.in_kvm_group:
-        steps.append(
-            PlanStep(
-                phase="HIL & host tuning",
-                label="Add current user to `kvm` group for QEMU/KVM access",
-                needs_sudo=True,
-                kind="kvm_group",
-                args=(),
-                preview="sudo usermod -aG kvm $USER",
-            )
-        )
+    if "kvm_toggle" in chosen_actions:
+        steps.extend(build_kvm_steps(snap, kvm_mode))
     if "sysctl_perf" in chosen_actions:
         need_perf = snap.perf_paranoid is None or snap.perf_paranoid > target_perf
         need_kptr = snap.kptr_restrict is None or snap.kptr_restrict > 0
@@ -657,8 +838,14 @@ def execute_step(step: PlanStep) -> None:
         _run_opam(["install", "-y", "herdtools7"])
     elif step.kind == "uv_labgrid":
         _run_uv(["tool", "install", "labgrid"])
-    elif step.kind == "kvm_group":
+    elif step.kind == "kvm_enable":
+        _enable_kvm_modules(step.args[0])
+    elif step.kind == "kvm_disable":
+        _disable_kvm_modules()
+    elif step.kind == "kvm_group_add":
         _add_user_kvm_group()
+    elif step.kind == "kvm_group_remove":
+        _remove_user_kvm_group()
     elif step.kind == "sysctl_perf":
         perf_level = int(step.args[0]) if step.args else 0
         kptr_val = int(step.args[1]) if len(step.args) > 1 else 0
@@ -691,6 +878,7 @@ def print_audit_table(
     pins: dict[str, Any],
     optional_manual: dict[str, str],
     target_perf: int = 0,
+    kvm_mode: str = "enable",
 ) -> int:
     doc = snap.doctor
     score = (
@@ -700,11 +888,11 @@ def print_audit_table(
     )
     print_banner(
         "Soliton OS — Arch Linux Development Environment Audit (ADR-024 / ADR-025)",
-        f"Host: {snap.os_name} · Python {snap.python_version} · {score}",
+        f"Host: {snap.os_name} (virt={snap.virt_env}) · Python {snap.python_version} · {score}",
     )
     print()
     for g in groups:
-        st, ready, total = group_status(g, snap, pins, target_perf)
+        st, ready, total = group_status(g, snap, pins, target_perf, kvm_mode)
         color = GREEN if st == "OK" else (YELLOW if st == "PARTIAL" else RED)
         badge = c(color + BOLD, f"[{st:<7}]")
         print(f"  {badge} {c(BOLD, g.title):<56} {ready:>2}/{total:<2}  ({g.milestone} · {g.tiers})")
@@ -719,6 +907,23 @@ def print_audit_table(
     print()
     if snap.has_rust_conflict:
         print(c(YELLOW, "  ! Arch `rust` package detected — setup will swap `rust` -> `rustup`."))
+    if snap.cpu_virt_module is None:
+        hint = (
+            "In VMware: shut down VM -> Processors -> check `Virtualize Intel VT-x/EPT or AMD-V/RVI` (`vhv.enable = TRUE`)."
+            if snap.virt_env == "vmware"
+            else "Enable Intel VT-x (+ VT-d) or AMD-V/SVM (+ IOMMU) in UEFI/BIOS."
+        )
+        print(c(YELLOW, f"  ! CPU exposes neither `vmx` nor `svm` (virt={snap.virt_env}) — /dev/kvm cannot load yet."))
+        print(c(DIM, f"    {hint}"))
+    elif (not snap.kvm_rw) or (not snap.in_kvm_group):
+        print(
+            c(
+                YELLOW,
+                f"  ! KVM ({snap.cpu_virt_module}): /dev/kvm={'rw' if snap.kvm_rw else 'missing'}, "
+                f"kvm-group={'yes' if snap.in_kvm_group else 'no'}.",
+            )
+        )
+        print(c(DIM, "    Fix now: python3 -I tools/scripts/setup_dev.py --kvm enable"))
     if snap.perf_paranoid is not None and snap.perf_paranoid > target_perf:
         print(
             c(
@@ -910,8 +1115,9 @@ def _tui_checkbox_dialog(
     pins: dict[str, Any],
     optional_manual: dict[str, str],
     target_perf: int,
-) -> tuple[str, set[str], int]:
-    """Dialog 2: split-pane checkbox selector + inspector. Returns ('preview'|'back'|'quit', selected, target_perf)."""
+    kvm_mode: str,
+) -> tuple[str, set[str], int, str]:
+    """Dialog 2: split-pane checkbox selector + inspector. Returns ('preview'|'back'|'quit', selected, target_perf, kvm_mode)."""
     idx = 0
     while True:
         stdscr.erase()
@@ -920,7 +1126,7 @@ def _tui_checkbox_dialog(
             stdscr,
             0,
             0,
-            f" Soliton Dev Setup — Select Components ({len(selected)}/{len(groups)} · perf_paranoid target={target_perf}) ".ljust(w - 1),
+            f" Soliton Dev Setup — Select ({len(selected)}/{len(groups)} · KVM={kvm_mode} · perf={target_perf}) ".ljust(w - 1),
             w,
             curses.color_pair(6) | curses.A_BOLD,
         )
@@ -936,7 +1142,7 @@ def _tui_checkbox_dialog(
         scroll = max(0, idx - visible + 1)
         for row_i, g in enumerate(groups[scroll : scroll + visible]):
             gi = scroll + row_i
-            st, ready, total = group_status(g, snap, pins, target_perf)
+            st, ready, total = group_status(g, snap, pins, target_perf, kvm_mode)
             mark = "x" if g.group_id in selected else " "
             y = 2 + row_i
             line = f"[{mark}] {g.title}"
@@ -1003,7 +1209,30 @@ def _tui_checkbox_dialog(
             for act in cur.actions:
                 if ry >= pane_h - 1:
                     break
-                if act == "sysctl_perf":
+                if act == "kvm_toggle":
+                    mod_txt = snap.cpu_virt_module or f"no vmx/svm ({snap.virt_env})"
+                    kvm_ok = (snap.kvm_rw and snap.in_kvm_group) if kvm_mode == "enable" else ((not snap.kvm_module_loaded) and snap.kvm_disabled_conf and (not snap.in_kvm_group))
+                    _safe_addnstr(
+                        stdscr,
+                        ry,
+                        rx + 1,
+                        f"{'✓' if kvm_ok else '✗'} KVM ({mod_txt}): /dev/kvm={'rw' if snap.kvm_rw else 'no'} -> {kvm_mode} (press 'v')",
+                        rw - 1,
+                        curses.color_pair(2) if kvm_ok else curses.color_pair(3),
+                    )
+                    ry += 1
+                    if ry < pane_h - 1:
+                        grp_ok = snap.in_kvm_group if kvm_mode == "enable" else (not snap.in_kvm_group)
+                        _safe_addnstr(
+                            stdscr,
+                            ry,
+                            rx + 1,
+                            f"{'✓' if grp_ok else '✗'} kvm group (usermod): {'member' if snap.in_kvm_group else 'not member'}",
+                            rw - 1,
+                            curses.color_pair(2) if grp_ok else curses.color_pair(3),
+                        )
+                        ry += 1
+                elif act == "sysctl_perf":
                     ok_p = snap.perf_paranoid is not None and snap.perf_paranoid <= target_perf
                     sym = "✓" if ok_p else "✗"
                     col = curses.color_pair(2) if ok_p else curses.color_pair(3)
@@ -1034,15 +1263,15 @@ def _tui_checkbox_dialog(
         if ry + 2 < pane_h:
             _safe_addnstr(stdscr, pane_h - 2, rx, f"Manual AUR: {', '.join(optional_manual.keys())}", rw, curses.A_DIM)
 
-        footer = " ↑/↓ Move · Space Toggle · p:Perf(1/0/-1) · 1:M0 2:M1 3:Full · a/n:All/None · Enter:Preview · q:Quit "
+        footer = " ↑/↓ Move · Space Toggle · v:KVM(en/dis) · p:Perf(1/0/-1) · 1:M0 2:M1 3:Full · a/n · Enter:Preview · q:Quit "
         _safe_addnstr(stdscr, h - 1, 1, footer, w - 2, curses.A_REVERSE)
         stdscr.refresh()
 
         ch = stdscr.getch()
         if ch in (ord("q"), ord("Q")):
-            return "quit", selected, target_perf
+            return "quit", selected, target_perf, kvm_mode
         if ch in (ord("b"), ord("B"), 27):
-            return "back", selected, target_perf
+            return "back", selected, target_perf, kvm_mode
         if ch in (curses.KEY_UP, ord("k")):
             idx = (idx - 1) % len(groups)
         elif ch in (curses.KEY_DOWN, ord("j")):
@@ -1053,6 +1282,8 @@ def _tui_checkbox_dialog(
                 selected.remove(gid)
             else:
                 selected.add(gid)
+        elif ch in (ord("v"), ord("V")):
+            kvm_mode = "disable" if kvm_mode == "enable" else "enable"
         elif ch in (ord("p"), ord("P")):
             cur_i = VALID_PERF_LEVELS.index(target_perf) if target_perf in VALID_PERF_LEVELS else 1
             target_perf = VALID_PERF_LEVELS[(cur_i + 1) % len(VALID_PERF_LEVELS)]
@@ -1067,7 +1298,7 @@ def _tui_checkbox_dialog(
         elif ch in (ord("n"), ord("N")):
             selected.clear()
         elif ch in (curses.KEY_ENTER, 10, 13):
-            return "preview", selected, target_perf
+            return "preview", selected, target_perf, kvm_mode
 
 
 def _tui_confirm_dialog(stdscr: Any, steps: list[PlanStep]) -> str:
@@ -1142,6 +1373,7 @@ def run_curses_tui(
     pins: dict[str, Any],
     optional_manual: dict[str, str],
     target_perf: int,
+    kvm_mode: str,
 ) -> tuple[str, list[PlanStep]]:
     """Drives the multi-dialog curses flow and returns ('install'|'dry_run'|'audit'|'quit', steps)."""
 
@@ -1151,6 +1383,7 @@ def run_curses_tui(
         _init_colors()
         selected: set[str] = set(presets["m0"])
         perf_level = target_perf
+        cur_kvm = kvm_mode
 
         while True:
             choice = _tui_welcome_dialog(stdscr, snap)
@@ -1162,14 +1395,14 @@ def run_curses_tui(
                 selected = set(presets[choice])
 
             while True:
-                act, selected, perf_level = _tui_checkbox_dialog(
-                    stdscr, groups, selected, presets, snap, pins, optional_manual, perf_level
+                act, selected, perf_level, cur_kvm = _tui_checkbox_dialog(
+                    stdscr, groups, selected, presets, snap, pins, optional_manual, perf_level, cur_kvm
                 )
                 if act == "quit":
                     return "quit", []
                 if act == "back":
                     break
-                steps = build_plan(selected, groups, snap, pins, perf_level)
+                steps = build_plan(selected, groups, snap, pins, perf_level, cur_kvm)
                 confirm = _tui_confirm_dialog(stdscr, steps)
                 if confirm == "quit":
                     return "quit", []
@@ -1187,25 +1420,32 @@ def run_plain_interactive(
     pins: dict[str, Any],
     optional_manual: dict[str, str],
     target_perf: int,
+    kvm_mode: str,
 ) -> tuple[str, list[PlanStep]]:
-    print_audit_table(groups, snap, pins, optional_manual, target_perf)
+    print_audit_table(groups, snap, pins, optional_manual, target_perf, kvm_mode)
     print("Choose setup preset:")
     print("  [1] M0 Foundations (Recommended)")
-    print("  [2] M1 Kernel & Verification (+ host perf/KVM sysctl tuning)")
+    print("  [2] M1 Kernel & Verification (+ host KVM & perf sysctl tuning)")
     print("  [3] Full M0-M5 Stack")
-    print(f"  [4] Tune host sysctl only (perf_event_paranoid -> {target_perf}, kptr_restrict -> 0)")
-    print("  [5] Dry-run M0 plan")
+    print(f"  [4] Tune host sysctl + KVM ({kvm_mode}, perf_event_paranoid -> {target_perf})")
+    print("  [5] Enable KVM (modprobe + persist + usermod -aG kvm)")
+    print("  [6] Disable KVM (unload + blacklist + remove from kvm group)")
+    print("  [7] Dry-run M0 plan")
     print("  [q] Quit")
     ans = input("\nSelection [1]: ").strip().lower() or "1"
     if ans == "q":
         return "quit", []
+    if ans == "7":
+        return "dry_run", build_plan(set(presets["m0"]), groups, snap, pins, target_perf, kvm_mode)
     if ans == "5":
-        return "dry_run", build_plan(set(presets["m0"]), groups, snap, pins, target_perf)
-    if ans == "4":
-        steps = build_plan({"host_tuning"}, groups, snap, pins, target_perf)
+        steps = build_kvm_steps(snap, "enable")
+    elif ans == "6":
+        steps = build_kvm_steps(snap, "disable")
+    elif ans == "4":
+        steps = build_plan({"host_tuning"}, groups, snap, pins, target_perf, kvm_mode)
     else:
         key = {"1": "m0", "2": "m1", "3": "full"}.get(ans, "m0")
-        steps = build_plan(set(presets[key]), groups, snap, pins, target_perf)
+        steps = build_plan(set(presets[key]), groups, snap, pins, target_perf, kvm_mode)
     print_plan_summary(steps)
     go = input("Proceed with installation? [y/N]: ").strip().lower()
     if go in ("y", "yes"):
@@ -1236,6 +1476,11 @@ def run_selftest() -> int:
         rustup_toolchains=set(),
         kvm_rw=False,
         in_kvm_group=False,
+        kvm_session_active=False,
+        cpu_virt_module="kvm_intel",
+        kvm_module_loaded=False,
+        kvm_disabled_conf=True,
+        virt_env="none",
         perf_paranoid=2,
         kptr_restrict=1,
         doctor=None,
@@ -1243,15 +1488,39 @@ def run_selftest() -> int:
     for lvl in VALID_PERF_LEVELS:
         rendered = render_sysctl_conf(lvl, 0)
         assert f"kernel.perf_event_paranoid = {lvl}" in rendered
+    assert "kvm_intel" in render_kvm_load_conf("kvm_intel")
+    assert "blacklist kvm" in render_kvm_disable_conf()
     assert "host_tuning" in presets["m1"] and "host_tuning" in presets["full"]
-    steps_full = build_plan(set(presets["full"]), groups, fake_snap, pins, target_perf=0)
+    steps_full = build_plan(set(presets["full"]), groups, fake_snap, pins, target_perf=0, kvm_mode="enable")
     kinds = [s.kind for s in steps_full]
     assert "pacman_remove" in kinds, "expected rust->rustup conflict removal step"
     assert "pacman_install" in kinds, "expected pacman batch install step"
     assert "rustup_toolchain" in kinds and "rustup_nightly" in kinds, "expected both rustup toolchains"
-    assert "sysctl_perf" in kinds and "kvm_group" in kinds, "expected sysctl & kvm steps"
+    assert "sysctl_perf" in kinds and "kvm_enable" in kinds and "kvm_group_add" in kinds, "expected sysctl + KVM enable + usermod steps"
     assert "xtask_setup_cargo" in kinds and "xtask_verify_env" in kinds, "expected xtask handoff steps"
     assert "rr" in optional_manual and "schbench" in optional_manual, "expected AUR guidance entries"
+
+    active_kvm_snap = HostSnapshot(
+        is_arch=True,
+        os_name="Arch Linux (selftest-disable)",
+        python_version="3.14.10",
+        installed_pacman=set(),
+        has_rust_conflict=False,
+        has_rustup=True,
+        rustup_toolchains=set(),
+        kvm_rw=True,
+        in_kvm_group=True,
+        kvm_session_active=True,
+        cpu_virt_module="kvm_intel",
+        kvm_module_loaded=True,
+        kvm_disabled_conf=False,
+        virt_env="none",
+        perf_paranoid=0,
+        kptr_restrict=0,
+        doctor=None,
+    )
+    dis_kinds = [s.kind for s in build_kvm_steps(active_kvm_snap, "disable")]
+    assert dis_kinds == ["kvm_disable", "kvm_group_remove"], f"unexpected disable steps: {dis_kinds}"
 
     # Real non-mutating probe on this host (exercises `cargo xtask doctor --json`).
     real_snap = probe_host(pins, run_xtask=True)
@@ -1276,6 +1545,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--check", action="store_true", help="Audit host readiness and exit (no changes).")
     parser.add_argument("--profile", choices=["m0", "m1", "full"], help="Select preset non-interactively.")
     parser.add_argument(
+        "--kvm",
+        choices=["enable", "disable"],
+        default=None,
+        help="Enable KVM (modprobe + /etc/modules-load.d + usermod -aG kvm) or disable KVM (unload + blacklist + gpasswd -d).",
+    )
+    parser.add_argument(
         "--tune-sysctl",
         action="store_true",
         help="Check and apply host perf/KVM sysctl tuning (/etc/sysctl.d/99-soliton-dev.conf) only.",
@@ -1299,10 +1574,11 @@ def main(argv: list[str] | None = None) -> int:
     pins, groups, presets, optional_manual = load_pins()
     default_perf = int(pins.get("host_sysctl", {}).get("perf_event_paranoid", 0))
     target_perf = default_perf if args.perf_paranoid is None else args.perf_paranoid
+    kvm_mode = args.kvm or "enable"
     snap = probe_host(pins, run_xtask=True)
 
     if args.check:
-        rc = print_audit_table(groups, snap, pins, optional_manual, target_perf)
+        rc = print_audit_table(groups, snap, pins, optional_manual, target_perf, kvm_mode)
         sys.stdout.flush()
         if find_bin("cargo"):
             _run_cargo(["xtask", "doctor"], check=False)
@@ -1311,13 +1587,24 @@ def main(argv: list[str] | None = None) -> int:
     if not snap.is_arch:
         print(c(YELLOW, f"Warning: detected `{snap.os_name}` — this setup targets Arch Linux (`pacman`)."))
 
-    if args.tune_sysctl:
+    if args.kvm and not args.profile and not args.tune_sysctl:
         print_banner(
-            "Host Sysctl Tuning Check",
-            f"Current: perf_event_paranoid={snap.perf_paranoid}, kptr_restrict={snap.kptr_restrict}  ->  Target: {target_perf}, 0",
+            f"Host KVM Control — {args.kvm.upper()}",
+            f"CPU virt={snap.cpu_virt_module or 'none'} (env={snap.virt_env}) · /dev/kvm={'rw' if snap.kvm_rw else 'missing'} · kvm-group={'yes' if snap.in_kvm_group else 'no'}",
         )
-        print(c(DIM, f"  Level meaning: {PERF_LEVEL_LABELS[target_perf]}\n"))
-        steps = build_plan({"host_tuning"}, groups, snap, pins, target_perf)
+        if args.kvm == "enable" and snap.cpu_virt_module is None:
+            print(
+                c(
+                    YELLOW,
+                    "\n  ! Warning: CPU exposes neither `vmx` nor `svm` — kernel KVM modules cannot load until virtualization is exposed.",
+                )
+            )
+            if snap.virt_env == "vmware":
+                print(c(DIM, "    VMware fix: shut down VM -> Processors -> check `Virtualize Intel VT-x/EPT or AMD-V/RVI` (`vhv.enable = TRUE`)."))
+            else:
+                print(c(DIM, "    BIOS/UEFI fix: enable Intel VT-x (+ VT-d) or AMD-V/SVM (+ IOMMU)."))
+            print(c(DIM, "    Still ensuring `usermod -aG kvm $USER` so permissions are ready once enabled.\n"))
+        steps = build_kvm_steps(snap, args.kvm)
         if args.dry_run or not steps:
             return run_steps_with_progress(steps, dry_run=args.dry_run)
         if not args.yes:
@@ -1325,14 +1612,34 @@ def main(argv: list[str] | None = None) -> int:
             if not sys.stdin.isatty():
                 print(c(RED, "Non-interactive stdin without --yes; aborting."))
                 return 2
-            ans = input("Apply host sysctl tuning now? [y/N]: ").strip().lower()
+            ans = input(f"Apply KVM `{args.kvm}` now? [y/N]: ").strip().lower()
+            if ans not in ("y", "yes"):
+                print("Cancelled.")
+                return 0
+        return run_steps_with_progress(steps, dry_run=False)
+
+    if args.tune_sysctl:
+        print_banner(
+            "Host Sysctl Tuning Check",
+            f"Current: perf_event_paranoid={snap.perf_paranoid}, kptr_restrict={snap.kptr_restrict}  ->  Target: {target_perf}, 0",
+        )
+        print(c(DIM, f"  Level meaning: {PERF_LEVEL_LABELS[target_perf]}\n"))
+        steps = build_plan({"host_tuning"}, groups, snap, pins, target_perf, kvm_mode)
+        if args.dry_run or not steps:
+            return run_steps_with_progress(steps, dry_run=args.dry_run)
+        if not args.yes:
+            print_plan_summary(steps)
+            if not sys.stdin.isatty():
+                print(c(RED, "Non-interactive stdin without --yes; aborting."))
+                return 2
+            ans = input("Apply host sysctl & KVM tuning now? [y/N]: ").strip().lower()
             if ans not in ("y", "yes"):
                 print("Cancelled.")
                 return 0
         return run_steps_with_progress(steps, dry_run=False)
 
     if args.profile:
-        steps = build_plan(set(presets[args.profile]), groups, snap, pins, target_perf)
+        steps = build_plan(set(presets[args.profile]), groups, snap, pins, target_perf, kvm_mode)
         if args.dry_run:
             return run_steps_with_progress(steps, dry_run=True)
         if not args.yes:
@@ -1349,15 +1656,15 @@ def main(argv: list[str] | None = None) -> int:
     # Interactive mode: full-screen curses dialogs on a real TTY, ANSI fallback otherwise.
     use_curses = (not args.plain) and sys.stdin.isatty() and sys.stdout.isatty()
     if use_curses:
-        action, steps = run_curses_tui(groups, presets, snap, pins, optional_manual, target_perf)
+        action, steps = run_curses_tui(groups, presets, snap, pins, optional_manual, target_perf, kvm_mode)
     else:
-        action, steps = run_plain_interactive(groups, presets, snap, pins, optional_manual, target_perf)
+        action, steps = run_plain_interactive(groups, presets, snap, pins, optional_manual, target_perf, kvm_mode)
 
     if action == "quit":
         print("Cancelled — no changes made.")
         return 0
     if action == "audit":
-        rc = print_audit_table(groups, snap, pins, optional_manual, target_perf)
+        rc = print_audit_table(groups, snap, pins, optional_manual, target_perf, kvm_mode)
         sys.stdout.flush()
         if find_bin("cargo"):
             _run_cargo(["xtask", "doctor"], check=False)

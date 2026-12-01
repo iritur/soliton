@@ -103,11 +103,11 @@ pacman = ["cargo-llvm-cov", "z3"]
 cargo = ["cargo-vet@0.10.3"]
 
 [groups.host_tuning]
-title = "Host perf/KVM sysctl tuning (perf_event_paranoid, kptr, kvm)"
+title = "Host KVM (enable/disable + usermod) & perf sysctl tuning"
 milestone = "M1"
 tiers = "T3-T5"
-description = "Lowers kernel.perf_event_paranoid (default 0; choose 1, 0, or -1) & kptr_restrict=0 via /etc/sysctl.d/99-soliton-dev.conf so perf kvm, rr, and samply work without root; adds user to `kvm` group."
-actions = ["sysctl_perf", "kvm_group"]
+description = "Enables or disables KVM modules (kvm_intel/kvm_amd + /etc/modules-load.d or /etc/modprobe.d blacklist + usermod -aG kvm / gpasswd -d) and lowers perf_event_paranoid & kptr_restrict via /etc/sysctl.d/99-soliton-dev.conf."
+actions = ["kvm_toggle", "sysctl_perf"]
 
 [groups.hil]
 title = "Bare-metal HIL controller (Labgrid via uv)"
