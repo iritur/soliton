@@ -163,6 +163,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "soliton-logs"
+version = "0.0.0"
+dependencies = [
+ "sol-component",
+ "sol-runtime",
+]
+
+[[package]]
 name = "soliton-net"
 version = "0.0.0"
 dependencies = [

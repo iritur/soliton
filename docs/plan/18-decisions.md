@@ -201,8 +201,40 @@ unaffected by the latter — `08`, verification B2).
 through `cargo xtask`, which owns the nightly pin. Every crate that can build and test on a
 host does so on stable.
 
-**What would reverse this.** A stabilisation that removes the remaining nightly uses is
-adopted, not resisted.
+**Refinement (2026-12-01, when the owner asked whether to use `rust-nightly` for the latest
+features or different Rust versions per system part).**
+
+1. **Nightly `-Z` flags yes; unstable `#![feature(...)]` in source code NO.** As of Rust
+   1.100 (verified in `08` §3.2), nearly every feature OS kernels historically needed nightly
+   for is already **stable**: `#[unsafe(naked)]` (1.88), `Allocator` / `Box::new_in` /
+   `Vec::new_in` (1.100), never type `!` (1.100), `core::error::Error` (1.81), `#[target_feature]`
+   on safe functions (1.86), 128-bit `asm!` vector regs (1.99), `-Zub-checks` via
+   `debug-assertions`, and Tier 2 `x86_64-unknown-none`. Because Rust ships stable every six
+   weeks, staying on pinned stable loses at most six weeks on stabilized features while
+   avoiding the bit-rot that trapped Theseus (`nightly-2023-10-27`), broke Fomos (issue #4),
+   and taxes Asterinas (~22 `#![feature]`s) and DragonOS (17 `#![feature]`s). Source code
+   across `kernel/`, `system/`, `ui/`, `apps/` and `tools/` therefore forbids `#![feature(...)]`
+   by policy lint (any rare exception — e.g. `custom_test_frameworks` if ever used — requires
+   an audited allow-list entry). Nightly is used strictly for **compiler/cargo `-Z` flags**
+   that have no stable path (`-Zbuild-std`, `-Zjson-target-spec`, `Miri`, `debug-kasan`,
+   `KCFI`, `CET`, `cargo-fuzz`, `-Zemit-stack-sizes`, opt-in Cranelift).
+2. **Never split compiler versions across OS subsystems.** Putting `kernel/`, `system/`,
+   `ui/` or `apps/` on different `rust-toolchain.toml` pins breaks single-workspace
+   `Cargo.lock`, `cargo check --workspace`, `cargo-hakari`, `sccache` and `rust-analyzer`,
+   diverges clippy/warning sets, and hits non-stable `"Rust"` ABI changes (1.88 and 1.100
+   both changed it). One stable source contract governs the entire tree.
+3. **Allowed boundary-isolated toolchain *roles* (never mixed in one build or link unit):**
+   (a) workspace default pinned stable (`rust-toolchain.toml`, bumped on the 6-week train);
+   (b) one repo-wide pinned nightly owned by `xtask` (`CARGO_TARGET_DIR=target/nightly`,
+   bumped monthly in its own PR, zero `#![feature]` in source so bumps stay painless);
+   (c) self-managed T4 verification toolchains (`Kani`, `Verus`) compiling the same stable
+   source files; and (d) the M2+ `x86_64-unknown-soliton` `std` fork, rebased strictly onto
+   **stable release tags** of `rust-lang/rust`, never floating nightly.
+
+**What would reverse this.** A stabilisation that removes the remaining nightly `-Z` uses is
+adopted, not resisted. A single `#![feature(...)]` may enter the allow-list only if it
+delivers a measured efficiency or safety win impossible on stable Rust and is tracked for
+removal on stabilisation.
 
 ---
 
@@ -363,8 +395,9 @@ A38). Its generations — a closed tree folding to one root hash — make an upd
 rollback a selection (A34, A35).
 
 **Decision.** RedoxFS, vendored, with the pre-header flush barrier and a power-cut model test;
-a content-addressed, immutable system image with atomic switching; packages with signed
-headers and per-entry hashes after Redox's `pkgar`.
+a content-addressed, immutable system image with atomic switching; signed packages into the
+content-addressed store. *(Amended 2026-12-01 by ADR-023: Redox's `pkgar` is kept as a
+verification-first design reference only, not vendored code — `.solpkg` replaces it.)*
 
 **What would reverse this.** RedoxFS failing its crash tests after the fix, in which case EFS
 (`03`) is the fallback.
@@ -486,6 +519,11 @@ a deterministic component simulator; `tests-hold` and `release-gate` hooks; eval
 configuration; a one-page `AGENTS.md`. Adapt: the intent → spec → plan → diff → review →
 claim route for anything larger than a one-line fix. Not adopted: the single-file `xtask`.
 
+**Consequences / refinement (2026-12-01).** Detailed and refined by ADR-024 (strict T0–T5
+verification tiers, diff blast-radius classifier, 2026 Rust OS instrument stack, and
+`22-dev-workflow.md`) and ADR-025 (Python 3 for 100 % of dev scripting, zero `.sh` files,
+thin Rust `xtask` capped at ~3,000 lines).
+
 **What would reverse this.** None; the apparatus is trimmed by measurement if it exceeds its
 budgeted share of a milestone (`21` §2).
 
@@ -500,7 +538,7 @@ dislikes clutter at the root.
 `AGENTS.md`, `Cargo.toml`, `Cargo.lock` (committed: the workspace builds binaries),
 `rust-toolchain.toml`, `.gitignore`, `LICENSE-APACHE`, `LICENSE-MIT`. Tool configuration lives
 under `tools/`. Every crate's stub states what it owns, what it must not do, and when it
-arrives. The skeleton is 31 crates and compiles on a host with `cargo check --workspace`.
+arrives. The skeleton is 32 crates and compiles on a host with `cargo check --workspace`.
 
 **What would reverse this.** A directory growing past about twelve entries is regrouped; the
 root gains a file only when no directory can honestly hold it.
@@ -568,3 +606,244 @@ within 2× of `toml` on the standing benchmark in `16-bench/` — then KDL may b
 default everywhere, and the benchmark is re-run before that is argued. The reverse — TOML
 losing its conformance discipline or its maintainers — would freeze KDL's share where it
 is.
+
+---
+
+## ADR-023 — Packaging and build system: `.solpkg` / `.solidx` / `.solgen`, `sol-pkg` on `resolvo` + zero-blit `Pager` generations, and `sol-forge`
+
+**Context.** Study `17` audited Redox's `pkgar`/`pkgutils`/`cookbook` (MIT) and AerynOS's
+`stone`/`moss`/`boulder` (`os-tools`, MPL-2.0) directly from source, alongside Alpine `apk`
+v3 (GPL-2.0-only), `composefs`, Nix, `resolvo`, `pubgrub`, F's `generation` crate, and
+RedoxFS. Neither candidate qualifies as code. `pkgar` has the right split-header Ed25519 +
+BLAKE3 verification core, but its surrounding system has fixed 255-byte paths, `FILE`/
+`SYMLINK`-only entries, LZMA2-only compression, non-atomic live `fs::rename` commits with
+zero `fsync`, unsigned `repo.toml`, an unversioned dependency loop that panics on cycles,
+and `upgrade()` downloads whole archives before diffing. AerynOS's `os-tools` has the right
+separation of `Meta`/`Content`/`Index`/`Layout`, in-memory VFS conflict resolution,
+two-scope triggers (`tx.d`/`sys.d`) and a clean 680-line rootless Linux namespace
+`crates/container` — but `.stone` v1 carries **zero cryptographic signatures**, uses
+**non-cryptographic `xxh3_128`** for CAS asset keys, lacks version constraints in its
+dependency solver, uses YAML recipes (forbidden by ADR-022), and its own published
+benchmark measures **5.6–8.3 s hot / 11.9–74.0 s cold** per single-package install (`nano`,
+~231.7k entries re-blitted), while RedoxFS lacks both `FICLONE` and `RENAME_EXCHANGE`.
+
+| Option | C1 | C2 | C3 | C4 | C5 | C6 | C7 | Weighted |
+|--------|----|----|----|----|----|----|----|----------|
+| A. Adopt Redox `pkgar` + add repository format | 3 | 3 | 4 | 2 | 3 | 3 | 3 | 2.90 |
+| B. Adopt AerynOS `stone`/`moss`/`boulder` | 2 | 2 | 4 | 2 | 3 | 2 | 3 | 2.35 |
+| **C. Own `.solpkg`/`.solidx`/`.solgen` on `resolvo` + FastCDC/Seekable-Zstd + zero-blit `Pager` generations + `sol-forge`** | 4 | 3 | 5 | 4 | 5 | 4 | 4 | **4.15** |
+
+**Decision.** C, amending ADR-013 and `20-reuse-map.md`:
+
+1. **Format (`sol-pkg-format`, MIT OR Apache-2.0).** `.solpkg`: 64-byte header →
+   Zstd-compressed binary `Head` (splittable as `.solhead`: typed metadata, `R-MOD-4`
+   interfaces, embedded compiled `#[repr(C)]` capability `Record` per F A26, full UTF-8
+   `Layout`, `ChunkIndex`) → **Ed25519 signature block** (verify a few KiB before fetching
+   data) → deduplicated **FastCDC** chunks (`fastcdc` 5.0, MIT) packed into **Seekable-Zstd**
+   frames (`0x8F92EAB1` seek table) for single-stream installs *and* HTTP Range deltas.
+   **BLAKE3** everywhere cryptographic. Repository index (`repo.solidx`) is a TUF-style
+   signed compact binary index (per ADR-022's refinement).
+2. **Manager (`sol-pkg`, `system/services/pkg`, M4).** CDCL SAT solving via **`resolvo`**
+   (BSD-3-Clause), modeling `R-MOD-4` versioned interfaces (`floor`/`ceiling`/`features`) as
+   `VersionSetUnion` and hardware/optional companions (`install_if`) as
+   `ConditionalRequirement`. Store chunks, compiled manifests and AOT `.cwasm` artefacts on
+   RedoxFS. **Zero-blit activation** (`composefs` semantics natively in `sol-storage`): the
+   storage domain projects the active canonical `tree.solgen` (adapted from F's `generation`
+   crate) directly via kernel `Pager` with BLAKE3 check on page-in — O(1) atomic pointer flip
+   with barrier-sequenced power-cut tests (F A38, `R-STOR-2`). Non-kernel changes compute
+   `generation::diff` and hot-restart only affected places live (`R-MOD-2`); kernel profile
+   changes stage a signed Limine boot slot (`R-SEC-1`, `R-MOD-6`). Sandboxed, no-network
+   transaction hooks compile/verify capability records, enforce licence-isolation (F A33) and
+   IOMMU rules (`R-SEC-2`), verify unique device bindings (F A41), and AOT-compile `.wasm`
+   components (`ADR-015`). Mark-and-sweep GC honours active, boot, pinned and live-supervisor
+   roots.
+3. **Builder (`sol-forge`, `tools/forge`, M2–M5).** Declarative **TOML** `recipe.toml`
+   (ADR-022) with explicit `host_deps`/`target_deps` split; adapts AerynOS `crates/container`
+   (680 lines, MPL-2.0 — host build tool only, never linked into OS) for rootless hermetic
+   Linux cross-builds (M0–M4) and Soliton's native capability sandbox for M5 self-hosting;
+   enforces `SOURCE_DATE_EPOCH`, `--remap-path-prefix` and byte-identical double builds.
+
+**Consequences.** Soliton avoids the 6–74 s blit storm, drops `pkgar` as a code dependency,
+and closes signature, versioned-interface and Wasm AOT requirements in one unified format.
+Estimated new glue is ~5–8k lines because solver, chunker, generation tree and Linux build
+container are all reused.
+
+**What would reverse this.** If AerynOS ships a signed, cryptographic-CAS `stone` v2 with
+SAT version constraints and zero-blit mounts — or if `sol-storage` Pager projection cannot
+match direct RedoxFS read throughput within 5 % at M4, forcing a materialized-generation
+fallback.
+
+---
+
+## ADR-024 — Development environment and tiered verification workflow (T0–T5)
+
+**Context.** Full OS verification (KVM boots, sanitizers, fuzzing, formal proofs, bare-metal
+HIL, Linux A/B benchmarks) takes hours; running it on every edit stalls solo + AI-agent
+velocity, while skipping it repeats edos's untested boundaries. Study `18` verified the 2026
+Rust compiler (`75a3786a`: `x86_64-unknown-none` supports `SanitizerSet::KCFI | KERNELADDRESS`,
+`-Zsanitizer=undefined` does not exist and is replaced by `-Zub-checks` via `debug-assertions`
+on stable, Linux host supports RTSan `-Zsanitizer=realtime`), live crates.io tool versions,
+and cross-OS practices (edos QMP/`wedge-probe`/`perf-kvm`/53-rank lockdep, DragonOS
+`no_skip.txt`, Hubris `sizes.rs`/archive symbolization, Hermit `cargo-hack` & split
+`cargo-deny`, Fuchsia CTF, `herd7` + `loom` closing F's weak-memory litmus gap, `kSTEP`
+deterministic EEVDF testing, `gungraun` deterministic instruction-count gating, `Labgrid`
+HIL).
+
+| Option | C1 | C2 | C3 | C4 | C5 | C6 | C7 | Weighted |
+|--------|----|----|----|----|----|----|----|----------|
+| A. Ad-hoc Cargo + manual QEMU | 2 | 4 | 4 | 3 | 3 | 3 | 2 | 2.95 |
+| B. Monolithic full-suite PR gate (un-tiered) | 5 | 1 | 3 | 4 | 4 | 3 | 3 | 3.50 |
+| **C. Six risk- & phase-tiered verification levels (T0–T5) + deterministic count gates** | 5 | 5 | 5 | 5 | 5 | 4 | 5 | **4.90** |
+
+**Decision.** C, codified in [`22-dev-workflow.md`](22-dev-workflow.md):
+
+* **Six strict tiers, cheapest signal first:** **T0 Inner Loop** (≤ 5 s, per edit), **T1
+  Pre-Commit / Agent Step** (≤ 30 s, per logical commit), **T2 Change / PR Fast Gate**
+  (1–3 min, blast-radius-scoped host tests, 9 lints + fixtures, `Miri`/`herd7`/`loom`/
+  `gungraun`/UI goldens/`sim`, `minimal ≤ 2 MiB`), **T3 Merge / KVM Gate** (3–10 min,
+  **always on the merged tree**: 3 profiles + invalid reject, `#[ktest]` + `no_skip.txt`,
+  11 cap escapes + VT-d + control + lockdep inversion, zero-entry/copy counts, mutations red,
+  KVM UI smoke), **T4 Nightly Deep** (1–6 h + loud alarm: `Kani`, `Verus` stats, `Miri
+  --many-seeds`, `shuttle`/`RustMC`, 10k `sim` + 1,000 RedoxFS cuts + 100× driver kill +
+  50 update cuts, 1–4 h fuzz + `10⁹` hostile-peer, `debug-kasan`, `cargo-mutants --in-diff`,
+  coverage, `tools/bench` vs dual Linux baselines), **T5 Milestone / Release & HIL** (4–24 h,
+  human-authorized: `Labgrid` + iPXE bare-metal HIL on Ref A & B, dual-path byte-identical
+  image, CTF ABI compat, hardening cost table).
+* **Automated diff blast-radius classifier** (`tools/scripts/verify.py`) and **M0–M5
+  progressive activation schedule** so apparatus never outruns the product.
+* **Count gates anywhere (`gungraun`, kernel counters, `xtask size`); wall-clock times only
+  on named measurement hosts (Ref VM, Ref Bare Metal A/B).**
+
+**Consequences.** Agents stay in a ≤ 5 s inner loop, commit in ≤ 30 s, and still cannot land
+a security, correctness, footprint or performance regression on `main`. Every escaped bug
+adds a permanent regression artefact (test, seed or fixture) in the same fix commit.
+
+**What would reverse this.** If any tier routinely breaches its wall-clock budget on the
+reference dev host, checks are re-sharded across tiers or accelerated — never silently
+disabled (`no_skip.txt` + `tests-hold`).
+
+---
+
+## ADR-025 — Development scripting: Python 3 for all dev scripts, thin Rust for workspace tools, zero shell scripts
+
+**Context.** The owner directed (2026-12-01): *"Use python for every development process
+scripting. I do not like shell scripts. Concider lua usage if it's faster and more applicable
+for our purposes. May be you know some other scripting language that is faster."* Study `19`
+audited Python 3.14, Lua 5.5, LuaJIT, Lune (Luau v0.11.2), Bun 1.4, Nushell 0.117, Go/Zig/
+Perl/Rhai/Starlark and compiled Rust (`cargo -Zscript` still unstable on Rust 1.100), and
+measured the installed runtimes on this host (`docs/research/19-bench/` + survey probe):
+
+* Startup (`noop`): Rust bin **0.79 ms**, Lua 5.5 **0.88 ms**, bare `python3 -I` **15–16 ms**
+  (faster than warm `cargo xtask` at **25–37 ms**), sync stdlib Python **39–52 ms**,
+  `asyncio` import **+78 ms** (`94 ms` total).
+* Subprocess burst (50× `/usr/bin/true`): Rust **27.1 ms**, **Python 3.14 78.8 ms** (direct
+  `posix_spawn`), **Lua 5.5 84.2 ms** — Lua is *slower* than Python because `os.execute` /
+  `io.popen` invoke **`/bin/sh -c`** on every call (verified: `echo $0` → `sh`), violating the
+  no-shell rule.
+* Stdlib & OS-dev ecosystem: bare Lua 5.5 lacks argv-subprocess, directory walk, JSON, TOML
+  and sockets; Lune v0.11.2 lacks Unix domain sockets in `@lune/net` (blocking QEMU QMP) and
+  is pre-1.0; **GNU GDB 18.1 embeds Python 3.14 natively and has zero Lua**, so any
+  non-Python scripting choice forces maintaining three languages instead of two. Meanwhile,
+  CPU-bound loops belong in compiled Rust (**27× faster than Python, 7× faster than Lua** on
+  50k quantiles).
+* Dossier precedent: Asterinas carries 198 `.sh` files (9,046 LOC), DragonOS 9,540 LOC `.sh`,
+  and F still leaked 7 `.sh` hook scripts despite a 40,433-line `xtask`.
+
+| Option | C1 | C2 | C3 | C4 | C5 | C6 | C7 | Weighted |
+|--------|----|----|----|----|----|----|----|----------|
+| **B. Python 3 for 100 % of dev scripting (`tools/scripts/` + hooks + GDB) + thin Rust (`xtask` ≤ ~3k LOC, `sim`, `bench`); ZERO `.sh`** | 4 | 5 | 5 | 4 | 5 | 4 | 5 | **4.45** |
+| A. Python for everything + Rust only for `sim`/`bench`/ABI compiler | 3 | 5 | 5 | 4 | 4 | 4 | 5 | 4.10 |
+| E. Pure Rust everywhere (`cargo -Zscript`) | 5 | 2 | 3 | 5 | 4 | 3 | 3 | 3.90 |
+| D. Bun/TypeScript + Rust `xtask` | 4 | 3 | 2 | 4 | 3 | 2 | 2 | 3.20 |
+| C2. Lune (Luau) + Rust `xtask` | 3 | 3 | 2 | 4 | 2 | 2 | 2 | 2.85 |
+| F. Nushell + Rust `xtask` | 3 | 2 | 2 | 3 | 2 | 2 | 2 | 2.45 |
+| C1. Bare Lua 5.5 / LuaJIT + Rust `xtask` | 2 | 2 | 1 | 4 | 2 | 2 | 2 | 2.40 |
+
+**Decision.** B:
+
+1. **Zero shell scripts anywhere.** No `*.sh`, `*.bash`, `*.zsh` or `#!/bin/*sh` files in the
+   repository; CI YAML dispatches single-line Python or `cargo xtask` commands only —
+   enforced by a policy lint with a negative fixture (`tools/scripts/lint_no_shell.py`).
+2. **Python 3.12+ (`python3 -I`, stdlib-first) owns 100 % of dev scripting:** QEMU/KVM + QMP
+   & `wedge-probe`, GDB pretty-printers, UEFI ESP/disk/ISO assembly, CI/tier driver
+   (`verify.py`) and agent hooks, non-AST repo lints (TOML/no-shell/dir-size/claims),
+   benchmark stats/reporting, fuzz triage and `Labgrid`/serial HIL. Third-party deps
+   (`qemu.qmp`, `pyelftools`, `pyserial`, `scipy`) use PEP 723 `# /// script` headers +
+   `uv run`. `shell=True` and `os.system` are forbidden (`ruff S602/S605`); **`asyncio` is
+   forbidden in synchronous hooks and fast CLI scripts** (+78 ms measured). All scripts carry
+   PEP 484 types (`ty`/`mypy`), `ruff` formatting, and unit tests.
+3. **Thin Rust owns strictly Rust-coupled and CPU-bound tools:** `tools/xtask` (capped at
+   ~3,000 LOC, modular: Cargo profile→feature + `-Zbuild-std`, `manifest.toml` → `sol-abi`
+   compiler, `syn` AST lints, ELF `size` gate), `tools/sim`, `tools/bench`, `tools/forge`.
+
+**Consequences.** Two languages total (Rust + Python), zero shell-quoting bugs, instant 0 ms
+edit-run iteration on glue/VM/HIL scripts, native GDB integration, and native stdlib TOML +
+JSON matching ADR-022.
+
+**What would reverse this.** If `tools/xtask` exceeds ~3,000 LOC or slows M0/M1 iteration,
+shift remaining orchestration to Python (Option A). If `cargo -Zscript` stabilizes with
+< 50 ms edit-run including TOML/JSON/subprocess, non-GDB scripts may migrate optionally. A
+Lua/Luau runtime would be reconsidered only after 1.0 stability, distro packaging, native
+Unix domain sockets, and a measured Python bottleneck that cannot move to Rust.
+
+---
+
+## ADR-026 — Errors, warnings, info and diagnostics: 8-byte `SolError` + `sol-diag` deferred binary per-CPU rings + FXT journal + boundary `Report`
+
+**Context.** Study `20` audited eleven OS trees (`iritur-f`, Asterinas, Redox, edos, Theseus,
+DragonOS, Hubris, Zircon/Fuchsia, Linux) plus `defmt`, `tracing`, `thiserror` 2, `miette`,
+`rootcause` and `exn`. Text-based kernel loggers format strings on hot paths or allocate/lock
+(edos allocates a `String` per log entry; Redox and Theseus take mutexes). Binary rings
+(Hubris `ringbuf!`, F's wait traces) stay lockless and heapless but drop narrative text,
+timestamps and spans. Theseus's 383 `Result<_, &'static str>` occurrences across 115 kernel
+files prove typed errors fail unless their call sites are *shorter* than `Err("...")`.
+Asterinas (Nov 2026 commit `289f59fff`) deleted `return_errno_with_message!` in favour of a
+doc-only `errno!(EINVAL, "msg")` macro to keep `Error` at 2 words.
+
+| Option | C1 | C2 | C3 | C4 | C5 | C6 | C7 | Weighted |
+|--------|----|----|----|----|----|----|----|----------|
+| A. `log` + `anyhow` | 2 | 5 | 4 | 2 | 2 | 4 | 2 | 2.85 |
+| B. `tracing` + `thiserror` as-is everywhere | 3 | 4 | 4 | 3 | 4 | 4 | 4 | 3.55 |
+| C. `defmt` as-is everywhere | 3 | 3 | 3 | 4 | 2 | 3 | 3 | 3.10 |
+| D. Hubris `ringbuf!` style only | 4 | 3 | 3 | 4 | 3 | 3 | 4 | 3.55 |
+| **E. Soliton unified two-tier (`SolError` + `sol-diag` + FXT + boundary `Report`/`miette`)** | 5 | 4 | 4 | 5 | 5 | 4 | 5 | **4.65** |
+
+**Decision.** E — split costs along Soliton's existing kernel/boundary line:
+
+1. **Tier 1 — `sol-abi::Error` (wire & kernel, `no_std`, zero alloc):** 8-byte `Copy`
+   `SolError { domain: u8, flags: u8, code: u16, detail: u32 }` (const-asserted) adopting F
+   A18's six closed domains (`AUTHORITY`, `ADMISSION`, `RESOURCE`, `PEER`, `ARGUMENT`,
+   `DEVICE`) + kernel-only `INTERNAL = 0` (never crosses the wire); cancellation and
+   shortfall remain completion flags, never errors. Single-source `kernel/abi/errors.toml`
+   generates Rust constants, `.sol_diag` static metadata, `docs/errors.md` and `relibc`
+   `STR_ERROR`. Call sites write `sol_err!(DOMAIN::CODE, detail = x, "doc-only msg")` —
+   zero runtime string storage, `file:line` emitted into the diag ring instead of stored in
+   `SolError`, keeping `Result<T, SolError>` at `T + 8`. `#[derive(SolErrorMap)]` generates
+   service-boundary `From` impls and state-tree refusal counters (Hubris pattern).
+2. **Tier 2 — `sol-diag` + `soliton-logs` (deferred binary logs & spans):** 1-line category
+   declaration + concise `err!`/`warn!`/`info!`/`dbg!`/`trace!`/`span!` macros with
+   structured fields. Emits fixed 32-byte `DiagRecord`s into lockless per-CPU SPSC rings
+   (ADR-004 rules + explicit drop-count records + NMI/panic emergency lane, zero locks, zero
+   allocations, zero target-side formatting). All format templates, field signatures,
+   `file:line` and stable `SOL-Dxx-xxxx` codes live once in a non-loaded `.sol_diag` ELF
+   section (`defmt`/Hubris interning, built in-house for multi-core/timestamps/spans/multi-image
+   `dlopen`). Filtered by compile-time `max_level_*` + atomic per-category bitmask (design
+   targets: ≤ 2 ns disabled, ≤ 50 ns enabled, ≤ 64 KiB kernel diag RAM).
+3. **One stream, five consumers + boundary `Report`:** `soliton-logs` (isolated service)
+   drains rings into an **FXT-shaped binary journal** (logs + spans + scheduler records);
+   `sol logs` renders colored text / `--jsonl` / `--perfetto`; GDB Python decodes rings
+   offline; every `err!` bumps its matching F A27 state-tree counter so claims, tests and
+   humans read one truth. Above the kernel boundary, userland/CLI tools may use `thiserror` 2
+   and a pointer-sized causal `Report` tree (`rootcause`/`exn` evaluated at M1), serialized
+   across IPC only as compact TLV in registered buffers and rendered host/CLI-side with
+   `miette` source spans (never linked into OS components).
+
+**Consequences.** Short call sites that beat `Err("...")`, zero formatting or allocation on
+hot paths, full post-mortem crash visibility without shipping strings in RAM, and rich
+`miette`-grade diagnostics at user boundaries. Multi-image `.sol_diag` merging under
+`dlopen` (keyed by image hash) is prototyped in M3.
+
+**What would reverse this.** If real-hardware profiling shows the per-category atomic bitmask
+exceeds 2 ns under L1 pressure on hot kernel paths, kernel-only jump-label/static-key
+patching replaces the bitmask in the frame (text there is fixed). If `rootcause`'s MSRV or
+unsafe internals fail audit, `sol-diag` uses a minimal in-house pointer-sized `Report`.

@@ -1,6 +1,8 @@
 //! Wire types and the syscall definition shared by the kernel and every component.
 //!
-//! Owns: object types, rights (a per-type mask of methods), structured errors, the
+//! Owns: object types, rights (a per-type mask of methods), 8-byte `Copy`
+//! `SolError` (six closed domains + detail, cancellation as flag, generated
+//! from `errors.toml` per ADR-026), 32-byte `DiagRecord` wire framing, the
 //! compiled manifest record, and the `sol_syscall!` declaration from which the
 //! dispatcher, the user-space wrappers and the reference table are generated.
 //!

@@ -97,7 +97,7 @@ deliberately between "proof kernel" and "trusted monolith".
 | `Profile` | scheduling parameters |
 | `Ring` | a kernel-adopted shared-memory queue (§3.4) |
 | `FrameArena` | a registered region of fixed-size frames whose ownership moves between a driver, a stack and an application over fill and completion rings — AF_XDP's model; a frame handed to an application is a revoke-protected mapping (`12` G2) |
-| `ExceptionPort`, `Log` | faults and debugging; structured kernel log |
+| `ExceptionPort`, `Log` | faults and debugging; read-only mapping of per-CPU `sol-diag` binary log rings and the NMI/panic emergency lane (ADR-026) |
 
 Rights are a **per-type mask of methods**, not a generic vocabulary — the practice of
 Zircon, whose documentation marks the generic `READ`/`WRITE` rights "to be removed" while
@@ -324,12 +324,31 @@ policy — never, on fault, always; backoff and a maximum inside a budget window
 `Env` — is declared in the manifest; exhaustion retires the place. Supervision is a tree
 rooted in the boot component (Hubris's pattern, study `07`).
 
-### 4.4 State and diagnostics
+### 4.4 State, errors and diagnostics (ADR-026)
 
 Every component publishes a typed state tree whose schema is written before its first
-instruction (F A27); diagnostics, the test oracle and a person read the same answer. Errors
-are structured — a domain and a code — and cancellation is not an error (F A18). Peers
-negotiate a floor, a ceiling and features; nobody demands equality (F A19).
+instruction (F A27); diagnostics, the test oracle and a person read the same answer.
+
+* **Structured wire errors (`sol-abi::Error`).** An 8-byte `Copy` `SolError { domain, flags,
+  code, detail }` adopting F's six closed domains (`AUTHORITY`, `ADMISSION`, `RESOURCE`,
+  `PEER`, `ARGUMENT`, `DEVICE`) plus kernel-only `INTERNAL = 0`, generated from a single
+  `kernel/abi/errors.toml` alongside docs and `relibc` `STR_ERROR`. Cancellation and
+  shortfall are completion flags, never errors (F A18). Call sites construct errors with
+  `sol_err!(DOMAIN::CODE, detail = x, "doc-only msg")` — zero runtime string storage,
+  `file:line` emitted to the diagnostic ring so `Result<T, SolError>` stays `T + 8`.
+  `#[derive(SolErrorMap)]` generates boundary `From` impls and bumps refusal counters in the
+  state tree. Above the kernel boundary, services and CLI tools attach causal `Report` trees
+  (compact TLV in registered buffers across IPC; `miette` span rendering host/CLI-side only).
+* **Deferred binary logging & spans (`sol-diag` + `soliton-logs`).** Components emit fixed
+  32-byte `DiagRecord`s (`err!`/`warn!`/`info!`/`dbg!`/`trace!`/`span!`) into lockless
+  per-CPU SPSC rings (ADR-004 rules + drop counters + NMI/panic emergency lane), filtered by
+  compile-time `max_level_*` and an atomic per-category bitmask. Format strings, field
+  signatures and locations live once in a non-loaded `.sol_diag` ELF section — zero
+  formatting, zero locking and zero allocation on hot paths. `soliton-logs` drains every ring
+  into an FXT-shaped binary journal rendered by `sol logs` (colored text, JSONL, Perfetto) or
+  decoded offline by GDB.
+* **Version negotiation.** Peers negotiate a floor, a ceiling and features; nobody demands
+  equality (F A19).
 
 ### 4.5 Authority
 
@@ -382,17 +401,31 @@ modesetting, vblank and colour. There are no maintained Rust crates for most of 
 
 ---
 
-## 7. Storage and the system image (ADR-013)
+## 7. Storage, packages and the system image (ADR-013, ADR-023)
 
 * **Root file system**: RedoxFS — copy-on-write, checksummed, encrypted, 11.5k lines, MIT —
   vendored, with the pre-header flush barrier that study `07` found missing, and a power-cut
   model test for every write boundary (F A38).
-* **System image**: content-addressed and immutable. A generation is a closed tree of
-  fixed-width nodes folding to one root hash (F A34, A35); an update is a generation swap;
-  a reboot is needed only when the kernel differs; rollback is selecting the previous root.
-  Chunking is content-defined, so deduplication falls out of the naming (F A36).
-* **Packages**: signed headers and per-entry hashes after Redox's `pkgar`; installed into
-  the content-addressed store.
+* **Content-addressed store & zero-blit generations**: `/sol/store/{chunks,manifests,aot}/`
+  keyed exclusively by cryptographic **BLAKE3** on RedoxFS. A generation is a closed tree of
+  fixed-width nodes (`tree.solgen`, adapted from F's `generation` crate, F A35) folding to
+  one root hash. Rather than blitting hundreds of thousands of hardlinks (`moss` measured
+  6–74 s per transaction, study `17`), `sol-storage` projects the active `tree.solgen`
+  directly as the read-only system view via kernel `Pager` with BLAKE3 verification on
+  page-in (`composefs` semantics natively in user space). Activation is a barrier-sequenced
+  O(1) pointer swap (`refs/active`); `generation::diff` restarts only changed non-kernel
+  components live (`R-MOD-2`); a reboot is needed only when the kernel differs; rollback is
+  selecting the previous root.
+* **Packages & builder (`.solpkg` / `.solidx`, `sol-pkg` + `sol-forge`)**: split-friendly
+  signed container — Zstd binary `Head` (metadata, `R-MOD-4` interfaces, embedded compiled
+  capability `Record` per F A26, UTF-8 `Layout`, `ChunkIndex`) → Ed25519 signature block →
+  **FastCDC** chunks in **Seekable-Zstd** frames (HTTP Range deltas). Solved with `resolvo`
+  (BSD-3-Clause) over a TUF-style signed binary `repo.solidx`. Sandboxed, network-free
+  transaction hooks compile/verify manifests, enforce licence-isolation (F A33) and IOMMU
+  (`R-SEC-2`), verify unique device bindings (F A41), and AOT-compile `.wasm` components
+  (`ADR-015`). `sol-forge` builds hermetic TOML recipes (`recipe.toml`) using adapted
+  rootless Linux namespaces (`crates/container`) at M0–M4 and Soliton's native capability
+  sandbox at M5.
 
 ---
 
@@ -476,20 +509,28 @@ directive and by the evidence of studies `01`, `03`, `06`.)*
 
 ---
 
-## 13. Development architecture (ADR-020)
+## 13. Development architecture (ADR-020, ADR-024, ADR-025; playbook in `22-dev-workflow.md`)
 
 * **One workspace, six top-level directories** — `kernel/`, `system/`, `ui/`, `apps/`,
   `tools/`, `docs/` — with `unsafe_code = "forbid"` at the workspace root and an explicit
   allow-list for the kernel crates.
-* **Lints as policy**, each with a fixture that must fail it: the unsafe allow-list and
-  share, the layer graph, the per-CPU rule, determinism, manifest validity, licence
-  allow-list, profile consistency.
-* **Three test tiers**: host tests for every crate that can run on Linux (most of the
-  system); a deterministic component simulator with seed sweeps and a corpus of findings;
-  boot tests under KVM with negative suites that must fail for the right reason.
-* **Mutation features** that build the kernel wrong on purpose; every such build must go red.
-* **Claims registry**: every number in the documentation has a baseline, a workload and a
-  reproduction command; counts gate on any machine, times only on the named measurement
-  machine.
-* **Decision records** that must state what would reverse them, and a lint for reversal
-  conditions that have fallen due and are unpaid.
+* **Two host languages, zero shell scripts (ADR-025).** Python 3 (`python3 -I`, stdlib-first
+  + PEP 723/`uv`, `tools/scripts/`) owns 100 % of development-process scripting (QEMU/KVM +
+  QMP & `wedge-probe`, GDB pretty-printers, UEFI/disk image assembly, CI/tier driver, agent
+  hooks, non-AST repo lints, benchmark stats, fuzz triage, `Labgrid` HIL). Thin compiled
+  Rust owns `tools/xtask` (capped ≤ ~3k LOC, modular: Cargo profiles/`-Zbuild-std`, manifest
+  binary compiler, `syn` AST lints, ELF `size` gate), `tools/sim`, `tools/bench` and
+  `tools/forge`. Zero `*.sh` files anywhere (enforced by CI lint + negative fixture).
+* **Nine policy lints**, each with a negative fixture that must fail it: the unsafe
+  allow-list and share, the layer graph, the per-CPU rule, determinism, manifest validity,
+  licence allow-list, profile consistency, declared gaps/unpaid reversals, and no-shell.
+* **Six strict verification tiers (T0–T5, ADR-024)** driven by an automated diff
+  blast-radius classifier and activated progressively across M0–M5 (`22-dev-workflow.md`):
+  T0 inner loop (≤ 5 s), T1 pre-commit (≤ 30 s), T2 PR fast gate (1–3 min, deterministic
+  `gungraun` counts, `herd7`/`loom`/`Miri`, UI goldens, `sim`), T3 merge/KVM gate
+  (3–10 min on the merged tree, 3 profiles, `no_skip.txt`, 11 cap escapes, VT-d, lockdep,
+  mutations), T4 nightly deep (1–6 h + loud alarm: `Kani`, `Verus`, `debug-kasan`, 10k `sim`,
+  power cuts, fuzzing, Linux baselines), T5 milestone/release & `Labgrid` bare-metal HIL.
+* **Claims registry and decision records:** every published number names a baseline, a
+  workload and a one-command reproduction; counts gate on any machine, times only on named
+  measurement hosts; every ADR carries a reversal condition with an automated unpaid-due lint.

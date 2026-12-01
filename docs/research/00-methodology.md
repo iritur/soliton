@@ -48,6 +48,10 @@ Four scoping rounds, recorded verbatim in substance.
 | Additional inputs | DragonOS (`DragonOS-Community/DragonOS`) and the owner's own research OS F (`iritur/f`), whose best architectural decisions are to be taken into account. |
 | Companion repositories | Sixteen repositories named by the owner (six from DragonOS, three from Asterinas, seven from Theseus): "Are they useful for Soliton?" — answered in `15b`. |
 | Configuration language | "I very like KDL … use it everywhere for config files … or toml is a better choice. I need fast and efficient solution. Parsing speed and standard flexibility is principally important." — answered in `16` and ADR-022. |
+| Package management | "Analyze package management system like `pkgar` from Redox or `moss and boulder` from Aeryn OS. Take the best solutions and make the best-in-class." (2026-12-01) — answered in `17` and ADR-023. |
+| Development environment & testing tiers | Complete modern Rust OS dev toolchain and strict testing levels by change risk and milestone so full verification does not slow daily iteration (2026-12-01) — answered in `18`, ADR-024 and `plan/22-dev-workflow.md`. |
+| Development scripting | "Use python for every development process scripting. I do not like shell scripts. Concider lua usage if it's faster and more applicable … May be you know some other scripting language that is faster." (2026-12-01) — answered with host benchmarks in `19` (`19-bench/`) and ADR-025. |
+| Diagnostics & error handling | Analyze error/warning/info subsystems across projects; design or adopt the best fast, flexible, short-at-call-site yet descriptive subsystem for Soliton (2026-12-01) — answered in `20` and ADR-026. |
 | Efficiency | "We need not simply something different than Linux — we need best solutions to get speed in I/O, memory, less memory usage footprint … Soliton must be as efficient as possible. Find the best solution, or develop it ourselves where a solution exists but no realization was found." |
 | Repository | A new git repository `~/soliton`; one commit on `main` for the dossier; a project structure that is "highly logically transparent, short, maintainable and professional, with file stubs where they emphasise structure" — "I like short folder and root files list and I hate mess." |
 
@@ -79,6 +83,10 @@ file. The plan in `docs/plan/` is written against those notes, not against memor
 | `15-comparison.md` | Synthesis of `01`–`07` | this dossier |
 | `15b-companion-repositories.md` | Sixteen companion repositories named by the owner: fork or original, divergence from upstream, verdict (owner's request, later the same day) | clones of each repository and of each upstream; full notes in `15b-notes-*.md` |
 | `16-config-language.md` | KDL everywhere versus TOML (owner's request, 2026-11-30): standards, crates, tooling, and a parse-speed benchmark made for the study | kdl.dev, the KDL and TOML specifications, toml-test, the `kdl`/`toml`/`toml_edit` trees, and a measurement on the development host (`16-bench/`); survey notes in `16-notes-config-language.md` |
+| `17-package-management.md` | Package management & builds (owner's request, 2026-12-01): Redox `pkgar`/`pkgutils`/`cookbook` vs AerynOS `stone`/`moss`/`boulder`, `apk` v3, `composefs`, Nix, `resolvo`, `pubgrub`, F generations, RedoxFS | shallow clones of each repository (2026-12-01); full notes in `17-notes-package-management.md` |
+| `18-dev-environment-and-testing.md` | Complete 2026 Rust OS dev environment, instruments and T0–T5 tiered verification workflow (owner's request, 2026-12-01) | `rust-lang/rust` (`75a3786a`), nine OS repos, live crates.io metadata (2026-12-01), 2025–2026 papers; full notes in `18-notes-dev-environment-and-testing.md` |
+| `19-dev-scripting.md` | Development process scripting: Python 3 vs Lua 5.5 / LuaJIT / Lune / Bun / Nushell / Rust (owner's request, 2026-12-01) | host measurements (`19-bench/` + survey probe), GDB/Lua `_G` audits, 2026 ecosystem docs; full notes in `19-notes-dev-scripting.md` |
+| `20-diagnostics-and-errors.md` | Error, warning, info and diagnostic/logging subsystems (owner's request, 2026-12-01) | source audit of eleven OS trees, official FXT & `defmt` specs, 2026 crates.io error/logging metadata; full notes in `20-notes-diagnostics-and-errors.md` |
 
 ### 3.2 Uniform rubric
 

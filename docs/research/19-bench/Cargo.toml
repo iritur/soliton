@@ -1,0 +1,21 @@
+[package]
+name = "bench-scripting"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Soliton dossier study 19: host benchmark of Python 3.14, Lua 5.5, Perl 5.44 and compiled Rust on OS dev-scripting workloads."
+# SPDX-License-Identifier: Apache-2.0 OR MIT
+
+# Standalone on purpose: the Soliton workspace must not depend on the
+# measurement instrument, and this directory sits under docs/.
+[workspace]
+
+[dependencies]
+serde_json = "1"
+toml = "1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+debug = false

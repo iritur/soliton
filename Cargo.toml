@@ -36,6 +36,7 @@ members = [
   "system/services/storage",
   "system/services/net",
   "system/services/pkg",
+  "system/services/logs",
 
   # the UI framework, the compositor library and the shell
   "ui/render",

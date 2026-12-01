@@ -47,6 +47,10 @@ stubs that state what each crate will own.
 | what is taken from where | [`plan/20-reuse-map.md`](plan/20-reuse-map.md) |
 | whether one specific repository is worth taking | [`research/15b-companion-repositories.md`](research/15b-companion-repositories.md) — sixteen companion repositories, each with a verdict |
 | which format configuration files use, and why | [`research/16-config-language.md`](research/16-config-language.md) and ADR-022: TOML where the machine reads, KDL where a person edits structure |
+| how packages, generations and builds work | [`research/17-package-management.md`](research/17-package-management.md) and ADR-023: `.solpkg`/`.solidx`/`.solgen`, `resolvo`, zero-blit `Pager` generations, `sol-forge` |
+| the dev environment, tools and T0–T5 testing tiers | [`plan/22-dev-workflow.md`](plan/22-dev-workflow.md), [`research/18-dev-environment-and-testing.md`](research/18-dev-environment-and-testing.md) and ADR-024 |
+| which scripting language drives dev processes | [`research/19-dev-scripting.md`](research/19-dev-scripting.md) and ADR-025: Python 3 for all dev scripts, thin Rust `xtask`, zero `.sh` |
+| how errors, warnings, info and logs work | [`research/20-diagnostics-and-errors.md`](research/20-diagnostics-and-errors.md) and ADR-026: 8-byte `SolError` + `sol-diag` deferred binary per-CPU rings + FXT journal |
 | what to do next | [`plan/21-roadmap.md`](plan/21-roadmap.md), §8 |
 
 ## Index
@@ -73,18 +77,23 @@ stubs that state what each crate will own.
 | `15-comparison.md` | all studied projects side by side: pros, cons, lessons, convergence |
 | `15b-companion-repositories.md` | sixteen companion repositories of DragonOS, Asterinas and Theseus: fork or original, divergence, what each adds, verdict; full notes in `15b-notes-*.md` |
 | `16-config-language.md` | KDL everywhere versus TOML: a benchmark made for the question (KDL parses 14–20× slower), the serde mapping's sharp edges, standards and tooling — answered by ADR-022: TOML machine-facing, KDL human-facing; instrument in `16-bench/`, survey in `16-notes-config-language.md` |
+| `17-package-management.md` | Redox `pkgar` versus AerynOS `moss`/`boulder`/`stone`, Alpine `apk` v3, `composefs`, Nix, `resolvo`, `pubgrub`, F generations and RedoxFS — answered by ADR-023: `.solpkg`/`.solidx`/`.solgen`, zero-blit `Pager` generations, `sol-forge`; notes in `17-notes-package-management.md` |
+| `18-dev-environment-and-testing.md` | Complete 2026 Rust OS dev toolchain (`rustc` sanitizer source audit, crates.io versions, cross-OS transfers) and strict T0–T5 verification tiers by risk and milestone — answered by ADR-024 and `plan/22-dev-workflow.md`; notes in `18-notes-dev-environment-and-testing.md` |
+| `19-dev-scripting.md` | Python 3.14 versus Lua 5.5, LuaJIT, Lune, Bun, Nushell and pure Rust: host benchmark (`19-bench/`) + stdlib/GDB audit — answered by ADR-025: Python for 100 % of dev scripting, thin Rust `xtask`, zero `.sh`; notes in `19-notes-dev-scripting.md` |
+| `20-diagnostics-and-errors.md` | Error, warning, info and tracing subsystems across eleven OSes and 2026 Rust crates — answered by ADR-026: 8-byte `SolError` + `sol-diag` deferred binary per-CPU rings + FXT journal + boundary `Report`/`miette`; notes in `20-notes-diagnostics-and-errors.md` |
 | `verify/` | independent verification reports: each study's decision-relevant claims re-checked against the sources |
 
 ### Plan — what Soliton is and how it is built
 
 | File | Subject |
 |------|---------|
-| `16-principles-and-requirements.md` | 15 principles; "full-featured", "modular" and "efficient" as measurable requirements; non-goals; budgets; quality gates |
-| `17-architecture.md` | invariants, the kernel, components, platform, drivers, storage, network, graphics, security, reliability, efficiency |
-| `18-decisions.md` | 21 decision records with options, scores, consequences and reversal conditions |
+| `16-principles-and-requirements.md` | 14 principles; "full-featured", "modular", "efficient" and diagnostic/packaging rules as measurable requirements; non-goals; budgets; quality gates |
+| `17-architecture.md` | invariants, the kernel, components, diagnostics, platform, drivers, storage/packages, network, graphics, security, reliability, efficiency, dev architecture |
+| `18-decisions.md` | 26 decision records with options, scores, consequences and reversal conditions |
 | `19-ui-library.md` | the UI framework and its backend |
 | `20-reuse-map.md` | code to take, designs to take, defects to fix on the way in, gaps to build |
-| `21-roadmap.md` | six milestones, work packages with exit criteria, efficiency gates, risks, decision points, the first thirty days |
+| `21-roadmap.md` | six milestones, work packages with exit criteria, efficiency gates, T0–T5 verification, risks, decision points, the first thirty days |
+| `22-dev-workflow.md` | operational development environment manual: Python + thin Rust split, 2026 toolset, T0–T5 tiers, diff blast-radius classifier, M0–M5 activation schedule, agent loop rules |
 
 ## What this documentation is honest about
 
@@ -124,8 +133,10 @@ stubs that state what each crate will own.
   Asahi driver is C (`10`); the batching gain is 1.9×, not 5–6× (`12`); pure-Rust allocators of
   the mimalloc class do exist (`13`); a full redraw is copy-bandwidth bound, and an SVG-to-Vello
   converter exists (`14`).
-* **The companion study (`15b`) was not verified by a second party** — one researcher examined
-  each organisation's repositories.
+* **The companion study (`15b`) and follow-up studies (`16`–`20`) were not verified by a
+  second party** — `16` and `19` carry reproducible host benchmarks (`16-bench/`, `19-bench/`)
+  whose outputs are correctness-gated; `17`, `18` and `20` are single-pass primary-source
+  code audits with explicit "Not verified" sections.
 * **Some things are simply unknown** — listed at the end of every study under "not
   verified". The largest: how fast the CPU rendering path really is, and whether a
   user-space data path can match Linux on bare metal.

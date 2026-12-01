@@ -60,12 +60,12 @@ boots in QEMU to a frame-drawn boot log.
 
 | # | Work package | Exit criterion | Closes |
 |---|--------------|----------------|--------|
-| 0.1 | `cargo xtask verify` — lint → test → boot, cheapest first; profiles; eight policy lints with fixtures (unsafe allow-list and share, layer graph, per-CPU, determinism, manifest, licence, profile consistency, one purpose per crate) | each lint fails on its fixture and passes on the tree | P10, P11, R-MOD-1 |
-| 0.2 | `tools/bench`: the claims registry; Linux baselines captured on the reference machine and the reference VM, default and feature-matched | `cargo xtask bench --baseline linux` records the §16 §5 table for Linux | P1, ADR-019 |
+| 0.1 | T0–T2 dev harness (`22-dev-workflow.md`): Python `tools/scripts/` (`verify.py` diff blast-radius classifier, `lint_no_shell.py`, sync stdlib hooks — ADR-025) + thin modular `tools/xtask` (≤ ~3k LOC: profiles, `size`, AST lints); `mold`/`cargo-nextest`/`cargo-hakari`/`cargo-deny` (split)/`cargo-machete`; nine policy lints with fixtures (the 8 of ADR-020 + zero-`.sh`) | each lint fails on its negative fixture and passes on the tree; T0 ≤ 5 s and T1 ≤ 30 s measured | P10, P11, R-MOD-1, ADR-024, ADR-025 |
+| 0.2 | `tools/bench` + `gungraun` deterministic count gates: the claims registry; Linux baselines captured on the reference machine and the reference VM, default and feature-matched; Python stats/table reporter | `python3 -I tools/scripts/bench.py --baseline linux` records the §16 §5 table for Linux; `gungraun` runs cleanly on host | P1, ADR-019, ADR-024 |
 | 0.3 | the frame-phase profiler with an allocation counter; then whole-frame renderer benchmarks on a Linux host — `vello_cpu`, `tiny-skia`, Skia's CPU rasteriser and Blend2D as the ceiling, on a text-heavy desktop, a scrolling list and an image grid at 1080p and 1440p, 1×, 1.5×, 2× | a recorded decision for the CPU back end and the first measured frame budgets | ADR-011, `19` §9 |
 | 0.4 | boot: UEFI → Limine → `sol-arch` entry; serial and firmware framebuffer; the frame draws its own boot log | boots to `M0 ok` on OVMF in QEMU, and on the reference hardware | R-KER-3 (VM) |
-| 0.5 | `kernel/profiles`: `minimal`, `desktop`, `debug` validated and built in CI; CI under KVM with an alarm on every scheduled job | three profiles boot on every change; an inconsistent profile fails with its conflict named | R-MOD-1 |
-| 0.6 | the agent configuration: checked-in permissions, `tests-hold` and `release-gate` hooks, evals that gate changes to it | the eval suite runs and floors at 0.95 | ADR-020 |
+| 0.5 | `kernel/profiles`: `minimal`, `desktop`, `debug` validated, size-gated (`minimal ≤ 2 MiB` via `xtask size`) and booted in CI under KVM/OVMF (fast VVFAT + canonical GPT `.img`) via Python `tools/scripts/vm.py` (`flock` slot-locked QMP); loud nightly `alarm` job | three profiles boot on every change; an inconsistent profile fails with its conflict named | R-MOD-1, R-EFF-5, ADR-024 |
+| 0.6 | the agent configuration: checked-in permissions, Python `tests-hold`, `protected-paths`, `no-shell` and `release-gate` hooks (sync stdlib, no `asyncio`), evals that gate changes to it | the eval suite runs and floors at 0.95; zero `.sh` files in repo | ADR-020, ADR-025 |
 
 **Efficiency gate.** None yet — M0 produces the ruler, not a measurement.
 
@@ -76,13 +76,13 @@ set of components in a virtual machine, with negative suites proving the boundar
 
 | # | Work package | Exit criterion | Closes |
 |---|--------------|----------------|--------|
-| 1.1 | `sol-abi`: object types, rights as per-type masks, structured errors, `sol_syscall!`; generated dispatch, wrappers and ledger | the generated reference table matches the implementation; every syscall names the ring operation that replaces it or why it exists | ADR-003 |
+| 1.1 | `sol-abi` + `sol-diag` core: object types, rights as per-type masks, 8-byte `SolError` generated from `kernel/abi/errors.toml` (constants + docs + `relibc` table), `sol_err!` doc-only macro, `DiagRecord` 32-byte per-CPU lockless rings + `.sol_diag` ELF section + emergency panic lane, `sol_syscall!` | generated reference table and error catalogue match implementation; `size_of::<SolError>() == 8` const-asserted; disabled diag ≤ 2 ns / enabled ≤ 50 ns (`gungraun`/PMC); every syscall names its ring replacement or rationale | ADR-003, ADR-026, R-DIAG-1, R-DIAG-2 |
 | 1.2 | `sol-arch`: paging and TLB strategy, interrupt entry, APIC and MSI-X, SMP bring-up, per-CPU, timers | eight cores each run their own timer and IPI loop; no lock on any hot path (lint) | ADR-007 |
 | 1.3 | `sol-core`: objects, the handle table, derivation and iterative revoke, channels, ports, events, futex, threads, processes, jobs, rings and doorbells | eleven negative boots: a process that tries each escape is refused; mutation builds go red | R-KER-1, R-ABI-3 |
 | 1.4 | `sol-sched`, `sol-mem`: EEVDF with per-CPU queues and stealing; frames, memory objects, copy-on-write, accounts | schbench-style tail within budget on the reference VM | ADR-007, ADR-008 |
 | 1.5 | `sol-runtime`, `sol-component`: the user-space half; `Env`; the manifest compiler | a "hello" component starts from a manifest and publishes a state tree | P4, I6 |
 | 1.6 | `soliton-boot`, `soliton-devmgr`, `sol-driver-bus-pci`, `sol-driver-virtio`: the component manager, device binding, the first driver (console, block, network, input) | a driver is killed 100 times under load; the system does not notice beyond its restart | R-KER-2, R-REL-1 |
-| 1.7 | `tools/sim`: the deterministic component simulator with seed sweeps and a corpus | a seeded scenario reproduces byte for byte; `--mutate` makes the sweep fail | P11 |
+| 1.7 | `tools/sim` + M1 verification instruments: deterministic component & `kSTEP`-style EEVDF simulator with seed sweeps and corpus; `herd7` (< 2 s) + `loom` + `shuttle` ring checks + hostile-peer (`10⁷`/`10⁹`); `Miri` Tree Borrows; `Kani` first harnesses (`cap`, `ring`, `mem`); ranked `lockdep` + inversion self-test & `heap-poison` in `debug`; Python GDB pretty-printers, `wedge-probe`, `perf-kvm` and `no_skip.txt` | seeded scenario reproduces byte for byte; `--mutate` and `lockdep` inversion go red; `herd7` catches `Relaxed` ring mutations; zero silent guest test skips | P11, ADR-004, ADR-024 |
 | 1.8 | kernel-entry and copy counters on every path | a block request and a network packet in flight cross no boundary and copy no data | I1 |
 
 **Efficiency gate (reference VM, against Linux on the same VM).** IPC round trip within 2×
@@ -102,7 +102,7 @@ Rust `std` target; the POSIX layer.
 | 2.4 | the storage domain: block service; RedoxFS with the flush barrier and the power-cut model test; pager-backed file mapping | 1,000 simulated power cuts during a write workload: zero unmountable volumes | R-STOR-1 |
 | 2.5 | the network domain: `smoltcp` behind the socket interface, zero-copy rings to the NIC | TLS download at ≥ 1 Gbit/s in the VM and line rate on the reference NIC | R-NET-1 |
 | 2.6 | IOMMU: VT-d and AMD-Vi drivers, one domain per isolated component, failing closed | a device programmed to transfer outside its domain is faulted, on VT-d hardware | R-SEC-2 |
-| 2.7 | boot on the reference hardware from NVMe over UEFI | boots to a component shell on bare metal | R-KER-3 |
+| 2.7 | boot on the reference hardware from NVMe over UEFI; activate `Labgrid` + iPXE bare-metal HIL bench on Ref A, `debug-kasan` (`-Zsanitizer=kernel-address`) nightly KVM boot, `cargo-vet`, `cargo-fuzz` on ELF/ACPI/GPT/RedoxFS/smoltcp parsers, `xtask run-in-vm`, and `tools/forge` (`crates/container` Linux cross-builds, TOML recipes) | boots to a component shell on Ref A via HIL; `debug-kasan` boots green nightly; `sol-forge` builds a target component reproducibly in rootless isolation | R-KER-3, ADR-023, ADR-024 |
 
 **Efficiency gate.** Block read and write, file copy, and TCP throughput and p99 latency at
 ≥ 90 % of Linux on the same machine — the ADR-001 reversal clause is evaluated here.
@@ -120,7 +120,7 @@ framework, the shell, and the first applications.
 | 3.4 | `sol-render`, `sol-text`, `sol-layout`, `sol-widgets` v1, `sol-app` (host back end and Soliton back end) | the framework's test suite passes on a Linux host and on Soliton from one source | R-UI-1 … R-UI-4 |
 | 3.5 | `soliton-shell` in process with the compositor: panel, dock, launcher | a window can be opened, moved, resized, closed | — |
 | 3.6 | applications: terminal, files, editor | each is driven end to end by a scripted UI test | R-APP-1 (partial) |
-| 3.7 | frame telemetry (percentile ring) in the compositor; idle wake-up counter | the §16 budgets for the CPU path are recorded, not estimated | P1 |
+| 3.7 | frame telemetry (percentile ring) in the compositor; idle wake-up counter; `soliton-logs` isolated service draining per-CPU rings into FXT-shaped binary journals + `sol logs` (color/`--jsonl`/`--perfetto`) & `sol diag render` (`miette` spans) + multi-image `.sol_diag` merge; activate dual-path reproducible image gate, `cargo-mutants --in-diff` and host+TCG coverage | the §16 budgets for the CPU path are recorded, not estimated; `sol logs` and GDB decode identical FXT streams; two clean builds are byte-identical | P1, P10, ADR-024, ADR-026 |
 
 **Efficiency gate.** Compositor within the `16` §5 budgets on the reference hardware and
 VM; zero frames rendered at idle; input-to-photon added by the compositor within budget.
@@ -138,7 +138,7 @@ accessibility, extensions.
 | 4.4 | multi-monitor with per-monitor fractional scale | a 120 Hz and a 60 Hz display animate at their own rates; windows migrate with crisp text | R-DISP-2 |
 | 4.5 | the colour pipeline: linear-light compositing, tone mapping, HDR metadata pass-through | P3 and sRGB side by side within ΔE < 2 on a calibrated path | R-DISP-3 |
 | 4.6 | audio: HDA driver, the mixer, a playback application | 1080p60 H.264 software playback with ≤ 1 % late frames and audio within ±5 ms | R-APP-2 |
-| 4.7 | packages and generations: signed packages, the content-addressed store, atomic switching, rollback | 50 interrupted updates at different points: the system always boots to a usable state | R-STOR-2 |
+| 4.7 | `sol-pkg` & generations (ADR-023): `.solpkg`/`.solidx`/`.solgen` (Ed25519 + BLAKE3 + FastCDC + Seekable-Zstd), `resolvo` CDCL SAT solver modeling `R-MOD-4` versioned interfaces & `install_if`, zero-blit `sol-storage` Pager generation view, live component diff-restart, sandboxed transaction hooks (F A26 manifests, licence/IOMMU/device checks, `wasmtime` AOT), mark-and-sweep GC, plus CTF backward/forward ABI compat suite | 50 interrupted updates at different write-barrier points (`F A38` cut model): always boots usable; non-kernel updates apply live without reboot; CTF vN→vN+1 suite passes | R-STOR-2, R-MOD-2, R-MOD-4, ADR-023 |
 | 4.8 | secure boot: signed bootloader, kernel and system image | one flipped byte anywhere stops the boot with a message | R-SEC-1 |
 | 4.9 | the powerbox and the policy service; application manifests enforced | an undeclared capability access is denied and logged | R-SEC-3, R-ABI-1 |
 | 4.10 | WebAssembly extensions over WIT interfaces: upstream `wasmtime` on its official `no_std` path — Soliton implements its platform header (thread-local access; memory and trap hooks optional); components are compiled ahead of time when a package is installed, because the compilers need `std` | a malicious component in the test suite cannot read a file, open a socket or address another window; a component installs, loads and runs | R-ABI-2 |
@@ -153,12 +153,12 @@ runs on the reference hardware.
 
 | # | Work package | Exit criterion | Closes |
 |---|--------------|----------------|--------|
-| 5.1 | the C and C++ platform: clang, libc++, lld targeting Soliton (the decision point of R-APP-3) | `cargo build` of a project with a dependency succeeds *on* Soliton | R-APP-3 |
+| 5.1 | the C and C++ platform: clang, libc++, lld targeting Soliton (the decision point of R-APP-3) + `sol-forge` running natively inside a Soliton capability sandbox (zero network, RO generation handle) | `cargo build` of a project with a dependency and a `sol-forge` recipe build succeed *on* Soliton | R-APP-3, ADR-023 |
 | 5.2 | Git and the code editor application | `git clone` over SSH from a local server works | R-APP-3 |
-| 5.3 | fuzzing: every parser of untrusted input, hostile peers on rings and channels | continuous fuzzing with a corpus; no open crash at release | P12 |
+| 5.3 | fuzzing: every parser of untrusted input, hostile peers on rings and channels, plus IDL-generated syzkaller-style ABI fuzzer (`sol_syscall!`) and `RustMC`/`GenMC` nightly checks | continuous fuzzing with a corpus; no open crash at release | P12, ADR-024 |
 | 5.4 | proofs: Kani on the capability table, the ring admission and the allocator arithmetic; upstream Verus where it fits — proved usable on a `no_std` kernel base by `vostd` (`15b`); a per-line verified / unverified / trusted statistics pipeline; a second CI run against upstream Verus so that a verifier upgrade is gated on re-verification; a weak-memory model check of the ring | each proof compiles the shipped file and states its bound; the statistics are published with every build | ADR-004 |
 | 5.5 | power management: idle states, frequency hints, suspend and resume on the reference laptop | idle CPU within budget; resume restores every display | `16` §5 |
-| 5.6 | hardening: the mitigation list adopted item by item with its measured cost | the list is published with costs | ADR-018 |
+| 5.6 | hardening: the mitigation list (`-Zsanitizer=kcfi`, Intel CET `-Zcf-protection=full`, `-Zstack-protector=strong`, KPTI) adopted item by item with its measured cost | the list is published with costs on Ref A | ADR-018, ADR-024 |
 | 5.7 | crash dumps: upstream `backtrace-rs` in userland and a kernel backend of Soliton's own (upstream has no hook for a custom operating system — `15b`) | every kernel panic and every service crash produces a symbolised trace | — |
 | 5.8 | installer and release engineering: reproducible system image | two builds byte-identical | P10 |
 | 5.9 | the release gate: every requirement of `16` §3 demonstrated by a command | all green | — |
@@ -222,19 +222,20 @@ and a pointer update costs 0.038 ms.
 
 ---
 
-## 5. Verification, at every milestone
+## 5. Verification, at every milestone (T0–T5 tiers in `22-dev-workflow.md`)
 
-| Layer | What it establishes | Runs |
-|-------|--------------------|------|
-| host tests | every crate that builds on Linux: UI, file-system logic, ring protocol, allocator arithmetic, manifest compiler | every change, seconds |
-| the model check | the ring protocol under a weak memory model; loom for lock-free code | every change |
-| proofs | Kani on the capability table, admission arithmetic, allocator bounds | nightly |
-| the simulator | component lifecycles, restart storms, chaos, with seeds | every change; sweeps nightly |
-| mutation builds | a kernel built wrong on purpose must go red | nightly |
-| negative boots | a process that violates each rule is killed; a control must *not* be refused | every change |
-| boot tests under KVM | the real image boots; 20+ guest suites by exit code | every change |
-| hostile peers | a billion operations against rings and channels; a hang is a count, never a timeout | nightly |
-| claims | every number against Linux on the same machine | nightly on the measurement machine |
+All verification instruments are scheduled into **six strict tiers (T0–T5, ADR-024)** driven
+by an automated diff blast-radius classifier (`tools/scripts/verify.py`) and activated
+progressively across M0–M5 (`22-dev-workflow.md` §§3–5) so everyday iteration stays fast:
+
+| Tier | Budget | What it establishes | Runs |
+|------|--------|--------------------|------|
+| **T0 Inner Loop** | ≤ 5 s | `fmt`/`ruff`, `cargo check -p`, targeted `nextest` | every edit |
+| **T1 Pre-Commit / Step** | ≤ 30 s | workspace `fmt`, fast policy lints (incl. zero-`.sh`), affected `clippy -D warnings`, crate `nextest` + 64-case `proptest` + `insta`, kernel `size` | every logical commit |
+| **T2 Change / PR Fast** | 1–3 min | workspace `nextest`, all 9 lints + negative fixtures, `cargo-deny`/`machete`/`vet`, blast-radius-scoped `herd7` + `loom` + `Miri` + hostile-peer `10⁷` + `gungraun` count gate + fuzz corpus + UI goldens + `sim` corpus, `minimal ≤ 2 MiB` | every PR / agent handoff |
+| **T3 Merge / KVM Gate** | 3–10 min | **on the merged tree**: all 3 profiles + invalid reject under KVM/OVMF, `#[ktest]` + `no_skip.txt`, 11 cap escapes + VT-d + control + lockdep inversion, zero-entry/copy counts, critical `mutate-*` red, `cargo-hack`, KVM UI smoke, agent evals (`≥ 0.95`) | every merge to `main` |
+| **T4 Nightly Deep** | 1–6 h | `Kani` + `Verus` (`verus_stats.py`), `Miri --many-seeds` + `shuttle` 50k + `RustMC`, `sim` 10k seeds + 1,000 RedoxFS cuts + 100× driver kill + 50 update cuts, 1–4 h fuzz + `10⁹` hostile-peer, `debug-kasan`, `cargo-mutants --in-diff`, coverage (host + TCG), `tools/bench` wall-clock vs dual Linux baselines (+ loud `alarm`) | nightly |
+| **T5 Milestone / Release & HIL** | 4–24 h | T3 + T4 green + `Labgrid`/iPXE bare-metal HIL on Ref A & B, dual-path byte-identical image, CTF ABI compat, clean-checkout extension drop-in, full Linux A/B efficiency gate, hardening cost table | milestone exit / release (human auth) |
 
 ---
 
@@ -273,15 +274,15 @@ and a pointer update costs 0.038 ms.
 
 A concrete start, in order. Each line ends where a command proves it.
 
-1. **Days 1–3.** `cargo xtask verify` exists: lint, then test, then a boot that must fail today and pass on day 10. One policy lint with one fixture — the unsafe allow-list.
-2. **Days 3–6.** `tools/bench` records Linux on the reference machine and VM: boot, syscall, context switch, page fault, file copy, TCP throughput and latency, NVMe bandwidth, schbench tail. Default configuration first, then feature-matched. These numbers are the ruler for everything later.
+1. **Days 1–3.** Python `tools/scripts/verify.py` (T0–T3 diff classifier) and thin `cargo xtask` exist: `mold` + `cargo-nextest` + `cargo-hakari` configured; `lint_no_shell.py` + the unsafe allow-list lint with negative fixtures; `xtask size` (`minimal ≤ 2 MiB`); a KVM VVFAT boot harness (`tools/scripts/vm.py`, `flock` slot-locked QMP) that fails today and passes on day 10.
+2. **Days 3–6.** `tools/bench` + `gungraun` count harness + Python stats reporter record Linux on the reference machine and VM: boot, syscall, context switch, page fault, file copy, TCP throughput and latency, NVMe bandwidth, schbench tail. Default configuration first, then feature-matched. These numbers are the ruler for everything later.
 3. **Days 5–9.** A frame-phase profiler with an allocation counter. Then whole-frame renderer benchmarks on the host: `vello_cpu`, `tiny-skia`, Skia's CPU rasteriser and Blend2D as the ceiling, on three scenes (text-heavy desktop, scrolling list, image grid) at three resolutions and three scale factors. Decide the CPU back end in writing, and record the first frame budgets.
-4. **Days 6–14.** `sol-arch`: Limine entry, the firmware framebuffer, the frame's own boot log, serial; per-CPU storage; the timer. `sol-abi`: the first twelve syscalls — objects, handles, events, ports — generated from one declaration.
-5. **Days 10–16.** `sol-core`: the handle table, derivation, iterative revoke; ports; the first process. `sol-mem`: frames. `sol-sched`: one queue, then stealing.
-6. **Days 14–20.** The ring, ported from F with the model check instead of the litmus suite. `sol-runtime` on top. A "hello" component started from a manifest by `soliton-boot`.
+4. **Days 6–14.** `sol-arch`: Limine entry, the firmware framebuffer, the frame's own boot log, serial; per-CPU storage; the timer. `sol-abi`: `kernel/abi/errors.toml` codegen for 8-byte `SolError`, initial `sol-diag` 32-byte ring + `.sol_diag` section, and the first twelve syscalls generated from one declaration.
+5. **Days 10–16.** `sol-core`: the handle table, derivation, iterative revoke; ports; the first process; ranked `lockdep` + `heap-poison` in `debug`. `sol-mem`: frames. `sol-sched`: one queue, then stealing. Python GDB pretty-printers (`tools/scripts/gdb/soliton_gdb.py`) and `wedge-probe`.
+6. **Days 14–20.** The ring, ported from F with `herd7` (< 2 s) + `loom` + `Miri` Tree Borrows instead of stress litmus alone. `sol-runtime` on top. A "hello" component started from a manifest by `soliton-boot`.
 7. **Days 18–24.** `sol-driver-bus-pci` and `sol-driver-virtio`: console, then block and network on rings. Kernel-entry and copy counters on those paths, printed by a state tree.
-8. **Days 22–27.** The negative suites: a process violates each rule in turn and is killed; a control that must not be refused. Mutation features: `relaxed-submission`, `believed-header`, `unchecked-index`, each must turn a boot red.
-9. **Days 24–30.** The simulator's first scenario — a driver killed under load — reproducing from its seed. The first claims recorded: IPC round trip and scheduler tail against Linux, with distributions. Re-baseline M2–M5 from the actual days spent.
+8. **Days 22–27.** The negative suites + `no_skip.txt`: a process violates each rule in turn and is killed; a control that must not be refused; `lockdep` inversion self-test. Mutation features: `relaxed-submission`, `believed-header`, `unchecked-index`, each must turn a boot red.
+9. **Days 24–30.** The simulator's first scenario — a driver killed under load — reproducing from its seed (and replayable under `rr`). The first claims recorded: IPC round trip, `sol-diag` emission cost, and scheduler tail against Linux, with distributions. Re-baseline M2–M5 from the actual days spent.
 
 ---
 

@@ -1,6 +1,7 @@
 # Pinned so that a toolchain bump is a change of its own (docs/plan/18-decisions.md, ADR-006).
-# `rust-src` is needed only by `cargo xtask`, for `-Zbuild-std`.
+# Nightly is isolated inside `tools/xtask` (`tools/toolchain-pins.toml`), never here.
 
 [toolchain]
 channel = "1.100.1"
-components = ["rust-src"]
+components = ["rust-src", "clippy", "rustfmt", "llvm-tools-preview"]
+targets = ["x86_64-unknown-none", "x86_64-unknown-uefi"]

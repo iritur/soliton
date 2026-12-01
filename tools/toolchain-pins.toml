@@ -1,0 +1,117 @@
+# Soliton toolchain and Arch Linux development environment pins.
+# Single source of truth read by both `tools/xtask` (Rust) and
+# `tools/scripts/setup_dev.py` (Python stdlib `tomllib`) — ADR-006, ADR-022, ADR-024, ADR-025.
+
+[rust]
+stable = "1.100.1"
+stable_components = ["rust-src", "clippy", "rustfmt", "llvm-tools-preview"]
+stable_targets = ["x86_64-unknown-none", "x86_64-unknown-uefi"]
+
+# One repo-wide pinned nightly for `-Z` flags only (zero `#![feature]` in source, ADR-006).
+nightly = "nightly-2026-11-30"
+nightly_components = ["rust-src", "llvm-tools-preview", "miri"]
+nightly_optional_components = ["rustc-codegen-cranelift-preview"]
+nightly_targets = ["x86_64-unknown-none", "x86_64-unknown-uefi"]
+nightly_target_dir = "target/nightly"
+
+[python]
+min_version = "3.12"
+
+[limits]
+minimal_kernel_max_bytes = 2097152
+xtask_max_loc = 3000
+
+[presets]
+m0 = ["rust_toolchains", "build_accel", "python_dev", "vm_boot", "cargo_core", "bench_linux", "workspace_config"]
+m1 = ["rust_toolchains", "build_accel", "python_dev", "vm_boot", "cargo_core", "bench_linux", "debug_diag", "verify_m1", "workspace_config"]
+full = ["rust_toolchains", "build_accel", "python_dev", "vm_boot", "cargo_core", "bench_linux", "debug_diag", "verify_m1", "verify_deep", "hil_sysctl", "workspace_config"]
+
+[groups.rust_toolchains]
+title = "Rust toolchains (rustup stable + isolated nightly)"
+milestone = "M0"
+tiers = "T0-T5"
+description = "Swaps Arch `rust` -> `rustup` if needed; pins stable 1.100.1 and isolated nightly-2026-11-30 with bare-metal targets and Miri."
+pacman = ["rustup"]
+actions = ["rustup_sync"]
+
+[groups.build_accel]
+title = "Build, linking & editor tooling (mold, wild, sccache, llvm)"
+milestone = "M0"
+tiers = "T0-T2"
+description = "Fast host linkers (mold 3.0 / wild), LLVM/LLD/Clang, sccache, Taplo TOML LSP/validator, and workspace utilities."
+pacman = ["base-devel", "clang", "lld", "llvm", "mold", "wild", "sccache", "pkgconf", "cmake", "ninja", "taplo-cli", "ripgrep", "fd", "jq", "git"]
+
+[groups.python_dev]
+title = "Python 3 dev scripting & static checks (uv, ruff, ty, mypy)"
+milestone = "M0"
+tiers = "T0-T3"
+description = "ADR-025 Python scripting stack: stdlib-first python3, uv (PEP 723), ruff, ty, mypy, pytest, pyelftools, pyserial."
+pacman = ["python", "uv", "ruff", "ty", "mypy", "python-pytest", "python-pyelftools", "python-pyserial"]
+
+[groups.vm_boot]
+title = "QEMU/KVM, OVMF UEFI, Limine & disk-image tools"
+milestone = "M0"
+tiers = "T3-T5"
+description = "QEMU x86_64 with KVM, EDK2 OVMF UEFI firmware, Limine bootloader, and FAT/GPT/ISO image tools (libisoburn provides xorriso)."
+pacman = ["qemu-system-x86", "edk2-ovmf", "limine", "mtools", "dosfstools", "gptfdisk", "libisoburn"]
+
+[groups.cargo_core]
+title = "Cargo test, supply-chain & workspace tools"
+milestone = "M0"
+tiers = "T0-T3"
+description = "cargo-nextest, cargo-deny, cargo-machete, cargo-audit, cargo-binutils, cargo-binstall, hyperfine, and cargo-hakari."
+pacman = ["cargo-nextest", "cargo-deny", "cargo-machete", "cargo-audit", "cargo-binutils", "cargo-binstall", "hyperfine"]
+cargo = ["cargo-hakari@0.9.39"]
+
+[groups.bench_linux]
+title = "Deterministic count gates (gungraun/valgrind) & Linux baselines"
+milestone = "M0"
+tiers = "T2,T4-T5"
+description = "Valgrind + gungraun-runner (deterministic instruction-count PR gate), perf/samply/flamegraph, and fio/iperf3/netperf/sysbench."
+pacman = ["valgrind", "perf", "samply", "inferno", "cargo-flamegraph", "fio", "iperf3", "netperf", "sysbench"]
+cargo = ["gungraun-runner@0.20.1"]
+
+[groups.debug_diag]
+title = "Kernel & host debugging (GDB, LLDB, size analyzers)"
+milestone = "M1"
+tiers = "T0-T4"
+description = "GNU GDB (embedded Python 3.14), LLDB, strace, cargo-bloat, and cargo-llvm-lines for monomorphization audits."
+pacman = ["gdb", "lldb", "strace", "cargo-bloat"]
+cargo = ["cargo-llvm-lines@0.4.48"]
+
+[groups.verify_m1]
+title = "M1 verification (herd7, Kani, cargo-hack, fuzz, mutants)"
+milestone = "M1"
+tiers = "T2-T4"
+description = "Weak-memory litmus checking (opam -> herdtools7), Kani model checker, cargo-hack, cargo-fuzz, and cargo-mutants (--in-diff)."
+pacman = ["cargo-hack", "cargo-fuzz", "opam"]
+cargo = ["cargo-mutants@27.1.0", "kani-verifier@0.68.0"]
+actions = ["kani_setup", "opam_herd7"]
+
+[groups.verify_deep]
+title = "Deep audit & formal verification (cargo-vet, llvm-cov, Z3)"
+milestone = "M2-M5"
+tiers = "T2,T4-T5"
+description = "Supply-chain audit ledger (cargo-vet), source-based LLVM coverage, and Z3 SMT solver for M5 Verus proofs."
+pacman = ["cargo-llvm-cov", "z3"]
+cargo = ["cargo-vet@0.10.3"]
+
+[groups.hil_sysctl]
+title = "Bare-metal HIL (Labgrid) & host perf/KVM sysctl tuning"
+milestone = "M2-M5"
+tiers = "T4-T5"
+description = "Installs Labgrid via `uv tool`, adds user to `kvm` group if needed, and installs `/etc/sysctl.d/99-soliton-dev.conf` (perf_event_paranoid=0, kptr_restrict=0)."
+actions = ["uv_labgrid", "sysctl_perf", "kvm_group"]
+
+[groups.workspace_config]
+title = "Workspace Cargo config & xtask doctor verification"
+milestone = "M0"
+tiers = "T0-T3"
+description = "Configures `.cargo/config.toml` fast linker when installed, runs `cargo xtask profile check`, `lint_no_shell.py --selftest`, and `cargo xtask doctor`."
+actions = ["xtask_setup_cargo", "xtask_verify_env"]
+
+[optional_manual]
+# Not in official Arch repos; reported with exact commands in the TUI/doctor output.
+rr = "AUR package `rr` (e.g., `paru -S rr` or `yay -S rr`) — host time-travel debugging for `tools/sim` and UI crates"
+schbench = "AUR package `schbench` or upstream `git.kernel.org/pub/scm/linux/kernel/git/mason/schbench.git` — M0/M1 Linux scheduler-tail baseline"
+verus = "Upstream Verus release tarball (`verus-lang/verus`, M5.4) — verified on `no_std` by `vostd`"

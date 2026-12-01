@@ -11,8 +11,9 @@ choice, not a doctrine.
 | `devmgr`   | platform   | binds devices to the drivers whose manifests declare them             | M1        |
 | `storage`  | storage    | block service, the file system, the content-addressed system image    | M2        |
 | `net`      | network    | socket service and the TCP/IP stack                                   | M2        |
-| `pkg`      | storage    | packages and generations: install, verify, switch, roll back          | M4        |
+| `pkg`      | storage    | `.solpkg`/`.solidx`/`resolvo` packages, zero-blit generations, rollback (ADR-023) | M4        |
+| `logs`     | isolated   | drains per-CPU `sol-diag` binary rings into FXT journals (ADR-026)    | M3        |
 
 The graphics service is `ui/compositor`, because it depends on the UI layer and nothing
 under `system/` may depend upward. Planned, not yet present: `platform` (ACPI tables, power),
-`input`, `audio`, `policy` (the powerbox), `logs`, `crash`.
+`input`, `audio`, `policy` (the powerbox), `crash`.

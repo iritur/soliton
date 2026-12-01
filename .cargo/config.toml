@@ -1,0 +1,9 @@
+# Soliton workspace Cargo configuration (ADR-006, ADR-024).
+# Fast host linker (`mold`) is enabled automatically by `cargo xtask setup-cargo`
+# once the binary is installed on the host, so a fresh checkout always compiles.
+
+[alias]
+xtask = "run --package soliton-xtask --bin soliton-xtask --"
+
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-Csplit-debuginfo=unpacked"]

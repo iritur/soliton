@@ -11,10 +11,12 @@ Read, in this order: `README.md`, `docs/README.md`, `docs/plan/17-architecture.m
 ## Commands
 
 ```
-cargo metadata --no-deps     # the workspace parses
-cargo check --workspace      # every stub compiles on a host (stub dependencies show as unused)
-cargo xtask verify           # M0: lint → test → boot, cheapest first; run before asking for review
-cargo xtask profile <name>   # M0: build a kernel profile from kernel/profiles/<name>.toml
+cargo metadata --no-deps                              # the workspace parses
+cargo check --workspace                               # every stub compiles on a host
+python3 -I tools/scripts/setup_dev.py                 # Arch Linux interactive TUI env setup (--check / --dry-run)
+python3 -I tools/scripts/lint_no_shell.py --selftest  # zero-shell policy lint + negative fixture
+cargo xtask doctor                                    # host readiness audit against ADR-024 (tools/toolchain-pins.toml)
+cargo xtask selftest                                  # profile validator, ELF size check, toml_lite, xtask LOC cap
 ```
 
 ## Architecture
@@ -46,9 +48,23 @@ the plan and the decisions.
 - **Decisions need a reversal condition** (`docs/plan/18-decisions.md`).
 - **Comments say why**, with the reversal condition where one exists — not the mechanics.
 - **Config languages** (ADR-022). Machine-facing files — kernel profiles, component
-  manifests, package metadata, tool config — are TOML. KDL is for human-edited UI
+  manifests, package recipes/metadata, tool config — are TOML. KDL is for human-edited UI
   configuration (shell, keybindings, window rules) only; JSON is generated interchange;
   no YAML.
+- **Dev scripting** (ADR-025). **Zero shell scripts (`*.sh`, `shell=True`, `os.system`)**
+  anywhere. Python 3 (`python3 -I`, stdlib-first + PEP 723/`uv`, `tools/scripts/`) owns all
+  dev scripting (QEMU/QMP, GDB, images, hooks, CI, stats, HIL); no `asyncio` in sync hooks.
+  Thin Rust (`tools/xtask` ≤ ~3k LOC) owns Cargo profiles, manifest compile, AST lints, ELF
+  `size`; Rust `tools/sim` & `tools/bench` own hot loops.
+- **Verification tiers** (ADR-024, `docs/plan/22-dev-workflow.md`). Iterate in **T0** (≤ 5 s),
+  commit on **T1** (≤ 30 s), hand off on **T2** (1–3 min, blast-radius-scoped + `gungraun`),
+  land only on merged **T3** (3–10 min, 3 profiles + `no_skip.txt`).
+- **Errors & diagnostics** (ADR-026). Wire/kernel errors are 8-byte `Copy` `SolError`
+  (6 closed domains, cancellation as flag, generated from `kernel/abi/errors.toml`); logs and
+  spans use lockless per-CPU binary `sol-diag` rings (`.sol_diag` ELF section, zero alloc /
+  zero format on hot paths) → FXT journal in `soliton-logs`.
+- **Packaging** (ADR-023). Signed `.solpkg`/`.solidx`/`.solgen` (Ed25519 + BLAKE3 + FastCDC +
+  Seekable-Zstd), `resolvo`, zero-blit `Pager` generations, TOML `sol-forge` recipes.
 - **One purpose per crate.** A directory stays under about twelve entries; the root gains a
   file only when no directory can honestly hold it.
 
