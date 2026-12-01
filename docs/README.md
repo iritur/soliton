@@ -89,7 +89,7 @@ stubs that state what each crate will own.
 |------|---------|
 | `16-principles-and-requirements.md` | 14 principles; "full-featured", "modular", "efficient" and diagnostic/packaging rules as measurable requirements; non-goals; budgets; quality gates |
 | `17-architecture.md` | invariants, the kernel, components, diagnostics, platform, drivers, storage/packages, network, graphics, security, reliability, efficiency, dev architecture |
-| `18-decisions.md` | 26 decision records with options, scores, consequences and reversal conditions |
+| `18-decisions.md` | 27 decision records with options, scores, consequences and reversal conditions |
 | `19-ui-library.md` | the UI framework and its backend |
 | `20-reuse-map.md` | code to take, designs to take, defects to fix on the way in, gaps to build |
 | `21-roadmap.md` | six milestones, work packages with exit criteria, efficiency gates, T0–T5 verification, risks, decision points, the first thirty days |

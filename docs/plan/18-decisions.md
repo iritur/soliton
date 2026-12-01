@@ -861,3 +861,76 @@ hot paths, full post-mortem crash visibility without shipping strings in RAM, an
 exceeds 2 ns under L1 pressure on hot kernel paths, kernel-only jump-label/static-key
 patching replaces the bitmask in the frame (text there is fixed). If `rootcause`'s MSRV or
 unsafe internals fail audit, `sol-diag` uses a minimal in-house pointer-sized `Report`.
+
+---
+
+## ADR-027 — HiDPI supersampling (`render_scale`) and exact area downsampling on every downscaled draw
+
+**Context.** On low-density (1×) or non-RGB-subpixel (QD-OLED, W-OLED, PenTile, BGR) panels,
+rendering Wayland clients at `render_scale = 2.0` while keeping `output_scale = 1.0` (macOS
+"looks like" scaling; Wayland `render_scale` pattern) yields crisp text and fine lines
+without changing logical geometry, `wl_output.scale`, or `xdg-output` — only
+`wp_fractional_scale_v1.preferred_scale` and `wl_surface.preferred_buffer_scale` change. The
+owner decided to **keep the exact area downsample filter on every downscaled draw** (never
+dropping to aliasing bilinear). Because Soliton ships a CPU compositor rung first (ADR-011)
+and a GPU rung later, the non-integer downscale cost (e.g. `render_scale = 2.0` at
+`output_scale = 1.5` → $r = 4/3$, up to $3\times 3 = 9$ source texels per destination pixel)
+was measured directly on the development host (`i7-5500U`, `x86-64-v3`, `rustc 1.100.1`,
+single core):
+
+| Operation | 5 % damage @ 1440p (640×288) | Full 1080p | Full 1440p |
+|---|---:|---:|---:|
+| `1:1 memcpy` baseline | 0.045 ms | 0.816 ms | 1.532 ms |
+| `2.0 → 1.0` exact 2×2 box (sRGB / linear LUT) | 0.735 / 1.561 ms | 8.36 / 17.66 ms | 14.93 / 31.36 ms |
+| `2.0 → 1.5` (`4/3`) naive 2D 9-tap float | **7.432 ms** | 81.96 ms | **149.94 ms** |
+| `2.0 → 1.5` (`4/3`) separable 2-pass Q15 (3+3 tap) | **2.657 ms** | 30.11 ms | **53.56 ms** |
+
+In addition, a $2\times$ 2560×1440 pixel buffer occupies **59 MB** at 8/10-bit (4× the
+14.75 MB 1× frame, 23 % of Soliton's 256 MB idle memory budget for one fullscreen window).
+
+| Option | C1 | C2 | C3 | C4 | C5 | C6 | C7 | Weighted |
+|--------|----|----|----|----|----|----|----|----------|
+| A. Bilinear-only scaling (no `render_scale`, no area filter) | 4 | 5 | 4 | 5 | 2 | 5 | 4 | 4.20 |
+| B. Naive 2D area downsample everywhere, including first-party 2× offscreen buffers | 4 | 4 | 4 | 1 | 3 | 3 | 3 | 2.85 |
+| **C. Opt-in `render_scale` + exact linear area filter on every downscaled Wayland draw (GPU 4-tap bilinear reduction; CPU damage-clipped separable AVX2) + first-party glyph-atlas supersampling (no 2× offscreen framebuffer)** | 4 | 4 | 4 | 4 | 5 | 4 | 4 | **4.15** |
+
+*(Option C wins on C5 future-proofness and the owner's binding visual-quality decision while
+preserving C4 = 4 via the scene/buffer split and separable/4-tap algorithms.)*
+
+**Decision.** C:
+
+1. **Protocol & KDL config (ADR-010, ADR-022).** Per-output `render-scale` defaults to
+   `output_scale` (off unless set), validated to `output_scale ≤ render_scale ≤ 3.0`. Logical
+   geometry, `wl_output.scale` (`ceil(output_scale)`) and `xdg-output` remain those of
+   `output_scale`; only `wp_fractional_scale_v1.preferred_scale = round(render_scale * 120)`
+   and `wl_surface.preferred_buffer_scale = ceil(render_scale)` reflect `render_scale`.
+2. **Exact linear-light area filter on every downscaled Wayland buffer draw.**
+   * **GPU rung (`vello_gpu`/Venus):** sample sRGB views so hardware converts sRGB → linear
+     before blending; use the **1-tap bilinear** fast path at exact $r = 2.0$, the **4-tap
+     bilinear reduction** (splitting each 3-texel 1D box overlap into 2 weighted bilinear
+     samples) for all non-integer $1 < r \le 2$, and 4–9 bilinear taps (or mipmap pre-filter
+     above $r > 4$) for larger ratios.
+   * **CPU rung (`vello_cpu`):** strictly damage-clipped; exact $2\times 2$ AVX2 fast path at
+     $r = 2.0$ and **separable 2-pass Q15 AVX2** (L1 row strip, $O(r)$ instead of $O(r^2)$)
+     for all non-integer $r > 1$, parallelised across compositor tile workers. Never a naive
+     2D float loop.
+   * **Direct scanout:** downscaled surfaces bypass KMS direct scanout so fixed-function
+     display scalers do not replace the exact area filter.
+3. **First-party retained-scene apps ("scenes, not pixels", `19` §2).** Never allocate a
+   $2\times$ offscreen framebuffer. `vello_cpu`/`vello_gpu` already rasterise vector paths with
+   analytic coverage at `output_scale`; when `render_scale > output_scale`, `sol-render`'s
+   glyph atlas supersamples glyphs once on cache miss and linear-area-downsamples them into
+   the 1× device-pixel atlas at zero per-frame bandwidth or framebuffer-memory penalty.
+4. **Telemetry.** The M0.3 frame-phase profiler tracks downscale time as its own phase so
+   non-integer CPU costs stay visible and gated.
+
+**Consequences.** Third-party Wayland clients get macOS-class supersampling on 1× and OLED
+panels with zero layout shift and zero aliasing; first-party apps get the same text clarity
+with zero 4× RAM/bandwidth penalty; GPU cost stays ~0.1–0.3 ms even at non-integer ratios,
+while CPU cost is bounded to damage regions and exposed in telemetry.
+
+**What would reverse this.** If explicit AVX2 + multi-threaded separable Q15 on Ref Bare
+Metal A still exceeds the 4 ms 120 Hz p95 budget at 5 % damage under non-integer
+`render_scale`, restrict non-integer `render_scale` on the CPU rung (allowing exact integer
+$2\times$ on CPU and arbitrary fractional ratios on the GPU rung) rather than degrading the
+area filter to bilinear.

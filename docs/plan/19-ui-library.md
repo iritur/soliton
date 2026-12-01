@@ -109,9 +109,26 @@ tracking: damage is the union of the rectangles of the streams that changed.
   offers lookup tables, the final conversion is hardware; elsewhere it is the compositor's.
   Per-surface colour spaces follow Wayland's colour-management protocol so that third-party
   clients interoperate (R-DISP-3).
-* **Scale**: layout is in logical pixels; every monitor has a scale factor, including
-  fractional ones; text and vector content are rasterised at device scale, so a 1.5× monitor
-  gets crisp glyphs, not a rescaled bitmap (R-DISP-1).
+* **Scale & HiDPI supersampling (`render_scale`, ADR-027)**: layout is in logical pixels;
+  every monitor has an `output_scale` (including fractional ones) and an optional
+  per-output `render-scale` (`output_scale ≤ render_scale ≤ 3.0`, defaulting to
+  `output_scale`, configured in human KDL per ADR-022). Logical geometry, `wl_output.scale`
+  (`ceil(output_scale)`) and `xdg-output` stay strictly at `output_scale`; nothing moves or
+  resizes. For **Wayland buffer clients**, only the buffer-scale hints change —
+  `wp_fractional_scale_v1.preferred_scale = round(render_scale * 120)` and
+  `wl_surface.preferred_buffer_scale = ceil(render_scale)` — and every downscaled buffer
+  draw uses an **exact linear-light 2D area-averaging filter** (never silently downgraded to
+  bilinear): on the GPU rung (`vello_gpu`/Venus), exact $2\times$ collapses to 1 hardware
+  bilinear fetch on an sRGB view and any non-integer $1 < r \le 2$ collapses from 9
+  `texelFetch`es to **4 hardware bilinear fetches**; on the CPU rung (`vello_cpu`),
+  downscaling runs damage-clipped via a dedicated $2\times 2$ fast path or a **separable
+  2-pass Q15 AVX2 filter** (never a naive 2D float loop), and downscaled surfaces bypass
+  KMS direct scanout so hardware scalers cannot override the area filter. For **first-party
+  retained-scene applications**, `sol-compositor` never allocates a $2\times$ offscreen
+  framebuffer (59 MB at 1440p); scenes rasterise directly with analytic coverage at
+  `output_scale`, while `sol-render`'s glyph atlas uses `render_scale` once on cache miss to
+  supersample and linear-area-downsample glyphs into the 1× device-pixel atlas at zero
+  per-frame bandwidth cost.
 * **Refresh**: each display has a frame clock fed by its vblank timestamps or, under
   virtio-gpu, by a predicted cadence; a frame starts at its deadline minus a high-percentile
   render time; refresh is independent per display; animations advance by that one frame
