@@ -47,6 +47,7 @@ Four scoping rounds, recorded verbatim in substance.
 | Kernel modularity | "Highly modular and extendable, with a simple possibility to switch on/off and add different parts or features." First priority: drivers/devices, then UI/shell modules. Whether code may be loaded into the running kernel: decided from the research (ADR-002). |
 | Additional inputs | DragonOS (`DragonOS-Community/DragonOS`) and the owner's own research OS F (`iritur/f`), whose best architectural decisions are to be taken into account. |
 | Companion repositories | Sixteen repositories named by the owner (six from DragonOS, three from Asterinas, seven from Theseus): "Are they useful for Soliton?" — answered in `15b`. |
+| Configuration language | "I very like KDL … use it everywhere for config files … or toml is a better choice. I need fast and efficient solution. Parsing speed and standard flexibility is principally important." — answered in `16` and ADR-022. |
 | Efficiency | "We need not simply something different than Linux — we need best solutions to get speed in I/O, memory, less memory usage footprint … Soliton must be as efficient as possible. Find the best solution, or develop it ourselves where a solution exists but no realization was found." |
 | Repository | A new git repository `~/soliton`; one commit on `main` for the dossier; a project structure that is "highly logically transparent, short, maintainable and professional, with file stubs where they emphasise structure" — "I like short folder and root files list and I hate mess." |
 
@@ -77,6 +78,7 @@ file. The plan in `docs/plan/` is written against those notes, not against memor
 | `14-efficiency-rendering.md` | Rendering and UI execution efficiency | repository benchmarks, literature |
 | `15-comparison.md` | Synthesis of `01`–`07` | this dossier |
 | `15b-companion-repositories.md` | Sixteen companion repositories named by the owner: fork or original, divergence from upstream, verdict (owner's request, later the same day) | clones of each repository and of each upstream; full notes in `15b-notes-*.md` |
+| `16-config-language.md` | KDL everywhere versus TOML (owner's request, 2026-11-30): standards, crates, tooling, and a parse-speed benchmark made for the study | kdl.dev, the KDL and TOML specifications, toml-test, the `kdl`/`toml`/`toml_edit` trees, and a measurement on the development host (`16-bench/`); survey notes in `16-notes-config-language.md` |
 
 ### 3.2 Uniform rubric
 

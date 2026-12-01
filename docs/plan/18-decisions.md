@@ -504,3 +504,67 @@ arrives. The skeleton is 31 crates and compiles on a host with `cargo check --wo
 
 **What would reverse this.** A directory growing past about twelve entries is regrouped; the
 root gains a file only when no directory can honestly hold it.
+
+---
+
+## ADR-022 — Configuration language: TOML wherever the machine reads, KDL where a human edits structure
+
+**Context.** The owner likes KDL and asked whether it can serve everywhere — kernel
+profiles, component manifests, packages, user settings — instead of TOML, JSON, XML and
+friends, or whether TOML is better; parsing speed and standard flexibility were named as
+the principal criteria. No published KDL-versus-TOML benchmark existed, so one was made
+(study `16`): on the development host, with current crates, `kdl` 6.7.1 parses at
+≈ 1.5 MB/s against `toml` 1.2.3's 25–36 MB/s — **14–20× slower**, tree and typed alike —
+cross-checked on kdl-rs's own example file. `kdl` is not `no_std`, its serde layer is
+experimental with sharp edges established by probe (no boolean keywords; a single
+repeated node is not a sequence; properties and children merge under plain names; the
+serializer refuses a `Vec` of structs in a field), its bus factor is one, and it carries
+open DoS-class parser bugs (#177 exponential time on malformed input, #203 stack
+overflow on deep nesting). TOML 1.1.0 was released 2025-12-18 with a 720-case conformance
+suite, a `no_std` parser that Soliton's kernel could share, and mature schema tooling
+(Taplo). KDL's strengths are real and decisive elsewhere: arbitrary nesting fits the
+structures where TOML is weakest — the niri project declined a TOML switch for exactly
+that reason — and its format-preserving editing suits hand-edited files.
+
+| Option | C1 | C2 | C3 | C4 | C5 | C6 | C7 | Weighted |
+|--------|----|----|----|----|----|----|----|----------|
+| **A. TOML machine-facing, KDL human-facing UI config, JSON generated only** | 4 | 4 | 4 | 4 | 4 | 4 | 4 | **4.00** |
+| B. KDL everywhere | 3 | 3 | 3 | 2 | 3 | 3 | 3 | 2.90 |
+| C. TOML everywhere | 4 | 4 | 4 | 4 | 4 | 4 | 3 | 3.85 |
+| D. RON everywhere | 3 | 3 | 3 | 3 | 3 | 3 | 3 | 3.05 |
+
+**Decision.** A. Every file the kernel, component manager, package manager or tools
+parses is TOML (`kernel/profiles/*.toml`, component `manifest.toml`, package metadata,
+`tools/*` configuration) — parsed at boot or per spawn, often machine-written, sometimes
+package-shipped. KDL is the configuration language for what a person edits to shape
+their desktop: shell modules, keybindings, window rules, panel layouts, per-application
+settings — small files, parsed by UI components in their own sandboxed processes, so the
+kdl-rs defects are containment problems for the supervisor rather than kernel problems.
+JSON only as generated interchange. No YAML anywhere (its own ecosystem's deprecation
+and the survey's findings).
+
+**Refinement (2026-12-01, when the owner asked whether JSON should be the main format
+given its measured speed).** JSON is the fastest of the three (typed 278 MB/s against
+TOML's 32), and that speed matters only for bulk machine-written data — indexes and
+caches scanned wholesale, never on the interactive path (a kernel profile parses in
+~0.1 ms in TOML; a manifest in ~30 µs). Machine-written bulk indexes may therefore be
+JSON, or a compact binary format where only Soliton reads them, or — preferably — the
+pre-built index of the content-addressed store, which removes parsing from the query
+path entirely. What JSON may never become is the hand-edited configuration format: it
+has no comments by specification, no format-preserving editor exists for it, and the
+flexible-JSON dialects (JSON5, JSONC) forfeit the standard-ness that would be JSON's
+reason for being there. Strict JSON is a standard but inflexible; flexible JSON is
+flexible but not a standard — the owner's two principal criteria cannot both be met by
+JSON itself, while the split in this record meets them where each format is used.
+
+**Consequences.** One TOML stack (`toml` 1.2 + `toml_edit` for format-preserving tool
+edits) and one KDL stack (`kdl` 6.7) cover everything. Typed TOML is
+`#[derive(Deserialize)]`; typed KDL needs the documented workarounds and is confined to
+the UI layer. The kernel can adopt `toml_parser` (`no_std`) for profiles. KDL files gain
+schema validation through Taplo-compatible means only once a KDL schema validator ships.
+
+**What would reverse this.** `kdl-rs` closes #177 and #203, ships `no_std`, and reaches
+within 2× of `toml` on the standing benchmark in `16-bench/` — then KDL may become the
+default everywhere, and the benchmark is re-run before that is argued. The reverse — TOML
+losing its conformance discipline or its maintainers — would freeze KDL's share where it
+is.

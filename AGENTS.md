@@ -45,6 +45,10 @@ the plan and the decisions.
   one-command reproduction. A count may gate anywhere; a time only on the named machine.
 - **Decisions need a reversal condition** (`docs/plan/18-decisions.md`).
 - **Comments say why**, with the reversal condition where one exists — not the mechanics.
+- **Config languages** (ADR-022). Machine-facing files — kernel profiles, component
+  manifests, package metadata, tool config — are TOML. KDL is for human-edited UI
+  configuration (shell, keybindings, window rules) only; JSON is generated interchange;
+  no YAML.
 - **One purpose per crate.** A directory stays under about twelve entries; the root gains a
   file only when no directory can honestly hold it.
 

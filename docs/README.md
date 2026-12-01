@@ -46,6 +46,7 @@ stubs that state what each crate will own.
 | the UI library and its backend | [`plan/19-ui-library.md`](plan/19-ui-library.md) |
 | what is taken from where | [`plan/20-reuse-map.md`](plan/20-reuse-map.md) |
 | whether one specific repository is worth taking | [`research/15b-companion-repositories.md`](research/15b-companion-repositories.md) — sixteen companion repositories, each with a verdict |
+| which format configuration files use, and why | [`research/16-config-language.md`](research/16-config-language.md) and ADR-022: TOML where the machine reads, KDL where a person edits structure |
 | what to do next | [`plan/21-roadmap.md`](plan/21-roadmap.md), §8 |
 
 ## Index
@@ -71,6 +72,7 @@ stubs that state what each crate will own.
 | `14-efficiency-rendering.md` | rendering and UI execution efficiency: techniques, budgets, realization gaps |
 | `15-comparison.md` | all studied projects side by side: pros, cons, lessons, convergence |
 | `15b-companion-repositories.md` | sixteen companion repositories of DragonOS, Asterinas and Theseus: fork or original, divergence, what each adds, verdict; full notes in `15b-notes-*.md` |
+| `16-config-language.md` | KDL everywhere versus TOML: a benchmark made for the question (KDL parses 14–20× slower), the serde mapping's sharp edges, standards and tooling — answered by ADR-022: TOML machine-facing, KDL human-facing; instrument in `16-bench/`, survey in `16-notes-config-language.md` |
 | `verify/` | independent verification reports: each study's decision-relevant claims re-checked against the sources |
 
 ### Plan — what Soliton is and how it is built
