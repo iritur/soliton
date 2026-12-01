@@ -61,4 +61,5 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Fail loudly when scheduled nightly is not green
-        run: python3 -I -c "import sys; print('ALARM: Soliton nightly-t4 failed — silent red schedules are forbidden (ADR-024)', file=sys.stderr); sys.exit(1)"
+        run: >-
+          python3 -I -c "import sys; print('ALARM: Soliton nightly-t4 failed - silent red schedules are forbidden (ADR-024)', file=sys.stderr); sys.exit(1)"

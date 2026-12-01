@@ -170,9 +170,8 @@ def _run_sudo_pacman(args: list[str], *, check: bool = True) -> subprocess.Compl
 
 
 def _run_rustup(args: list[str], *, capture: bool = False, check: bool = True) -> subprocess.CompletedProcess[str]:
-    exe = "/usr/bin/rustup" if Path("/usr/bin/rustup").is_file() else "/usr/sbin/rustup"
     return subprocess.run(
-        [exe, *args],
+        ["rustup", *args],
         shell=False,
         capture_output=capture,
         text=True,
@@ -181,11 +180,8 @@ def _run_rustup(args: list[str], *, capture: bool = False, check: bool = True) -
 
 
 def _run_cargo(args: list[str], *, capture: bool = False, check: bool = True) -> subprocess.CompletedProcess[str]:
-    exe = "/usr/bin/cargo" if Path("/usr/bin/cargo").is_file() else str(Path.home() / ".cargo" / "bin" / "cargo")
-    if not Path(exe).is_file():
-        exe = "/usr/sbin/cargo"
     return subprocess.run(
-        [exe, *args],
+        ["cargo", *args],
         cwd=REPO_ROOT,
         shell=False,
         capture_output=capture,

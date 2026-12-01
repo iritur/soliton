@@ -22,6 +22,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -140,6 +141,40 @@ def load_no_skip(wt: Path) -> list[str]:
     return entries
 
 
+CI_SCALAR_KEY_RE = re.compile(r"^\s*-?\s*(?:run|if|name)\s*:\s*(.+)$")
+
+
+def check_ci_yaml_plain_scalars(wt: Path) -> list[str]:
+    """Regression guard for the GitHub Actions `run:` plain-scalar `: ` YAML error.
+
+    An unquoted YAML plain scalar may not contain `: ` (colon + space); GitHub rejects
+    the whole workflow file ("Invalid workflow file"). Block (`>`/`|`) and quoted values
+    are skipped.
+    """
+    problems: list[str] = []
+    wf_dir = wt / ".github" / "workflows"
+    if not wf_dir.is_dir():
+        return problems
+    for yml in sorted(wf_dir.glob("*.yml")):
+        try:
+            lines = yml.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            continue
+        for lineno, line in enumerate(lines, 1):
+            m = CI_SCALAR_KEY_RE.match(line)
+            if not m:
+                continue
+            val = m.group(1).strip()
+            if val.startswith((">", "|", '"', "'", "[", "{")):
+                continue
+            if re.search(r":\s", val):
+                problems.append(
+                    f"{yml.relative_to(wt)}:{lineno}: plain YAML scalar contains ': ' — "
+                    "quote the value or use a block scalar ('>-')"
+                )
+    return problems
+
+
 def _run_py(wt: Path, rel_script: str, extra: list[str]) -> subprocess.CompletedProcess[str]:
     script_path = (wt / rel_script).resolve(strict=True)
     script_path.relative_to(wt)
@@ -154,17 +189,8 @@ def _run_py(wt: Path, rel_script: str, extra: list[str]) -> subprocess.Completed
 
 
 def _run_cargo(wt: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
-    if Path("/usr/bin/cargo").is_file():
-        return subprocess.run(
-            ["/usr/bin/cargo", *args],
-            cwd=wt,
-            shell=False,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
     return subprocess.run(
-        ["/usr/sbin/cargo", *args],
+        ["cargo", *args],
         cwd=wt,
         shell=False,
         capture_output=True,
@@ -199,15 +225,33 @@ def run_tier(wt: Path, tier: int, base: str, crate_filter: str | None) -> tuple[
         ]
         if tier >= 2:
             policy_scripts.append(("setup_dev", "tools/scripts/setup_dev.py", ["--selftest"], "policy:setup_dev_selftest"))
+            policy_scripts.append(("ci_yaml", "__ci_yaml__", [], "policy:ci_yaml_plain_scalars"))
         for label, rel, extra, pid in policy_scripts:
             t0 = time.monotonic()
+            if rel == "__ci_yaml__":
+                problems = check_ci_yaml_plain_scalars(wt)
+                elapsed = time.monotonic() - t0
+                ok = not problems
+                results.append(
+                    CheckResult(
+                        name=label,
+                        ok=ok,
+                        elapsed_s=elapsed,
+                        detail="; ".join(problems) if problems else "no plain-scalar ': ' in .github/workflows",
+                    )
+                )
+                if ok and pid:
+                    executed_ids.add(pid)
+                if not ok:
+                    return False, results, []
+                continue
             if not record(label, _run_py(wt, rel, extra), t0, pid):
                 return False, results, []
 
     if tier >= 1 and shutil.which("ruff"):
         t0 = time.monotonic()
         r = subprocess.run(
-            ["/usr/bin/ruff", "check", "tools/scripts", ".zcode/hooks", ".zcode/memories"],
+            ["ruff", "check", "tools/scripts", ".zcode/hooks", ".zcode/memories"],
             cwd=wt,
             shell=False,
             capture_output=True,
@@ -282,7 +326,21 @@ def run_selftest() -> int:
     c_pol = classify_diff([".zcode/config.json"])
     assert "policy-workspace" in c_pol["classes"] and c_pol["needs_kvm"] is True
     assert len(load_no_skip(REPO_ROOT)) >= 10, "expected M0 entries in tools/no_skip.txt"
-    print("verify selftest: OK (4 blast-radius classes + no_skip.txt loader)")
+    # Regression: a plain-scalar `run:` containing `: ` must be flagged.
+    with tempfile.TemporaryDirectory(prefix="soliton-verify-ci-") as td:
+        td_p = Path(td)
+        wf = td_p / ".github" / "workflows"
+        wf.mkdir(parents=True)
+        bad_line = '        run: python3 -I -c "print(\'A: B\')"'
+        (wf / "bad.yml").write_text("jobs:\n  x:\n" + bad_line + "\n", encoding="utf-8")
+        (wf / "good.yml").write_text(
+            "jobs:\n  x:\n    steps:\n      - run: >-\n        python3 -I -c \"print('A: B')\"\n",
+            encoding="utf-8",
+        )
+        problems = check_ci_yaml_plain_scalars(td_p)
+        assert any("bad.yml" in p for p in problems), f"expected bad.yml flagged, got {problems}"
+        assert not any("good.yml" in p for p in problems), f"good.yml wrongly flagged: {problems}"
+    print("verify selftest: OK (4 blast-radius classes + no_skip.txt loader + ci_yaml plain-scalar guard)")
     return 0
 
 
