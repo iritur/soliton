@@ -69,7 +69,8 @@ pub static CHECKS: &[Check] = &[
     Check { name: "cargo-llvm-cov", probe: Probe::Exe("cargo-llvm-cov"), why: "host source coverage (T4)", required_from: "M3", blocking_m0: false },
     Check { name: "z3", probe: Probe::Exe("z3"), why: "SMT backend for Verus proofs (M5.4)", required_from: "M5", blocking_m0: false },
     Check { name: "kvm", probe: Probe::KvmDevice, why: "/dev/kvm read+write for KVM boots", required_from: "M0", blocking_m0: true },
-    Check { name: "perf_paranoid", probe: Probe::KernelIntMax("kernel/perf_event_paranoid", 1), why: "perf/rr/samply without root (<= 1)", required_from: "M1", blocking_m0: false },
+    Check { name: "perf_paranoid", probe: Probe::KernelIntMax("kernel/perf_event_paranoid", 0), why: "perf kvm/rr/samply without root (0 or -1; 1=rr/samply only)", required_from: "M1", blocking_m0: false },
+    Check { name: "kptr_restrict", probe: Probe::KernelIntMax("kernel/kptr_restrict", 0), why: "kallsyms resolution for perf kvm (0)", required_from: "M1", blocking_m0: false },
 ];
 
 fn which(name: &str) -> Option<PathBuf> {

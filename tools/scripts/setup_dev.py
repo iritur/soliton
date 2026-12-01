@@ -12,6 +12,8 @@ auditing, Cargo linker setup, and kernel-profile validation to `cargo xtask`.
 Usage:
   python3 -I tools/scripts/setup_dev.py                     # interactive curses TUI
   python3 -I tools/scripts/setup_dev.py --check             # audit host readiness only
+  python3 -I tools/scripts/setup_dev.py --tune-sysctl       # inspect/lower perf_event_paranoid now
+  python3 -I tools/scripts/setup_dev.py --tune-sysctl --perf-paranoid 0 --yes
   python3 -I tools/scripts/setup_dev.py --profile m0 --dry-run
   python3 -I tools/scripts/setup_dev.py --profile m1 --yes  # non-interactive install
   python3 -I tools/scripts/setup_dev.py --plain             # interactive ANSI fallback
@@ -39,12 +41,23 @@ REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 PINS_PATH = (REPO_ROOT / "tools" / "toolchain-pins.toml").resolve()
 LINT_NO_SHELL = (REPO_ROOT / "tools" / "scripts" / "lint_no_shell.py").resolve()
 SYSCTL_DEST = "/etc/sysctl.d/99-soliton-dev.conf"
-SYSCTL_CONTENT = (
-    "# Soliton OS development host tuning (ADR-024, docs/plan/22-dev-workflow.md)\n"
-    "# Allows perf, perf kvm --guest, samply, and rr without running builds as root.\n"
-    "kernel.perf_event_paranoid = 0\n"
-    "kernel.kptr_restrict = 0\n"
-)
+VALID_PERF_LEVELS = (1, 0, -1)
+PERF_LEVEL_LABELS: dict[int, str] = {
+    1: "1 (rr & samply user+kernel sampling; blocks system-wide CPU tracepoints)",
+    0: "0 (recommended: +perf kvm --guest & raw CPU events without root)",
+    -1: "-1 (unrestricted: all perf events allowed for single-user dev workstation)",
+}
+
+
+def render_sysctl_conf(perf_level: int, kptr_restrict: int = 0) -> str:
+    if perf_level not in VALID_PERF_LEVELS:
+        raise ValueError(f"unsupported perf_event_paranoid level: {perf_level}")
+    return (
+        "# Soliton OS development host tuning (ADR-024, docs/plan/22-dev-workflow.md)\n"
+        "# Allows perf, perf kvm --guest, samply, and rr without running builds as root.\n"
+        f"kernel.perf_event_paranoid = {perf_level}\n"
+        f"kernel.kptr_restrict = {kptr_restrict}\n"
+    )
 
 # ANSI escape helpers for plain / execution views
 RESET = "\033[0m"
@@ -89,6 +102,7 @@ class HostSnapshot:
     kvm_rw: bool
     in_kvm_group: bool
     perf_paranoid: int | None
+    kptr_restrict: int | None
     doctor: dict[str, Any] | None
     path_bins: set[str] = field(default_factory=set)
 
@@ -162,9 +176,10 @@ def _run_python(args: list[str], *, check: bool = True) -> subprocess.CompletedP
     return subprocess.run(["/usr/bin/python3", "-I", *args], cwd=REPO_ROOT, shell=False, check=check)
 
 
-def _install_sysctl_conf() -> None:
+def _install_sysctl_conf(perf_level: int, kptr_restrict: int = 0) -> None:
+    content = render_sysctl_conf(perf_level, kptr_restrict)
     with tempfile.NamedTemporaryFile("w", encoding="utf-8", prefix="soliton-sysctl-", delete=False) as tf:
-        tf.write(SYSCTL_CONTENT)
+        tf.write(content)
         tmp_path = tf.name
     try:
         subprocess.run(
@@ -298,6 +313,14 @@ def probe_host(pins: dict[str, Any], *, run_xtask: bool = True) -> HostSnapshot:
         except ValueError:
             perf_paranoid = None
 
+    kptr_restrict: int | None = None
+    kfile = Path("/proc/sys/kernel/kptr_restrict")
+    if kfile.is_file():
+        try:
+            kptr_restrict = int(kfile.read_text(encoding="utf-8").strip())
+        except ValueError:
+            kptr_restrict = None
+
     doctor_data: dict[str, Any] | None = None
     if run_xtask and find_bin("cargo"):
         res = _run_cargo(
@@ -322,11 +345,14 @@ def probe_host(pins: dict[str, Any], *, run_xtask: bool = True) -> HostSnapshot:
         kvm_rw=kvm_rw,
         in_kvm_group=in_kvm_group,
         perf_paranoid=perf_paranoid,
+        kptr_restrict=kptr_restrict,
         doctor=doctor_data,
     )
 
 
-def group_status(g: GroupSpec, snap: HostSnapshot, pins: dict[str, Any]) -> tuple[str, int, int]:
+def group_status(
+    g: GroupSpec, snap: HostSnapshot, pins: dict[str, Any], target_perf: int = 0
+) -> tuple[str, int, int]:
     """Returns ('OK'|'PARTIAL'|'MISS', ready_count, total_count)."""
     total = 0
     ready = 0
@@ -355,8 +381,10 @@ def group_status(g: GroupSpec, snap: HostSnapshot, pins: dict[str, Any]) -> tupl
             if find_bin("labgrid-client"):
                 ready += 1
         elif act == "sysctl_perf":
-            total += 1
-            if snap.perf_paranoid is not None and snap.perf_paranoid <= 1:
+            total += 2
+            if snap.perf_paranoid is not None and snap.perf_paranoid <= target_perf:
+                ready += 1
+            if snap.kptr_restrict is not None and snap.kptr_restrict <= 0:
                 ready += 1
         elif act == "kvm_group":
             total += 1
@@ -392,6 +420,7 @@ def build_plan(
     groups: list[GroupSpec],
     snap: HostSnapshot,
     pins: dict[str, Any],
+    target_perf: int = 0,
 ) -> list[PlanStep]:
     steps: list[PlanStep] = []
     chosen = [g for g in groups if g.group_id in selected_ids]
@@ -533,17 +562,26 @@ def build_plan(
                 preview="sudo usermod -aG kvm $USER",
             )
         )
-    if "sysctl_perf" in chosen_actions and (snap.perf_paranoid is None or snap.perf_paranoid > 1):
-        steps.append(
-            PlanStep(
-                phase="HIL & host tuning",
-                label=f"Write {SYSCTL_DEST} (perf_event_paranoid=0, kptr_restrict=0)",
-                needs_sudo=True,
-                kind="sysctl_perf",
-                args=(),
-                preview=f"sudo install -m 0644 <tmp> {SYSCTL_DEST} && sudo sysctl --load {SYSCTL_DEST}",
+    if "sysctl_perf" in chosen_actions:
+        need_perf = snap.perf_paranoid is None or snap.perf_paranoid > target_perf
+        need_kptr = snap.kptr_restrict is None or snap.kptr_restrict > 0
+        if need_perf or need_kptr or not Path(SYSCTL_DEST).is_file():
+            steps.append(
+                PlanStep(
+                    phase="Host sysctl tuning",
+                    label=(
+                        f"Persist {SYSCTL_DEST} "
+                        f"(perf_event_paranoid={target_perf}, kptr_restrict=0) & apply live"
+                    ),
+                    needs_sudo=True,
+                    kind="sysctl_perf",
+                    args=(str(target_perf), "0"),
+                    preview=(
+                        f"sudo install -m 0644 <conf: perf_event_paranoid={target_perf}, kptr_restrict=0> "
+                        f"{SYSCTL_DEST} && sudo sysctl --load {SYSCTL_DEST}"
+                    ),
+                )
             )
-        )
 
     # 5. Workspace configuration & xtask verification.
     if "xtask_setup_cargo" in chosen_actions:
@@ -622,7 +660,9 @@ def execute_step(step: PlanStep) -> None:
     elif step.kind == "kvm_group":
         _add_user_kvm_group()
     elif step.kind == "sysctl_perf":
-        _install_sysctl_conf()
+        perf_level = int(step.args[0]) if step.args else 0
+        kptr_val = int(step.args[1]) if len(step.args) > 1 else 0
+        _install_sysctl_conf(perf_level, kptr_val)
     elif step.kind == "xtask_setup_cargo":
         _run_cargo(["xtask", "setup-cargo"])
     elif step.kind == "xtask_verify_env":
@@ -645,7 +685,13 @@ def print_banner(title: str, subtitle: str) -> None:
     print(c(CYAN, "╰" + "─" * (width - 2) + "╯"))
 
 
-def print_audit_table(groups: list[GroupSpec], snap: HostSnapshot, pins: dict[str, Any], optional_manual: dict[str, str]) -> int:
+def print_audit_table(
+    groups: list[GroupSpec],
+    snap: HostSnapshot,
+    pins: dict[str, Any],
+    optional_manual: dict[str, str],
+    target_perf: int = 0,
+) -> int:
     doc = snap.doctor
     score = (
         f"{doc['passed']}/{doc['total']} doctor checks ready (M0 missing: {doc['missing_m0']})"
@@ -658,7 +704,7 @@ def print_audit_table(groups: list[GroupSpec], snap: HostSnapshot, pins: dict[st
     )
     print()
     for g in groups:
-        st, ready, total = group_status(g, snap, pins)
+        st, ready, total = group_status(g, snap, pins, target_perf)
         color = GREEN if st == "OK" else (YELLOW if st == "PARTIAL" else RED)
         badge = c(color + BOLD, f"[{st:<7}]")
         print(f"  {badge} {c(BOLD, g.title):<56} {ready:>2}/{total:<2}  ({g.milestone} · {g.tiers})")
@@ -673,8 +719,21 @@ def print_audit_table(groups: list[GroupSpec], snap: HostSnapshot, pins: dict[st
     print()
     if snap.has_rust_conflict:
         print(c(YELLOW, "  ! Arch `rust` package detected — setup will swap `rust` -> `rustup`."))
-    if snap.perf_paranoid is not None and snap.perf_paranoid > 1:
-        print(c(YELLOW, f"  ! kernel.perf_event_paranoid = {snap.perf_paranoid} (want <= 1 for perf kvm / rr / samply)."))
+    if snap.perf_paranoid is not None and snap.perf_paranoid > target_perf:
+        print(
+            c(
+                YELLOW,
+                f"  ! kernel.perf_event_paranoid = {snap.perf_paranoid} (target <= {target_perf}; "
+                f"kptr_restrict = {snap.kptr_restrict}).",
+            )
+        )
+        print(
+            c(
+                DIM,
+                f"    Fix now (persists across reboot): python3 -I tools/scripts/setup_dev.py "
+                f"--tune-sysctl --perf-paranoid {target_perf}",
+            )
+        )
     print(c(DIM, "\n  Optional AUR / upstream tools (never auto-installed without explicit choice):"))
     for k, note in optional_manual.items():
         have = c(GREEN, "installed") if find_bin(k) else c(DIM, "not installed")
@@ -850,8 +909,9 @@ def _tui_checkbox_dialog(
     snap: HostSnapshot,
     pins: dict[str, Any],
     optional_manual: dict[str, str],
-) -> tuple[str, set[str]]:
-    """Dialog 2: split-pane checkbox selector + inspector. Returns ('preview'|'back'|'quit', selected)."""
+    target_perf: int,
+) -> tuple[str, set[str], int]:
+    """Dialog 2: split-pane checkbox selector + inspector. Returns ('preview'|'back'|'quit', selected, target_perf)."""
     idx = 0
     while True:
         stdscr.erase()
@@ -860,7 +920,7 @@ def _tui_checkbox_dialog(
             stdscr,
             0,
             0,
-            f" Soliton Dev Setup — Select Components ({len(selected)}/{len(groups)} selected) ".ljust(w - 1),
+            f" Soliton Dev Setup — Select Components ({len(selected)}/{len(groups)} · perf_paranoid target={target_perf}) ".ljust(w - 1),
             w,
             curses.color_pair(6) | curses.A_BOLD,
         )
@@ -876,7 +936,7 @@ def _tui_checkbox_dialog(
         scroll = max(0, idx - visible + 1)
         for row_i, g in enumerate(groups[scroll : scroll + visible]):
             gi = scroll + row_i
-            st, ready, total = group_status(g, snap, pins)
+            st, ready, total = group_status(g, snap, pins, target_perf)
             mark = "x" if g.group_id in selected else " "
             y = 2 + row_i
             line = f"[{mark}] {g.title}"
@@ -943,21 +1003,46 @@ def _tui_checkbox_dialog(
             for act in cur.actions:
                 if ry >= pane_h - 1:
                     break
-                _safe_addnstr(stdscr, ry, rx + 1, f"• {act}", rw - 1, curses.color_pair(1))
-                ry += 1
+                if act == "sysctl_perf":
+                    ok_p = snap.perf_paranoid is not None and snap.perf_paranoid <= target_perf
+                    sym = "✓" if ok_p else "✗"
+                    col = curses.color_pair(2) if ok_p else curses.color_pair(3)
+                    _safe_addnstr(
+                        stdscr,
+                        ry,
+                        rx + 1,
+                        f"{sym} perf_event_paranoid: {snap.perf_paranoid} -> {target_perf} (press 'p' to cycle)",
+                        rw - 1,
+                        col,
+                    )
+                    ry += 1
+                    if ry < pane_h - 1:
+                        ok_k = snap.kptr_restrict is not None and snap.kptr_restrict <= 0
+                        _safe_addnstr(
+                            stdscr,
+                            ry,
+                            rx + 1,
+                            f"{'✓' if ok_k else '✗'} kptr_restrict: {snap.kptr_restrict} -> 0",
+                            rw - 1,
+                            curses.color_pair(2) if ok_k else curses.color_pair(3),
+                        )
+                        ry += 1
+                else:
+                    _safe_addnstr(stdscr, ry, rx + 1, f"• {act}", rw - 1, curses.color_pair(1))
+                    ry += 1
 
         if ry + 2 < pane_h:
             _safe_addnstr(stdscr, pane_h - 2, rx, f"Manual AUR: {', '.join(optional_manual.keys())}", rw, curses.A_DIM)
 
-        footer = " ↑/↓ Move · Space Toggle · 1:M0 2:M1 3:Full · a:All n:None · Enter:Preview · b:Back · q:Quit "
+        footer = " ↑/↓ Move · Space Toggle · p:Perf(1/0/-1) · 1:M0 2:M1 3:Full · a/n:All/None · Enter:Preview · q:Quit "
         _safe_addnstr(stdscr, h - 1, 1, footer, w - 2, curses.A_REVERSE)
         stdscr.refresh()
 
         ch = stdscr.getch()
         if ch in (ord("q"), ord("Q")):
-            return "quit", selected
+            return "quit", selected, target_perf
         if ch in (ord("b"), ord("B"), 27):
-            return "back", selected
+            return "back", selected, target_perf
         if ch in (curses.KEY_UP, ord("k")):
             idx = (idx - 1) % len(groups)
         elif ch in (curses.KEY_DOWN, ord("j")):
@@ -968,6 +1053,9 @@ def _tui_checkbox_dialog(
                 selected.remove(gid)
             else:
                 selected.add(gid)
+        elif ch in (ord("p"), ord("P")):
+            cur_i = VALID_PERF_LEVELS.index(target_perf) if target_perf in VALID_PERF_LEVELS else 1
+            target_perf = VALID_PERF_LEVELS[(cur_i + 1) % len(VALID_PERF_LEVELS)]
         elif ch == ord("1"):
             selected = set(presets["m0"])
         elif ch == ord("2"):
@@ -979,7 +1067,7 @@ def _tui_checkbox_dialog(
         elif ch in (ord("n"), ord("N")):
             selected.clear()
         elif ch in (curses.KEY_ENTER, 10, 13):
-            return "preview", selected
+            return "preview", selected, target_perf
 
 
 def _tui_confirm_dialog(stdscr: Any, steps: list[PlanStep]) -> str:
@@ -1053,6 +1141,7 @@ def run_curses_tui(
     snap: HostSnapshot,
     pins: dict[str, Any],
     optional_manual: dict[str, str],
+    target_perf: int,
 ) -> tuple[str, list[PlanStep]]:
     """Drives the multi-dialog curses flow and returns ('install'|'dry_run'|'audit'|'quit', steps)."""
 
@@ -1061,6 +1150,7 @@ def run_curses_tui(
         stdscr.keypad(True)
         _init_colors()
         selected: set[str] = set(presets["m0"])
+        perf_level = target_perf
 
         while True:
             choice = _tui_welcome_dialog(stdscr, snap)
@@ -1072,14 +1162,14 @@ def run_curses_tui(
                 selected = set(presets[choice])
 
             while True:
-                act, selected = _tui_checkbox_dialog(
-                    stdscr, groups, selected, presets, snap, pins, optional_manual
+                act, selected, perf_level = _tui_checkbox_dialog(
+                    stdscr, groups, selected, presets, snap, pins, optional_manual, perf_level
                 )
                 if act == "quit":
                     return "quit", []
                 if act == "back":
                     break
-                steps = build_plan(selected, groups, snap, pins)
+                steps = build_plan(selected, groups, snap, pins, perf_level)
                 confirm = _tui_confirm_dialog(stdscr, steps)
                 if confirm == "quit":
                     return "quit", []
@@ -1096,21 +1186,26 @@ def run_plain_interactive(
     snap: HostSnapshot,
     pins: dict[str, Any],
     optional_manual: dict[str, str],
+    target_perf: int,
 ) -> tuple[str, list[PlanStep]]:
-    print_audit_table(groups, snap, pins, optional_manual)
+    print_audit_table(groups, snap, pins, optional_manual, target_perf)
     print("Choose setup preset:")
     print("  [1] M0 Foundations (Recommended)")
-    print("  [2] M1 Kernel & Verification")
+    print("  [2] M1 Kernel & Verification (+ host perf/KVM sysctl tuning)")
     print("  [3] Full M0-M5 Stack")
-    print("  [4] Dry-run M0 plan")
+    print(f"  [4] Tune host sysctl only (perf_event_paranoid -> {target_perf}, kptr_restrict -> 0)")
+    print("  [5] Dry-run M0 plan")
     print("  [q] Quit")
     ans = input("\nSelection [1]: ").strip().lower() or "1"
     if ans == "q":
         return "quit", []
+    if ans == "5":
+        return "dry_run", build_plan(set(presets["m0"]), groups, snap, pins, target_perf)
     if ans == "4":
-        return "dry_run", build_plan(set(presets["m0"]), groups, snap, pins)
-    key = {"1": "m0", "2": "m1", "3": "full"}.get(ans, "m0")
-    steps = build_plan(set(presets[key]), groups, snap, pins)
+        steps = build_plan({"host_tuning"}, groups, snap, pins, target_perf)
+    else:
+        key = {"1": "m0", "2": "m1", "3": "full"}.get(ans, "m0")
+        steps = build_plan(set(presets[key]), groups, snap, pins, target_perf)
     print_plan_summary(steps)
     go = input("Proceed with installation? [y/N]: ").strip().lower()
     if go in ("y", "yes"):
@@ -1142,9 +1237,14 @@ def run_selftest() -> int:
         kvm_rw=False,
         in_kvm_group=False,
         perf_paranoid=2,
+        kptr_restrict=1,
         doctor=None,
     )
-    steps_full = build_plan(set(presets["full"]), groups, fake_snap, pins)
+    for lvl in VALID_PERF_LEVELS:
+        rendered = render_sysctl_conf(lvl, 0)
+        assert f"kernel.perf_event_paranoid = {lvl}" in rendered
+    assert "host_tuning" in presets["m1"] and "host_tuning" in presets["full"]
+    steps_full = build_plan(set(presets["full"]), groups, fake_snap, pins, target_perf=0)
     kinds = [s.kind for s in steps_full]
     assert "pacman_remove" in kinds, "expected rust->rustup conflict removal step"
     assert "pacman_install" in kinds, "expected pacman batch install step"
@@ -1175,6 +1275,18 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--check", action="store_true", help="Audit host readiness and exit (no changes).")
     parser.add_argument("--profile", choices=["m0", "m1", "full"], help="Select preset non-interactively.")
+    parser.add_argument(
+        "--tune-sysctl",
+        action="store_true",
+        help="Check and apply host perf/KVM sysctl tuning (/etc/sysctl.d/99-soliton-dev.conf) only.",
+    )
+    parser.add_argument(
+        "--perf-paranoid",
+        type=int,
+        choices=[1, 0, -1],
+        default=None,
+        help="Target kernel.perf_event_paranoid value: 1 (rr/samply), 0 (+perf kvm, default), -1 (unrestricted).",
+    )
     parser.add_argument("--dry-run", action="store_true", help="Show the exact commands without executing.")
     parser.add_argument("--yes", action="store_true", help="Run non-interactively without confirmation.")
     parser.add_argument("--plain", action="store_true", help="Use plain ANSI interactive prompts instead of curses.")
@@ -1185,10 +1297,12 @@ def main(argv: list[str] | None = None) -> int:
         return run_selftest()
 
     pins, groups, presets, optional_manual = load_pins()
+    default_perf = int(pins.get("host_sysctl", {}).get("perf_event_paranoid", 0))
+    target_perf = default_perf if args.perf_paranoid is None else args.perf_paranoid
     snap = probe_host(pins, run_xtask=True)
 
     if args.check:
-        rc = print_audit_table(groups, snap, pins, optional_manual)
+        rc = print_audit_table(groups, snap, pins, optional_manual, target_perf)
         sys.stdout.flush()
         if find_bin("cargo"):
             _run_cargo(["xtask", "doctor"], check=False)
@@ -1197,8 +1311,28 @@ def main(argv: list[str] | None = None) -> int:
     if not snap.is_arch:
         print(c(YELLOW, f"Warning: detected `{snap.os_name}` — this setup targets Arch Linux (`pacman`)."))
 
+    if args.tune_sysctl:
+        print_banner(
+            "Host Sysctl Tuning Check",
+            f"Current: perf_event_paranoid={snap.perf_paranoid}, kptr_restrict={snap.kptr_restrict}  ->  Target: {target_perf}, 0",
+        )
+        print(c(DIM, f"  Level meaning: {PERF_LEVEL_LABELS[target_perf]}\n"))
+        steps = build_plan({"host_tuning"}, groups, snap, pins, target_perf)
+        if args.dry_run or not steps:
+            return run_steps_with_progress(steps, dry_run=args.dry_run)
+        if not args.yes:
+            print_plan_summary(steps)
+            if not sys.stdin.isatty():
+                print(c(RED, "Non-interactive stdin without --yes; aborting."))
+                return 2
+            ans = input("Apply host sysctl tuning now? [y/N]: ").strip().lower()
+            if ans not in ("y", "yes"):
+                print("Cancelled.")
+                return 0
+        return run_steps_with_progress(steps, dry_run=False)
+
     if args.profile:
-        steps = build_plan(set(presets[args.profile]), groups, snap, pins)
+        steps = build_plan(set(presets[args.profile]), groups, snap, pins, target_perf)
         if args.dry_run:
             return run_steps_with_progress(steps, dry_run=True)
         if not args.yes:
@@ -1215,15 +1349,15 @@ def main(argv: list[str] | None = None) -> int:
     # Interactive mode: full-screen curses dialogs on a real TTY, ANSI fallback otherwise.
     use_curses = (not args.plain) and sys.stdin.isatty() and sys.stdout.isatty()
     if use_curses:
-        action, steps = run_curses_tui(groups, presets, snap, pins, optional_manual)
+        action, steps = run_curses_tui(groups, presets, snap, pins, optional_manual, target_perf)
     else:
-        action, steps = run_plain_interactive(groups, presets, snap, pins, optional_manual)
+        action, steps = run_plain_interactive(groups, presets, snap, pins, optional_manual, target_perf)
 
     if action == "quit":
         print("Cancelled — no changes made.")
         return 0
     if action == "audit":
-        rc = print_audit_table(groups, snap, pins, optional_manual)
+        rc = print_audit_table(groups, snap, pins, optional_manual, target_perf)
         sys.stdout.flush()
         if find_bin("cargo"):
             _run_cargo(["xtask", "doctor"], check=False)

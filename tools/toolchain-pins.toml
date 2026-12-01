@@ -21,10 +21,16 @@ min_version = "3.12"
 minimal_kernel_max_bytes = 2097152
 xtask_max_loc = 3000
 
+[host_sysctl]
+# 2 = Arch default (blocks perf/rr/samply); 1 = rr & samply;
+# 0 = +perf kvm --guest (recommended for Soliton); -1 = unrestricted dev workstation.
+perf_event_paranoid = 0
+kptr_restrict = 0
+
 [presets]
 m0 = ["rust_toolchains", "build_accel", "python_dev", "vm_boot", "cargo_core", "bench_linux", "workspace_config"]
-m1 = ["rust_toolchains", "build_accel", "python_dev", "vm_boot", "cargo_core", "bench_linux", "debug_diag", "verify_m1", "workspace_config"]
-full = ["rust_toolchains", "build_accel", "python_dev", "vm_boot", "cargo_core", "bench_linux", "debug_diag", "verify_m1", "verify_deep", "hil_sysctl", "workspace_config"]
+m1 = ["rust_toolchains", "build_accel", "python_dev", "vm_boot", "cargo_core", "bench_linux", "debug_diag", "verify_m1", "host_tuning", "workspace_config"]
+full = ["rust_toolchains", "build_accel", "python_dev", "vm_boot", "cargo_core", "bench_linux", "debug_diag", "verify_m1", "verify_deep", "host_tuning", "hil", "workspace_config"]
 
 [groups.rust_toolchains]
 title = "Rust toolchains (rustup stable + isolated nightly)"
@@ -96,12 +102,19 @@ description = "Supply-chain audit ledger (cargo-vet), source-based LLVM coverage
 pacman = ["cargo-llvm-cov", "z3"]
 cargo = ["cargo-vet@0.10.3"]
 
-[groups.hil_sysctl]
-title = "Bare-metal HIL (Labgrid) & host perf/KVM sysctl tuning"
+[groups.host_tuning]
+title = "Host perf/KVM sysctl tuning (perf_event_paranoid, kptr, kvm)"
+milestone = "M1"
+tiers = "T3-T5"
+description = "Lowers kernel.perf_event_paranoid (default 0; choose 1, 0, or -1) & kptr_restrict=0 via /etc/sysctl.d/99-soliton-dev.conf so perf kvm, rr, and samply work without root; adds user to `kvm` group."
+actions = ["sysctl_perf", "kvm_group"]
+
+[groups.hil]
+title = "Bare-metal HIL controller (Labgrid via uv)"
 milestone = "M2-M5"
 tiers = "T4-T5"
-description = "Installs Labgrid via `uv tool`, adds user to `kvm` group if needed, and installs `/etc/sysctl.d/99-soliton-dev.conf` (perf_event_paranoid=0, kptr_restrict=0)."
-actions = ["uv_labgrid", "sysctl_perf", "kvm_group"]
+description = "Installs Labgrid bare-metal lab controller (`uv tool install labgrid`) for Reference Bare Metal A & B netboot/PDU/serial automation."
+actions = ["uv_labgrid"]
 
 [groups.workspace_config]
 title = "Workspace Cargo config & xtask doctor verification"
