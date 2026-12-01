@@ -54,14 +54,18 @@ pub fn validate_toml(raw: &str) -> Result<ValidatedProfile, String> {
         .and_then(|v| v.as_int())
         .ok_or_else(|| "missing profile.smp.max_cpus".to_string())?;
     if !(1..=1024).contains(&max_cpus) {
-        return Err(format!("profile `{name}`: smp.max_cpus={max_cpus} out of range 1..=1024"));
+        return Err(format!(
+            "profile `{name}`: smp.max_cpus={max_cpus} out of range 1..=1024"
+        ));
     }
 
     if !matches!(scheduler.as_str(), "eevdf") {
         return Err(format!("profile `{name}`: unknown scheduler `{scheduler}`"));
     }
     if !matches!(frames.as_str(), "buddy-percpu") {
-        return Err(format!("profile `{name}`: unknown frame allocator `{frames}`"));
+        return Err(format!(
+            "profile `{name}`: unknown frame allocator `{frames}`"
+        ));
     }
     if !matches!(iommu.as_str(), "required" | "optional" | "off") {
         return Err(format!("profile `{name}`: invalid iommu mode `{iommu}`"));
@@ -73,7 +77,9 @@ pub fn validate_toml(raw: &str) -> Result<ValidatedProfile, String> {
         .ok_or_else(|| format!("profile `{name}`: missing profile.huge_pages list"))?;
     for hp in huge_pages {
         if !matches!(hp.as_str(), "2M" | "1G") {
-            return Err(format!("profile `{name}`: unsupported huge_pages size `{hp}`"));
+            return Err(format!(
+                "profile `{name}`: unsupported huge_pages size `{hp}`"
+            ));
         }
     }
 

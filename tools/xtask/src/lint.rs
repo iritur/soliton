@@ -23,7 +23,9 @@ fn layer_rank(member: &str) -> Result<u8, String> {
     } else if member.starts_with("tools/") {
         Ok(99)
     } else {
-        Err(format!("member `{member}` does not belong to a known layer (kernel|system|ui|apps|tools)"))
+        Err(format!(
+            "member `{member}` does not belong to a known layer (kernel|system|ui|apps|tools)"
+        ))
     }
 }
 
@@ -72,7 +74,8 @@ fn extract_path_deps(crate_toml: &str) -> Vec<String> {
         let line = raw.split('#').next().unwrap_or("").trim();
         if line.starts_with('[') && line.ends_with(']') {
             let sec = &line[1..line.len() - 1];
-            in_deps = sec == "dependencies" || sec == "dev-dependencies" || sec == "build-dependencies";
+            in_deps =
+                sec == "dependencies" || sec == "dev-dependencies" || sec == "build-dependencies";
             continue;
         }
         if in_deps
@@ -94,7 +97,8 @@ pub fn check_crate_manifest(member: &str, cargo_toml: &str) -> Vec<String> {
     let mut errs = Vec::new();
     let allowed_unsafe = UNSAFE_ALLOWLIST.contains(&member);
     let inherits_ws = cargo_toml.contains("[lints]") && cargo_toml.contains("workspace = true");
-    let allows_unsafe = cargo_toml.contains("unsafe_code = \"allow\"") || cargo_toml.contains("unsafe_code = 'allow'");
+    let allows_unsafe = cargo_toml.contains("unsafe_code = \"allow\"")
+        || cargo_toml.contains("unsafe_code = 'allow'");
 
     if allowed_unsafe {
         if inherits_ws {
@@ -105,7 +109,9 @@ pub fn check_crate_manifest(member: &str, cargo_toml: &str) -> Vec<String> {
             errs.push(format!("{member}/Cargo.toml: forbidden `unsafe_code = \"allow\"` outside allow-list ({UNSAFE_ALLOWLIST:?})"));
         }
         if !inherits_ws {
-            errs.push(format!("{member}/Cargo.toml: missing `[lints] workspace = true` (ADR-001)"));
+            errs.push(format!(
+                "{member}/Cargo.toml: missing `[lints] workspace = true` (ADR-001)"
+            ));
         }
     }
 
@@ -145,19 +151,27 @@ pub fn check_rust_source(rel_path: &str, member: &str, src: &str) -> Vec<String>
             continue;
         }
         if trimmed.starts_with("#![feature(") {
-            errs.push(format!("{rel_path}:{lineno}: `#![feature(...)]` forbidden in source (ADR-006)"));
+            errs.push(format!(
+                "{rel_path}:{lineno}: `#![feature(...)]` forbidden in source (ADR-006)"
+            ));
         }
         if !allowed_unsafe
             && (trimmed.starts_with("#![allow(") || trimmed.starts_with("#[allow("))
             && trimmed.contains("unsafe_code")
         {
-            errs.push(format!("{rel_path}:{lineno}: `allow(unsafe_code)` forbidden outside allow-list (ADR-001)"));
+            errs.push(format!(
+                "{rel_path}:{lineno}: `allow(unsafe_code)` forbidden outside allow-list (ADR-001)"
+            ));
         }
         if is_kernel && trimmed.contains("static mut ") && !line.contains("ALLOW-STATIC-MUT:") {
-            errs.push(format!("{rel_path}:{lineno}: bare `static mut` forbidden in kernel (use per-CPU state, I4)"));
+            errs.push(format!(
+                "{rel_path}:{lineno}: bare `static mut` forbidden in kernel (use per-CPU state, I4)"
+            ));
         }
         if (is_kernel || is_sim)
-            && (trimmed.contains("SystemTime::now") || trimmed.contains("Instant::now") || trimmed.contains("thread_rng"))
+            && (trimmed.contains("SystemTime::now")
+                || trimmed.contains("Instant::now")
+                || trimmed.contains("thread_rng"))
         {
             errs.push(format!("{rel_path}:{lineno}: ambient non-determinism forbidden in `{member}` (use `Env`, I6)"));
         }
@@ -175,7 +189,9 @@ pub fn check_adrs(decisions_md: &str) -> Vec<String> {
             if let Some(prev) = current_adr.take()
                 && !has_reversal
             {
-                errs.push(format!("docs/plan/18-decisions.md: {prev} missing `**What would reverse this.**`"));
+                errs.push(format!(
+                    "docs/plan/18-decisions.md: {prev} missing `**What would reverse this.**`"
+                ));
             }
             let title = rest.split_whitespace().next().unwrap_or("?");
             current_adr = Some(format!("ADR-{title}"));
@@ -187,7 +203,9 @@ pub fn check_adrs(decisions_md: &str) -> Vec<String> {
     if let Some(prev) = current_adr
         && !has_reversal
     {
-        errs.push(format!("docs/plan/18-decisions.md: {prev} missing `**What would reverse this.**`"));
+        errs.push(format!(
+            "docs/plan/18-decisions.md: {prev} missing `**What would reverse this.**`"
+        ));
     }
     errs
 }
@@ -243,14 +261,17 @@ pub fn check_repo(repo_root: &Path) -> Result<(), String> {
 
     // 4: ADR reversal condition check
     let adrs_path = repo_root.join("docs/plan/18-decisions.md");
-    let adrs_raw = fs::read_to_string(&adrs_path)
-        .map_err(|e| format!("read {}: {e}", adrs_path.display()))?;
+    let adrs_raw =
+        fs::read_to_string(&adrs_path).map_err(|e| format!("read {}: {e}", adrs_path.display()))?;
     errs.extend(check_adrs(&adrs_raw));
 
     // 5: Root directory hygiene (ADR-021)
     let mut root_dirs = 0usize;
     let mut root_files = 0usize;
-    for entry in fs::read_dir(repo_root).map_err(|e| format!("read_dir root: {e}"))?.flatten() {
+    for entry in fs::read_dir(repo_root)
+        .map_err(|e| format!("read_dir root: {e}"))?
+        .flatten()
+    {
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
         if name_str.starts_with('.') || name_str == "target" || name_str == "build" {
@@ -263,14 +284,22 @@ pub fn check_repo(repo_root: &Path) -> Result<(), String> {
         }
     }
     if root_dirs > 10 {
-        errs.push(format!("root directory hygiene (ADR-021): {root_dirs} top-level dirs > 10"));
+        errs.push(format!(
+            "root directory hygiene (ADR-021): {root_dirs} top-level dirs > 10"
+        ));
     }
     if root_files > 10 {
-        errs.push(format!("root directory hygiene (ADR-021): {root_files} root files > 10"));
+        errs.push(format!(
+            "root directory hygiene (ADR-021): {root_files} root files > 10"
+        ));
     }
 
     if !errs.is_empty() {
-        return Err(format!("policy lint failed ({} violation(s)):\n  - {}", errs.len(), errs.join("\n  - ")));
+        return Err(format!(
+            "policy lint failed ({} violation(s)):\n  - {}",
+            errs.len(),
+            errs.join("\n  - ")
+        ));
     }
     println!(
         "lint: OK ({} crates checked: unsafe-allowlist, zero-#![feature], layer-graph, percpu/determinism, ADR reversals, root={root_dirs} dirs/{root_files} files)",
@@ -290,7 +319,9 @@ pub fn run_selftest(repo_root: &Path) -> Result<(), String> {
         "[dependencies]\nsol-render = { path = \"../../ui/render\" }\n[lints]\nworkspace = true\n",
     );
     if !bad_layer.iter().any(|e| e.contains("upward dependency")) {
-        return Err(format!("selftest: layer-graph upward fixture did not fail: {bad_layer:?}"));
+        return Err(format!(
+            "selftest: layer-graph upward fixture did not fail: {bad_layer:?}"
+        ));
     }
     let bad_tools = check_crate_manifest(
         "system/runtime",
@@ -299,15 +330,27 @@ pub fn run_selftest(repo_root: &Path) -> Result<(), String> {
     if !bad_tools.iter().any(|e| e.contains("tools/")) {
         return Err("selftest: tools isolation fixture did not fail".into());
     }
-    let bad_feature = check_rust_source("kernel/abi/src/lib.rs", "kernel/abi", "#![feature(generic_const_exprs)]\n");
+    let bad_feature = check_rust_source(
+        "kernel/abi/src/lib.rs",
+        "kernel/abi",
+        "#![feature(generic_const_exprs)]\n",
+    );
     if bad_feature.is_empty() {
         return Err("selftest: #![feature] fixture did not fail".into());
     }
-    let bad_static = check_rust_source("kernel/core/src/x.rs", "kernel/core", "static mut BAD: u32 = 0;\n");
+    let bad_static = check_rust_source(
+        "kernel/core/src/x.rs",
+        "kernel/core",
+        "static mut BAD: u32 = 0;\n",
+    );
     if bad_static.is_empty() {
         return Err("selftest: kernel static mut fixture did not fail".into());
     }
-    let bad_det = check_rust_source("tools/sim/src/main.rs", "tools/sim", "let t = SystemTime::now();\n");
+    let bad_det = check_rust_source(
+        "tools/sim/src/main.rs",
+        "tools/sim",
+        "let t = SystemTime::now();\n",
+    );
     if bad_det.is_empty() {
         return Err("selftest: determinism fixture did not fail".into());
     }
@@ -325,11 +368,34 @@ mod tests {
 
     #[test]
     fn negative_fixtures_all_fail() {
-        assert!(!check_crate_manifest("ui/render", "[lints.rust]\nunsafe_code = \"allow\"\n").is_empty());
-        assert!(!check_crate_manifest("kernel/core", "[dependencies]\nx = { path = \"../../ui/render\" }\n[lints]\nworkspace = true\n").is_empty());
+        assert!(
+            !check_crate_manifest("ui/render", "[lints.rust]\nunsafe_code = \"allow\"\n")
+                .is_empty()
+        );
+        assert!(
+            !check_crate_manifest(
+                "kernel/core",
+                "[dependencies]\nx = { path = \"../../ui/render\" }\n[lints]\nworkspace = true\n"
+            )
+            .is_empty()
+        );
         assert!(!check_rust_source("ui/app/src/lib.rs", "ui/app", "#![feature(foo)]\n").is_empty());
-        assert!(!check_rust_source("kernel/core/src/a.rs", "kernel/core", "static mut X: usize = 0;\n").is_empty());
-        assert!(!check_rust_source("tools/sim/src/a.rs", "tools/sim", "let _ = Instant::now();\n").is_empty());
+        assert!(
+            !check_rust_source(
+                "kernel/core/src/a.rs",
+                "kernel/core",
+                "static mut X: usize = 0;\n"
+            )
+            .is_empty()
+        );
+        assert!(
+            !check_rust_source(
+                "tools/sim/src/a.rs",
+                "tools/sim",
+                "let _ = Instant::now();\n"
+            )
+            .is_empty()
+        );
         assert!(!check_adrs("## ADR-099 — Missing\nNo reversal here.\n").is_empty());
     }
 }

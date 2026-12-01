@@ -29,49 +29,313 @@ pub struct Check {
 
 fn build_checks(stable_pin: &str, nightly_pin: &str) -> Vec<Check> {
     vec![
-        Check { name: "rustup", probe: Probe::Exe("rustup"), why: "pinned stable + isolated nightly (ADR-006)", required_from: "M0", blocking_m0: true },
-        Check { name: "cargo", probe: Probe::Exe("cargo"), why: "workspace builds & tests", required_from: "M0", blocking_m0: true },
-        Check { name: "rust-src", probe: Probe::RustupSrc(stable_pin.to_string()), why: "stable rust-src for IDE & kernel analysis", required_from: "M0", blocking_m0: true },
-        Check { name: "nightly-pin", probe: Probe::RustupToolchain(nightly_pin.to_string()), why: "isolated nightly for -Zbuild-std & sanitizers", required_from: "M0", blocking_m0: true },
-        Check { name: "nightly-miri", probe: Probe::RustupMiri(nightly_pin.to_string()), why: "Miri Tree Borrows UB checker (T2/T4)", required_from: "M1", blocking_m0: false },
-        Check { name: "git", probe: Probe::Exe("git"), why: "version control", required_from: "M0", blocking_m0: true },
-        Check { name: "python3", probe: Probe::Exe("python3"), why: "100% of dev-process scripting (ADR-025)", required_from: "M0", blocking_m0: true },
-        Check { name: "uv", probe: Probe::Exe("uv"), why: "PEP 723 script & Labgrid runner", required_from: "M0", blocking_m0: true },
-        Check { name: "ruff", probe: Probe::Exe("ruff"), why: "Python lint & format (ADR-025)", required_from: "M0", blocking_m0: true },
-        Check { name: "ty", probe: Probe::Exe("ty"), why: "Python static type checker", required_from: "M0", blocking_m0: false },
-        Check { name: "mold", probe: Probe::Exe("mold"), why: "fast host linker (T0 <= 5 s)", required_from: "M0", blocking_m0: true },
-        Check { name: "sccache", probe: Probe::Exe("sccache"), why: "multi-worktree & CI compiler cache", required_from: "M0", blocking_m0: false },
-        Check { name: "clang", probe: Probe::Exe("clang"), why: "C/host linker driver & FFI toolchain", required_from: "M0", blocking_m0: true },
-        Check { name: "lld", probe: Probe::Exe("ld.lld"), why: "LLVM linker", required_from: "M0", blocking_m0: true },
-        Check { name: "cargo-nextest", probe: Probe::Exe("cargo-nextest"), why: "T0-T2 isolated host test runner", required_from: "M0", blocking_m0: true },
-        Check { name: "cargo-deny", probe: Probe::Exe("cargo-deny"), why: "licence/ban/advisory gate", required_from: "M0", blocking_m0: true },
-        Check { name: "cargo-machete", probe: Probe::Exe("cargo-machete"), why: "unused dependency lint", required_from: "M0", blocking_m0: true },
-        Check { name: "cargo-hakari", probe: Probe::Exe("cargo-hakari"), why: "workspace feature unification", required_from: "M0", blocking_m0: false },
-        Check { name: "taplo", probe: Probe::Exe("taplo"), why: "TOML schema validation & format (ADR-022)", required_from: "M0", blocking_m0: false },
-        Check { name: "qemu-x86_64", probe: Probe::Exe("qemu-system-x86_64"), why: "QEMU/KVM automated boots & T3/T4 suites", required_from: "M0", blocking_m0: true },
-        Check { name: "edk2-ovmf", probe: Probe::PathAny(&["/usr/share/edk2/x64/OVMF_CODE.4m.fd", "/usr/share/edk2-ovmf/x64/OVMF_CODE.4m.fd", "/usr/share/ovmf/x64/OVMF_CODE.fd", "/usr/share/edk2-ovmf/x64/OVMF_CODE.fd", "/usr/share/OVMF/OVMF_CODE.fd"]), why: "UEFI OVMF firmware for QEMU boots", required_from: "M0", blocking_m0: true },
-        Check { name: "limine", probe: Probe::Exe("limine"), why: "Limine UEFI bootloader (ADR-017)", required_from: "M0", blocking_m0: true },
-        Check { name: "mformat", probe: Probe::Exe("mformat"), why: "FAT32 ESP image assembly (mtools)", required_from: "M0", blocking_m0: true },
-        Check { name: "xorriso", probe: Probe::Exe("xorriso"), why: "bootable ISO assembly (libisoburn)", required_from: "M0", blocking_m0: false },
-        Check { name: "valgrind", probe: Probe::Exe("valgrind"), why: "gungraun deterministic count gates (T2)", required_from: "M0", blocking_m0: false },
-        Check { name: "gungraun", probe: Probe::Exe("gungraun-runner"), why: "deterministic instruction/alloc gate", required_from: "M0", blocking_m0: false },
-        Check { name: "hyperfine", probe: Probe::Exe("hyperfine"), why: "boot & CLI wall-clock statistics", required_from: "M0", blocking_m0: false },
-        Check { name: "fio", probe: Probe::Exe("fio"), why: "Linux storage baseline (ADR-019)", required_from: "M0", blocking_m0: false },
-        Check { name: "iperf3", probe: Probe::Exe("iperf3"), why: "Linux network baseline (ADR-019)", required_from: "M0", blocking_m0: false },
-        Check { name: "gdb", probe: Probe::Exe("gdb"), why: "kernel GDB + Python pretty-printers", required_from: "M1", blocking_m0: false },
-        Check { name: "perf", probe: Probe::Exe("perf"), why: "sampling & perf-kvm NMI profiling", required_from: "M1", blocking_m0: false },
-        Check { name: "samply", probe: Probe::Exe("samply"), why: "host Firefox Profiler sampling", required_from: "M1", blocking_m0: false },
-        Check { name: "cargo-hack", probe: Probe::Exe("cargo-hack"), why: "profile/feature matrix gate (T3)", required_from: "M1", blocking_m0: false },
-        Check { name: "cargo-fuzz", probe: Probe::Exe("cargo-fuzz"), why: "parser fuzz targets (P12)", required_from: "M1", blocking_m0: false },
-        Check { name: "cargo-mutants", probe: Probe::Exe("cargo-mutants"), why: "PR-scoped mutation testing (T4)", required_from: "M1", blocking_m0: false },
-        Check { name: "herd7", probe: Probe::Exe("herd7"), why: "axiomatic ring litmus checks (<2 s, T2)", required_from: "M1", blocking_m0: false },
-        Check { name: "cargo-kani", probe: Probe::Exe("cargo-kani"), why: "Kani formal verification (T4)", required_from: "M1", blocking_m0: false },
-        Check { name: "cargo-vet", probe: Probe::Exe("cargo-vet"), why: "supply-chain audit ledger (M2+)", required_from: "M2", blocking_m0: false },
-        Check { name: "cargo-llvm-cov", probe: Probe::Exe("cargo-llvm-cov"), why: "host source coverage (T4)", required_from: "M3", blocking_m0: false },
-        Check { name: "z3", probe: Probe::Exe("z3"), why: "SMT backend for Verus proofs (M5.4)", required_from: "M5", blocking_m0: false },
-        Check { name: "kvm", probe: Probe::KvmDevice, why: "/dev/kvm read+write for KVM boots", required_from: "M0", blocking_m0: true },
-        Check { name: "perf_paranoid", probe: Probe::KernelIntMax("kernel/perf_event_paranoid", 0), why: "perf kvm/rr/samply without root (0 or -1)", required_from: "M1", blocking_m0: false },
-        Check { name: "kptr_restrict", probe: Probe::KernelIntMax("kernel/kptr_restrict", 0), why: "kallsyms resolution for perf kvm (0)", required_from: "M1", blocking_m0: false },
+        Check {
+            name: "rustup",
+            probe: Probe::Exe("rustup"),
+            why: "pinned stable + isolated nightly (ADR-006)",
+            required_from: "M0",
+            blocking_m0: true,
+        },
+        Check {
+            name: "cargo",
+            probe: Probe::Exe("cargo"),
+            why: "workspace builds & tests",
+            required_from: "M0",
+            blocking_m0: true,
+        },
+        Check {
+            name: "rust-src",
+            probe: Probe::RustupSrc(stable_pin.to_string()),
+            why: "stable rust-src for IDE & kernel analysis",
+            required_from: "M0",
+            blocking_m0: true,
+        },
+        Check {
+            name: "nightly-pin",
+            probe: Probe::RustupToolchain(nightly_pin.to_string()),
+            why: "isolated nightly for -Zbuild-std & sanitizers",
+            required_from: "M0",
+            blocking_m0: true,
+        },
+        Check {
+            name: "nightly-miri",
+            probe: Probe::RustupMiri(nightly_pin.to_string()),
+            why: "Miri Tree Borrows UB checker (T2/T4)",
+            required_from: "M1",
+            blocking_m0: false,
+        },
+        Check {
+            name: "git",
+            probe: Probe::Exe("git"),
+            why: "version control",
+            required_from: "M0",
+            blocking_m0: true,
+        },
+        Check {
+            name: "python3",
+            probe: Probe::Exe("python3"),
+            why: "100% of dev-process scripting (ADR-025)",
+            required_from: "M0",
+            blocking_m0: true,
+        },
+        Check {
+            name: "uv",
+            probe: Probe::Exe("uv"),
+            why: "PEP 723 script & Labgrid runner",
+            required_from: "M0",
+            blocking_m0: true,
+        },
+        Check {
+            name: "ruff",
+            probe: Probe::Exe("ruff"),
+            why: "Python lint & format (ADR-025)",
+            required_from: "M0",
+            blocking_m0: true,
+        },
+        Check {
+            name: "ty",
+            probe: Probe::Exe("ty"),
+            why: "Python static type checker",
+            required_from: "M0",
+            blocking_m0: false,
+        },
+        Check {
+            name: "mold",
+            probe: Probe::Exe("mold"),
+            why: "fast host linker (T0 <= 5 s)",
+            required_from: "M0",
+            blocking_m0: true,
+        },
+        Check {
+            name: "sccache",
+            probe: Probe::Exe("sccache"),
+            why: "multi-worktree & CI compiler cache",
+            required_from: "M0",
+            blocking_m0: false,
+        },
+        Check {
+            name: "clang",
+            probe: Probe::Exe("clang"),
+            why: "C/host linker driver & FFI toolchain",
+            required_from: "M0",
+            blocking_m0: true,
+        },
+        Check {
+            name: "lld",
+            probe: Probe::Exe("ld.lld"),
+            why: "LLVM linker",
+            required_from: "M0",
+            blocking_m0: true,
+        },
+        Check {
+            name: "cargo-nextest",
+            probe: Probe::Exe("cargo-nextest"),
+            why: "T0-T2 isolated host test runner",
+            required_from: "M0",
+            blocking_m0: true,
+        },
+        Check {
+            name: "cargo-deny",
+            probe: Probe::Exe("cargo-deny"),
+            why: "licence/ban/advisory gate",
+            required_from: "M0",
+            blocking_m0: true,
+        },
+        Check {
+            name: "cargo-machete",
+            probe: Probe::Exe("cargo-machete"),
+            why: "unused dependency lint",
+            required_from: "M0",
+            blocking_m0: true,
+        },
+        Check {
+            name: "cargo-hakari",
+            probe: Probe::Exe("cargo-hakari"),
+            why: "workspace feature unification",
+            required_from: "M0",
+            blocking_m0: false,
+        },
+        Check {
+            name: "taplo",
+            probe: Probe::Exe("taplo"),
+            why: "TOML schema validation & format (ADR-022)",
+            required_from: "M0",
+            blocking_m0: false,
+        },
+        Check {
+            name: "qemu-x86_64",
+            probe: Probe::Exe("qemu-system-x86_64"),
+            why: "QEMU/KVM automated boots & T3/T4 suites",
+            required_from: "M0",
+            blocking_m0: true,
+        },
+        Check {
+            name: "edk2-ovmf",
+            probe: Probe::PathAny(&[
+                "/usr/share/edk2/x64/OVMF_CODE.4m.fd",
+                "/usr/share/edk2-ovmf/x64/OVMF_CODE.4m.fd",
+                "/usr/share/ovmf/x64/OVMF_CODE.fd",
+                "/usr/share/edk2-ovmf/x64/OVMF_CODE.fd",
+                "/usr/share/OVMF/OVMF_CODE.fd",
+            ]),
+            why: "UEFI OVMF firmware for QEMU boots",
+            required_from: "M0",
+            blocking_m0: true,
+        },
+        Check {
+            name: "limine",
+            probe: Probe::Exe("limine"),
+            why: "Limine UEFI bootloader (ADR-017)",
+            required_from: "M0",
+            blocking_m0: true,
+        },
+        Check {
+            name: "mformat",
+            probe: Probe::Exe("mformat"),
+            why: "FAT32 ESP image assembly (mtools)",
+            required_from: "M0",
+            blocking_m0: true,
+        },
+        Check {
+            name: "xorriso",
+            probe: Probe::Exe("xorriso"),
+            why: "bootable ISO assembly (libisoburn)",
+            required_from: "M0",
+            blocking_m0: false,
+        },
+        Check {
+            name: "valgrind",
+            probe: Probe::Exe("valgrind"),
+            why: "gungraun deterministic count gates (T2)",
+            required_from: "M0",
+            blocking_m0: false,
+        },
+        Check {
+            name: "gungraun",
+            probe: Probe::Exe("gungraun-runner"),
+            why: "deterministic instruction/alloc gate",
+            required_from: "M0",
+            blocking_m0: false,
+        },
+        Check {
+            name: "hyperfine",
+            probe: Probe::Exe("hyperfine"),
+            why: "boot & CLI wall-clock statistics",
+            required_from: "M0",
+            blocking_m0: false,
+        },
+        Check {
+            name: "fio",
+            probe: Probe::Exe("fio"),
+            why: "Linux storage baseline (ADR-019)",
+            required_from: "M0",
+            blocking_m0: false,
+        },
+        Check {
+            name: "iperf3",
+            probe: Probe::Exe("iperf3"),
+            why: "Linux network baseline (ADR-019)",
+            required_from: "M0",
+            blocking_m0: false,
+        },
+        Check {
+            name: "gdb",
+            probe: Probe::Exe("gdb"),
+            why: "kernel GDB + Python pretty-printers",
+            required_from: "M1",
+            blocking_m0: false,
+        },
+        Check {
+            name: "perf",
+            probe: Probe::Exe("perf"),
+            why: "sampling & perf-kvm NMI profiling",
+            required_from: "M1",
+            blocking_m0: false,
+        },
+        Check {
+            name: "samply",
+            probe: Probe::Exe("samply"),
+            why: "host Firefox Profiler sampling",
+            required_from: "M1",
+            blocking_m0: false,
+        },
+        Check {
+            name: "cargo-hack",
+            probe: Probe::Exe("cargo-hack"),
+            why: "profile/feature matrix gate (T3)",
+            required_from: "M1",
+            blocking_m0: false,
+        },
+        Check {
+            name: "cargo-fuzz",
+            probe: Probe::Exe("cargo-fuzz"),
+            why: "parser fuzz targets (P12)",
+            required_from: "M1",
+            blocking_m0: false,
+        },
+        Check {
+            name: "cargo-mutants",
+            probe: Probe::Exe("cargo-mutants"),
+            why: "PR-scoped mutation testing (T4)",
+            required_from: "M1",
+            blocking_m0: false,
+        },
+        Check {
+            name: "herd7",
+            probe: Probe::Exe("herd7"),
+            why: "axiomatic ring litmus checks (<2 s, T2)",
+            required_from: "M1",
+            blocking_m0: false,
+        },
+        Check {
+            name: "cargo-kani",
+            probe: Probe::Exe("cargo-kani"),
+            why: "Kani formal verification (T4)",
+            required_from: "M1",
+            blocking_m0: false,
+        },
+        Check {
+            name: "cargo-vet",
+            probe: Probe::Exe("cargo-vet"),
+            why: "supply-chain audit ledger (M2+)",
+            required_from: "M2",
+            blocking_m0: false,
+        },
+        Check {
+            name: "cargo-llvm-cov",
+            probe: Probe::Exe("cargo-llvm-cov"),
+            why: "host source coverage (T4)",
+            required_from: "M3",
+            blocking_m0: false,
+        },
+        Check {
+            name: "z3",
+            probe: Probe::Exe("z3"),
+            why: "SMT backend for Verus proofs (M5.4)",
+            required_from: "M5",
+            blocking_m0: false,
+        },
+        Check {
+            name: "kvm",
+            probe: Probe::KvmDevice,
+            why: "/dev/kvm read+write for KVM boots",
+            required_from: "M0",
+            blocking_m0: true,
+        },
+        Check {
+            name: "perf_paranoid",
+            probe: Probe::KernelIntMax("kernel/perf_event_paranoid", 0),
+            why: "perf kvm/rr/samply without root (0 or -1)",
+            required_from: "M1",
+            blocking_m0: false,
+        },
+        Check {
+            name: "kptr_restrict",
+            probe: Probe::KernelIntMax("kernel/kptr_restrict", 0),
+            why: "kallsyms resolution for perf kvm (0)",
+            required_from: "M1",
+            blocking_m0: false,
+        },
     ]
 }
 
@@ -85,7 +349,11 @@ fn which(name: &str) -> Option<PathBuf> {
     }
     if let Some(home) = std::env::var_os("HOME") {
         let h = PathBuf::from(home);
-        for extra in [h.join(".cargo/bin"), h.join(".local/bin"), h.join(".opam/default/bin")] {
+        for extra in [
+            h.join(".cargo/bin"),
+            h.join(".local/bin"),
+            h.join(".opam/default/bin"),
+        ] {
             let candidate = extra.join(name);
             if candidate.is_file() {
                 return Some(candidate);
@@ -136,14 +404,21 @@ pub fn collect(repo_root: &Path) -> Vec<Outcome> {
             },
             Probe::PathAny(paths) => match paths.iter().find(|p| Path::new(p).exists()) {
                 Some(p) => (true, (*p).to_string()),
-                None => (false, "firmware file not found under /usr/share/{edk2,ovmf}".into()),
+                None => (
+                    false,
+                    "firmware file not found under /usr/share/{edk2,ovmf}".into(),
+                ),
             },
             Probe::KernelIntMax(rel, max) => match read_sys_int(rel) {
                 Some(v) if v <= max => (true, format!("{rel} = {v}")),
                 Some(v) => (false, format!("{rel} = {v} (want <= {max})")),
                 None => (false, format!("{rel} unreadable")),
             },
-            Probe::KvmDevice => match fs::OpenOptions::new().read(true).write(true).open("/dev/kvm") {
+            Probe::KvmDevice => match fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open("/dev/kvm")
+            {
                 Ok(_) => (true, "/dev/kvm accessible rw".into()),
                 Err(e) => (false, format!("/dev/kvm unavailable: {e}")),
             },
@@ -261,8 +536,12 @@ pub fn run(repo_root: &Path, verbose: bool, as_json: bool) -> Result<(), String>
         return Err("rust-toolchain.toml disagrees with tools/toolchain-pins.toml".into());
     }
     if missing_m0 > 0 {
-        println!("run `python3 -I tools/scripts/setup_dev.py` to install missing Arch packages and toolchains.");
-        return Err(format!("{missing_m0} M0-required environment checks missing"));
+        println!(
+            "run `python3 -I tools/scripts/setup_dev.py` to install missing Arch packages and toolchains."
+        );
+        return Err(format!(
+            "{missing_m0} M0-required environment checks missing"
+        ));
     }
     Ok(())
 }

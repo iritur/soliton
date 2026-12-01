@@ -1,0 +1,64 @@
+# Soliton CI — single-line Python dispatch only (ADR-024, ADR-025; zero shell scripts).
+name: Soliton Verification
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  schedule:
+    - cron: "0 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pr-t2:
+    name: T2 Fast Gate
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          components: rustfmt, clippy, rust-src
+      - name: Run T2 verification
+        run: python3 -I tools/scripts/verify.py --tier 2 --base origin/main
+
+  main-t3:
+    name: T3 Merged-Tree Gate
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          components: rustfmt, clippy, rust-src
+      - name: Run T3 verification on merged tree
+        run: python3 -I tools/scripts/verify.py --tier 3 --base HEAD~1
+
+  nightly-t4:
+    name: T4 Nightly Deep Verification
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          components: rustfmt, clippy, rust-src
+      - name: Run T3/T4 baseline checks
+        run: python3 -I tools/scripts/verify.py --tier 3 --base HEAD
+
+  nightly-alarm:
+    name: Loud Nightly Alarm (F Postmortem 0002)
+    needs: [nightly-t4]
+    if: always() && needs.nightly-t4.result != 'success' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fail loudly when scheduled nightly is not green
+        run: python3 -I -c "import sys; print('ALARM: Soliton nightly-t4 failed — silent red schedules are forbidden (ADR-024)', file=sys.stderr); sys.exit(1)"

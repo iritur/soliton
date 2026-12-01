@@ -72,10 +72,22 @@ pub fn print_summary(repo_root: &Path) -> Result<(), String> {
     println!("  rust-toolchain.toml : {ws}");
     println!("  pinned stable       : {}", pins.stable);
     println!("  stable targets      : {}", pins.stable_targets.join(", "));
-    println!("  stable components   : {}", pins.stable_components.join(", "));
-    println!("  isolated nightly    : {} (CARGO_TARGET_DIR={})", pins.nightly, pins.nightly_target_dir);
-    println!("  nightly targets     : {}", pins.nightly_targets.join(", "));
-    println!("  nightly components  : {}", pins.nightly_components.join(", "));
+    println!(
+        "  stable components   : {}",
+        pins.stable_components.join(", ")
+    );
+    println!(
+        "  isolated nightly    : {} (CARGO_TARGET_DIR={})",
+        pins.nightly, pins.nightly_target_dir
+    );
+    println!(
+        "  nightly targets     : {}",
+        pins.nightly_targets.join(", ")
+    );
+    println!(
+        "  nightly components  : {}",
+        pins.nightly_components.join(", ")
+    );
     if ws != pins.stable {
         return Err(format!(
             "drift: rust-toolchain.toml ({ws}) != tools/toolchain-pins.toml ({})",

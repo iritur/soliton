@@ -50,10 +50,13 @@ fn xtask_loc(repo_root: &Path) -> Result<usize, String> {
 
 fn fs_read_dir(dir: &Path) -> Result<Vec<std::path::PathBuf>, String> {
     let mut out = Vec::new();
-    let entries =
-        std::fs::read_dir(dir).map_err(|e| format!("read_dir {}: {e}", dir.display()))?;
+    let entries = std::fs::read_dir(dir).map_err(|e| format!("read_dir {}: {e}", dir.display()))?;
     for entry in entries {
-        out.push(entry.map_err(|e| format!("readdir {}: {e}", dir.display()))?.path());
+        out.push(
+            entry
+                .map_err(|e| format!("readdir {}: {e}", dir.display()))?
+                .path(),
+        );
     }
     out.sort();
     Ok(out)
@@ -89,7 +92,11 @@ fn cmd_selftest(root: &Path) -> Result<(), String> {
         Err(e) if e.contains("iommu=\"required\"") => {
             println!("selftest: conflicting fixture correctly refused: {e}")
         }
-        other => return Err(format!("selftest: conflict fixture must fail, got {other:?}")),
+        other => {
+            return Err(format!(
+                "selftest: conflict fixture must fail, got {other:?}"
+            ));
+        }
     }
     println!("selftest: policy lints (7 negative fixtures + live tree)");
     lint::run_selftest(root)?;
@@ -101,10 +108,17 @@ fn cmd_selftest(root: &Path) -> Result<(), String> {
         return Err("doctor returned zero probes".into());
     }
     let passed = outcomes.iter().filter(|o| o.ok).count();
-    println!("doctor probes exercised: {passed}/{} currently ready", outcomes.len());
+    println!(
+        "doctor probes exercised: {passed}/{} currently ready",
+        outcomes.len()
+    );
     println!("selftest: setup-cargo template");
     let rendered = setup::render_config(Some("mold"));
-    if rendered.matches("[target.x86_64-unknown-linux-gnu]").count() != 1 {
+    if rendered
+        .matches("[target.x86_64-unknown-linux-gnu]")
+        .count()
+        != 1
+    {
         return Err("setup-cargo emitted duplicate target table".into());
     }
     println!("selftest: xtask size budget");
@@ -112,7 +126,10 @@ fn cmd_selftest(root: &Path) -> Result<(), String> {
     let loc = xtask_loc(root)?;
     println!("xtask source: {loc} lines (budget {})", pins.xtask_max_loc);
     if loc > pins.xtask_max_loc {
-        return Err(format!("xtask grew past its own budget: {loc} > {}", pins.xtask_max_loc));
+        return Err(format!(
+            "xtask grew past its own budget: {loc} > {}",
+            pins.xtask_max_loc
+        ));
     }
     println!("selftest: all green");
     Ok(())
@@ -124,7 +141,10 @@ fn toml_lite_run_tests() {
     let doc = toml_lite::parse(src).expect("toml_lite parse");
     assert_eq!(doc["p"]["name"].as_str(), Some("desktop"));
     assert_eq!(doc["p"]["huge_pages"].as_list().unwrap().len(), 2);
-    assert_eq!(doc["p"]["smp"].as_inline_table().unwrap()["max_cpus"].as_int(), Some(256));
+    assert_eq!(
+        doc["p"]["smp"].as_inline_table().unwrap()["max_cpus"].as_int(),
+        Some(256)
+    );
     assert_eq!(doc["p"]["flag"].as_bool(), Some(true));
     println!("toml_lite: sections, lists, inline tables, bools parse");
 }
@@ -156,7 +176,9 @@ fn run(root: &Path, args: &[String]) -> Result<(), String> {
         }
         "profile" => match args.get(1).map(String::as_str) {
             Some("check") | None => profile::check_all(root, args.get(2).map(String::as_str)),
-            Some(other) => Err(format!("unknown profile subcommand `{other}` (expected `check [NAME]`)")),
+            Some(other) => Err(format!(
+                "unknown profile subcommand `{other}` (expected `check [NAME]`)"
+            )),
         },
         "size" => {
             let pins = toolchain::load(root)?;

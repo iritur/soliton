@@ -219,7 +219,10 @@ pager = true
 "#;
         let doc = parse(src).unwrap();
         assert_eq!(doc["profile"]["name"].as_str(), Some("desktop"));
-        assert_eq!(doc["profile"]["huge_pages"].as_list(), Some(&["2M".into(), "1G".into()][..]));
+        assert_eq!(
+            doc["profile"]["huge_pages"].as_list(),
+            Some(&["2M".into(), "1G".into()][..])
+        );
         let smp = doc["profile"]["smp"].as_inline_table().unwrap();
         assert_eq!(smp["max_cpus"].as_int(), Some(256));
         assert_eq!(doc["features"]["pager"].as_bool(), Some(true));

@@ -67,8 +67,7 @@ pub fn run(repo_root: &Path, dry_run: bool) -> Result<(), String> {
         return Ok(());
     }
 
-    fs::create_dir_all(&config_dir)
-        .map_err(|e| format!("create {}: {e}", config_dir.display()))?;
+    fs::create_dir_all(&config_dir).map_err(|e| format!("create {}: {e}", config_dir.display()))?;
     fs::write(&config_path, rendered)
         .map_err(|e| format!("write {}: {e}", config_path.display()))?;
     println!(
