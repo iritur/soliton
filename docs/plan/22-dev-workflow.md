@@ -38,7 +38,7 @@ Study 18's verified audit:
 | Stage | Primary Instruments | Notes / Scope |
 |---|---|---|
 | **Compile & link** | Stable `rustc` 1.100+ (`rust-toolchain.toml`, bumped on the 6-week train; **zero `#![feature(...)]` in source**, no per-subsystem toolchain splits — ADR-006), one pinned nightly in `xtask` (`CARGO_TARGET_DIR=target/nightly`, `-Z` flags only: `-Zbuild-std`, sanitizers, `Miri`), **`rust-lld`** (kernel linker), **`mold` 3.0** / `wild` 0.11 (host fast linker), **`sccache`** (CI & multi-worktree), **`cargo-hakari`** (host `workspace-hack`, excluding `no_std` kernel crates), `-Csplit-debuginfo=unpacked`, `[profile.dev] debug = "line-tables-only"`, `[profile.dev.package."*"] opt-level = 2`, opt-in `rustc_codegen_cranelift` (host UI iteration only) | Keeps T0 incremental compiles under 5 s; `xtask size` (`object` + `llvm-size`) enforces `minimal ≤ 2 MiB` on every kernel build; `-Zemit-stack-sizes` audits stack frames nightly |
-| **Boot & VM** | QEMU/KVM + `ovmf-prebuilt`, **two-tier UEFI boot**: fast VVFAT (`fat:ro:`) with pre-baked `OVMF_VARS` (no PXE wait, no `.img` rebuild) for rapid T3 runs + canonical GPT/FAT32 `.img` in T3/T5; QMP JSON Unix socket with **`flock` slot locking** (`edos-vm` pattern) | Eliminates parallel-worktree QEMU collisions |
+| **Boot & VM** | **QEMU/KVM** + `ovmf-prebuilt` for **all automated & AI-driven tests** (fast VVFAT `fat:ro:` with pre-baked `OVMF_VARS` + canonical GPT `.img` in T3/T5; QMP JSON Unix socket with **`flock` slot locking**). **VMware Workstation/Player** (UEFI `.vmdk`/`.iso` built by `tools/scripts/image.py`, GOP framebuffer, `e1000e`, AHCI/NVMe, PS/2 + USB HID) for the **owner's personal human-detected tests** | Eliminates parallel-worktree QEMU collisions; keeps human VMware testing first-class without brittle GUI automation |
 | **Debug & observe** | `rust-gdb` + `tools/scripts/gdb/soliton_gdb.py` (`sol-pt`, `sol-handles`, `sol-ring`, `sol-eevdf`, `sol-diag-dump`), `rust-lldb` (host), **`wedge-probe`** (QMP counter double-sample separating deadlock from livelock), **`rr`** (time-travel debugging for `tools/sim` & host UI), QEMU TCG `-d int,cpu_reset,guest_errors`, off-box symbolization (`symbolic`/`addr2line` against archived unstripped ELFs), `uart_16550` + `virtio-console` + persistent `ramoops` panic ring | Matches Hubris `humility` archive discipline so `.debug` never bloats `minimal` |
 | **Unit, property & concurrency** | **`cargo-nextest`**, **`proptest`** (64 cases T1, 10k T4, regressions committed), **`insta`** (ABI/manifest/layout snapshots), **`herd7`** (< 2 s axiomatic litmus on x86-TSO/RC11/ARMv8), **`loom`** + **`shuttle`** + **`RustMC`/`GenMC`** (T4) | `herd7` + `loom` closes F's verified weak-memory litmus blind spot |
 | **Simulation & fuzzing** | **`tools/sim`** (DST over `Env`: component chaos, RedoxFS 1,000-cut power-loss model, `kSTEP`-style EEVDF scheduler sim, seed minimiser, `corpus.txt`), **`cargo-fuzz`** + `arbitrary`, **`LibAFL`** (differential & stateful IPC), **hostile-peer ring fuzzer** (`10⁷` T2 / `10⁹` T4, hang = op count), IDL-generated syzkaller-style ABI fuzzer (M5) | Every untrusted parser has a fuzz target (P12) |
@@ -98,18 +98,30 @@ unused, and nothing is skipped when its risk arrives:
 
 ---
 
-## 6. AI coding agent loop discipline
+## 6. AI coding agent loop discipline & `.zcode/` harness
 
-1. **Iterate in T0 (`≤ 5 s`).** Never run workspace clippy or KVM boots after a 3-line edit.
-2. **Pre-tool Python hooks enforce invariants at 0 s latency:** `tests-hold` (forbids adding
-   `#[ignore]`, deleting assertions, weakening thresholds/fuzz counts), `protected-paths`
-   (guards `no_skip.txt`, `deny.toml`, `rust-toolchain.toml`, `claims/` thresholds),
-   `no-shell` (blocks `.sh` files), and `release-gate` (blocks unauthorized main pushes/tags).
-3. **Commit every logical unit on green T1 (`≤ 30 s`)** in an isolated git worktree.
-4. **Handoff requires green T2 (`1–3 min`) + blast-radius T3 (`3–10 min`).**
-5. **Re-run T3 on the merged tree before landing on `main`.** Parallel worktrees that each
-   pass alone still conflict when merged; `vm.py` uses `flock` slot locking so concurrent
-   runs never collide on QEMU ports or disk images.
-6. **Every escaped bug produces a permanent regression artifact in the same fix commit**
-   (unit/sim/negative-boot test, `corpus.txt` seed, or lint fixture) — and recurring agent
-   mistakes become an eval case (`≥ 0.95` floor).
+The live ZCode harness lives under `.zcode/`: concise role agents (`agents/soliton-*.md`),
+knowledge skills (`skills/soliton-*/`), saved dynamic workflows
+(`workflows/soliton-{gated-change,studio,bench}.dwf.ts`), isolated greenfield evals
+(`evals/`), durable memory records (`memories/INDEX.md`), and fail-closed Python `PreToolUse`
+hooks (`config.json` → `hooks/guard_{edits,bash}.py`).
+
+1. **One git worktree per task (`../soliton-wt/<task-id>`, branch `zcode/task/<task-id>`).**
+   Parallel agent runs never share a working tree; the main checkout stays clean on `main`.
+2. **Iterate in T0 (`≤ 5 s`).** Never run workspace clippy or KVM boots after a 3-line edit.
+3. **Pre-tool Python hooks enforce invariants at 0 s latency:** `guard_edits.py` (blocks
+   `.sh` scripts, `shell=True`/`os.system`, bare `#[ignore]` tests-hold, generated files, and
+   protected policy pins) and `guard_bash.py` (release-gate on `git push`/`tag`/`reset --hard`
+   and `.sh` redirects).
+4. **Commit every tested, logically complete unit on green T1 (`≤ 30 s`)** inside the task
+   worktree with a concise message (what, why, checks run). Never leave verified work
+   uncommitted; never push without explicit owner authorization.
+5. **VM split:** automated/AI runs strictly target **QEMU/KVM** (`flock` slot-locked);
+   **VMware** (`.vmdk`/`.iso`) is for the owner's personal human-detected tests.
+6. **Handoff requires green T2 (`1–3 min`) + blast-radius T3 (`3–10 min`).**
+7. **Re-run T3 on the merged tree before landing on `main`.** Parallel worktrees that each
+   pass alone still conflict when merged.
+8. **Every escaped bug produces a permanent regression artifact in the same fix commit**
+   (unit/sim/negative-boot test, `corpus.txt` seed, or lint fixture) and durable traps land in
+   `.zcode/memories/records/` (on `main` or `zcode/memory-spool`). Skill edits are verified
+   via `.zcode/evals/` (`PASS ≥ 7.0`).

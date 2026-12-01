@@ -165,8 +165,9 @@ as a **ratio to Linux** on the same configuration, measured at M0; where an abso
 and the ratio disagree, the ratio governs (principle P14).
 
 | Configuration | Definition |
-|---------------|-----------|
-| **VM** | QEMU/KVM, 4 vCPUs (x86-64-v3 CPU model), 4 GB RAM, OVMF, virtio-blk / virtio-net / virtio-gpu / virtio-input, 1920×1080 |
+|---------------|------------|
+| **VM — QEMU/KVM (automated & AI)** | QEMU/KVM, 4 vCPUs (x86-64-v3), 4 GB RAM, OVMF, `virtio-blk` / `virtio-net` / `virtio-gpu` / `virtio-input`, QMP + `flock` slot lock, 1920×1080. **All automated CI and AI-driven tests run here.** |
+| **VM — VMware (human interactive)** | VMware Workstation/Player, UEFI firmware, 4 vCPUs, 4 GB RAM, UEFI GOP framebuffer, `e1000e`, AHCI/NVMe, PS/2 + USB HID, booted from `.vmdk`/`.iso`. **Owner's personal human-detected interactive tests; never automated in CI/AI.** |
 | **Bare metal A** (desktop) | 4-core/8-thread x86-64-v3 CPU ≥ 3 GHz, 16 GB RAM, Intel or AMD integrated graphics with DisplayPort, 2560×1440@120 Hz primary + 1920×1080@60 Hz secondary, NVMe, Ethernet (Intel or Realtek) |
 | **Bare metal B** (laptop, Ethernet-docked) | same class; used to validate power management and sleep |
 

@@ -68,6 +68,27 @@ the plan and the decisions.
 - **One purpose per crate.** A directory stays under about twelve entries; the root gains a
   file only when no directory can honestly hold it.
 
+## ZCode harness (`.zcode/`)
+
+- **Roles:** `.zcode/agents/soliton-*.md` (planner, implementer, fixer, reviewer, confirmer,
+  tester, gatekeeper, researcher, memory-writer, skill-tester, skill-evaluator).
+- **Skills:** `.zcode/skills/soliton-{build-run,testing,decisions,adr,studio,memory}/`.
+- **Workflows:** `.zcode/workflows/soliton-{gated-change,studio,bench}.dwf.ts`.
+- **Hooks:** `.zcode/config.json` runs fail-closed Python `PreToolUse` guards
+  (`guard_edits.py`, `guard_bash.py`) — zero `.sh`, tests-hold, policy pins, release-gate.
+- **Memories & evals:** grep `.zcode/memories/INDEX.md` before changing a subsystem; run
+  `.zcode/evals/` after editing any skill.
+
+## Workspaces, commits and VMs (binding owner rules)
+
+- **One git worktree per task:** AI tasks run in `../soliton-wt/<task-id>` on branch
+  `zcode/task/<task-id>` so parallel agent sessions never collide; `main` stays clean.
+- **Commit tested logical units:** commit every tested, logically complete change inside the
+  worktree (`type(scope): summary` + why + checks run). Never push without owner approval.
+- **VM split:** **QEMU/KVM** (`OVMF` + QMP + `flock`) runs *all* automated and AI-driven
+  tests; **VMware Workstation/Player** (UEFI `.vmdk`/`.iso`, GOP framebuffer, `e1000e`,
+  AHCI/NVMe, PS/2+USB HID) is reserved for the owner's personal human-detected tests.
+
 ## How work reaches this repository
 
 intent → spec → plan → diff → review → claim (`docs/plan/18-decisions.md`, ADR-020). A

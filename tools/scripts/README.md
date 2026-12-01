@@ -12,7 +12,7 @@ scripts (`*.sh`, `*.bash`, `*.zsh`)** are permitted anywhere in this repository.
 | `vm.py` | QEMU/KVM + OVMF VVFAT/GPT runner with `flock` slot locking and QMP JSON control | M0 |
 | `wedge_probe.py` | non-destructive QMP deadlock-vs-livelock counter double-sampler | M1 |
 | `gdb/soliton_gdb.py` | GDB Python pretty-printers (`sol-pt`, `sol-handles`, `sol-ring`, `sol-eevdf`, `sol-diag-dump`) | M1 |
-| `image.py` | UEFI ESP / GPT / Limine disk image builder (stdlib `struct` + argv-only subprocess) | M0 |
+| `image.py` | UEFI ESP / GPT / Limine image builder emitting QEMU `.img` (automated) and VMware `.vmdk`/`.iso` (human interactive) | M0 |
 | `bench.py` | benchmark orchestration, Linux dual-baseline capture, quantiles and claim tables | M0 |
 | `hil.py` | `Labgrid` + iPXE + PDU + USB-UART bare-metal runner (Ref A & B) | M2 |
 

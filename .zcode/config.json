@@ -1,0 +1,31 @@
+{
+  "hooks": {
+    "enabled": true,
+    "events": {
+      "PreToolUse": [
+        {
+          "matcher": "Edit|Write|ApplyPatch",
+          "hooks": [
+            {
+              "type": "command",
+              "command": "python3 -I \"${ZCODE_PROJECT_DIR}/.zcode/hooks/guard_edits.py\"",
+              "timeoutMs": 5000,
+              "statusMessage": "Soliton edit guard (no-shell, generated/policy paths, tests-hold)"
+            }
+          ]
+        },
+        {
+          "matcher": "Bash",
+          "hooks": [
+            {
+              "type": "command",
+              "command": "python3 -I \"${ZCODE_PROJECT_DIR}/.zcode/hooks/guard_bash.py\"",
+              "timeoutMs": 5000,
+              "statusMessage": "Soliton bash guard (no-shell, release-gate, destructive safety)"
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

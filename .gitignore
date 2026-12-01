@@ -4,5 +4,9 @@ docs/research/16-bench/target
 docs/research/19-bench/target
 *.iso
 *.img
+*.vmdk
 *.efi
 *.log
+.zcode/workflow-drafts/
+.zcode/workflow-runs/
+.zcode/plans/
