@@ -7,10 +7,11 @@
           "matcher": "Edit|Write|ApplyPatch",
           "hooks": [
             {
-              "type": "command",
-              "command": "python3 -I \"${ZCODE_PROJECT_DIR}/.zcode/hooks/guard_edits.py\"",
+              "type": "process",
+              "command": "/usr/bin/python3",
+              "args": ["-I", "${ZCODE_PROJECT_DIR}/.zcode/hooks/guard_edits.py"],
               "timeoutMs": 5000,
-              "statusMessage": "Soliton edit guard (no-shell, generated/policy paths, tests-hold)"
+              "statusMessage": "Soliton edit guard (no-shell, policy/harness pins, tests-hold)"
             }
           ]
         },
@@ -18,10 +19,38 @@
           "matcher": "Bash",
           "hooks": [
             {
-              "type": "command",
-              "command": "python3 -I \"${ZCODE_PROJECT_DIR}/.zcode/hooks/guard_bash.py\"",
+              "type": "process",
+              "command": "/usr/bin/python3",
+              "args": ["-I", "${ZCODE_PROJECT_DIR}/.zcode/hooks/guard_bash.py"],
               "timeoutMs": 5000,
-              "statusMessage": "Soliton bash guard (no-shell, release-gate, destructive safety)"
+              "statusMessage": "Soliton bash guard (release-gate, worktree, no-shell, protected paths)"
+            }
+          ]
+        }
+      ],
+      "PostToolUse": [
+        {
+          "matcher": "Bash",
+          "hooks": [
+            {
+              "type": "process",
+              "command": "/usr/bin/python3",
+              "args": ["-I", "${ZCODE_PROJECT_DIR}/.zcode/hooks/guard_post_bash.py"],
+              "timeoutMs": 5000,
+              "statusMessage": "Soliton post-bash hygiene check (no stray .sh files)"
+            }
+          ]
+        }
+      ],
+      "Stop": [
+        {
+          "hooks": [
+            {
+              "type": "process",
+              "command": "/usr/bin/python3",
+              "args": ["-I", "${ZCODE_PROJECT_DIR}/.zcode/hooks/guard_stop.py"],
+              "timeoutMs": 5000,
+              "statusMessage": "Soliton stop check (memories index & zero-shell invariant)"
             }
           ]
         }
