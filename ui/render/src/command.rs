@@ -46,6 +46,10 @@ pub enum DrawCommand {
     },
 }
 
+/// Hard upper bound on nested user `PushClip` depth permitted across all back ends
+/// (matches `SoftwareBackend`'s stack-allocated clip stack `MAX_STACK_CLIPS - 1`).
+pub const MAX_CLIP_DEPTH: usize = 32;
+
 /// Validation bounds enforced before any [`CommandStream`] can be replayed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ValidationLimits {
@@ -59,6 +63,9 @@ pub struct ValidationLimits {
 }
 
 impl ValidationLimits {
+    /// Hard maximum clip depth enforced regardless of caller configuration.
+    pub const MAX_CLIP_DEPTH: usize = MAX_CLIP_DEPTH;
+
     /// Sensible default limits for a canvas with the given resource counts.
     #[must_use]
     pub const fn for_canvas(
@@ -72,9 +79,30 @@ impl ValidationLimits {
             canvas_height,
             max_commands: 65_536,
             max_damage_rects: 64,
-            max_clip_depth: 32,
+            max_clip_depth: MAX_CLIP_DEPTH,
             glyph_run_count,
             image_count,
+        }
+    }
+
+    /// Effective clip-depth ceiling capped at [`MAX_CLIP_DEPTH`].
+    #[inline]
+    #[must_use]
+    pub const fn effective_max_clip_depth(&self) -> usize {
+        if self.max_clip_depth > MAX_CLIP_DEPTH {
+            MAX_CLIP_DEPTH
+        } else {
+            self.max_clip_depth
+        }
+    }
+
+    /// Returns a copy of these limits with `max_clip_depth` clamped to [`MAX_CLIP_DEPTH`].
+    #[inline]
+    #[must_use]
+    pub const fn clamped(self) -> Self {
+        Self {
+            max_clip_depth: self.effective_max_clip_depth(),
+            ..self
         }
     }
 }
@@ -273,6 +301,7 @@ pub struct ValidatedStream<'a> {
     commands: &'a [DrawCommand],
     damage: &'a [RectI32],
     content_hash: u64,
+    limits: ValidationLimits,
 }
 
 impl<'a> ValidatedStream<'a> {
@@ -295,6 +324,30 @@ impl<'a> ValidatedStream<'a> {
     #[must_use]
     pub const fn content_hash(&self) -> u64 {
         self.content_hash
+    }
+
+    /// Effective [`ValidationLimits`] under which this stream was validated,
+    /// allowing back ends to verify compatibility before replay.
+    #[inline]
+    #[must_use]
+    pub const fn limits(&self) -> ValidationLimits {
+        self.limits
+    }
+
+    /// Test-only constructor used to exercise back-end defense-in-depth directly.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn from_raw_for_test(
+        commands: &'a [DrawCommand],
+        damage: &'a [RectI32],
+        limits: ValidationLimits,
+    ) -> Self {
+        Self {
+            commands,
+            damage,
+            content_hash: FNV_OFFSET_BASIS,
+            limits,
+        }
     }
 
     /// Exact covered damage pixel count across [`Self::damage`].
@@ -639,22 +692,26 @@ impl CommandStream for RetainedCommandStream {
     }
 
     fn validate(&self, limits: &ValidationLimits) -> Result<ValidatedStream<'_>, Self::Error> {
+        let effective_limits = limits.clamped();
         let cmds = self.commands.as_slice();
         let dmg = self.damage.as_slice();
-        if cmds.len() > limits.max_commands {
+        if cmds.len() > effective_limits.max_commands {
             return Err(ValidationError::TooManyCommands {
                 count: cmds.len(),
-                max: limits.max_commands,
+                max: effective_limits.max_commands,
             });
         }
-        if dmg.len() > limits.max_damage_rects {
+        if dmg.len() > effective_limits.max_damage_rects {
             return Err(ValidationError::TooManyDamageRects {
                 count: dmg.len(),
-                max: limits.max_damage_rects,
+                max: effective_limits.max_damage_rects,
             });
         }
 
-        let canvas = RectI32::from_size(limits.canvas_width, limits.canvas_height);
+        let canvas = RectI32::from_size(
+            effective_limits.canvas_width,
+            effective_limits.canvas_height,
+        );
         for (idx, &rect) in dmg.iter().enumerate() {
             if !rect.is_valid() || !canvas.contains_rect(rect) {
                 return Err(ValidationError::InvalidDamageRect { index: idx, rect });
@@ -680,10 +737,10 @@ impl CommandStream for RetainedCommandStream {
                         });
                     }
                     clip_depth += 1;
-                    if clip_depth > limits.max_clip_depth {
+                    if clip_depth > effective_limits.max_clip_depth {
                         return Err(ValidationError::ClipStackOverflow {
                             command_index: idx,
-                            max_depth: limits.max_clip_depth,
+                            max_depth: effective_limits.max_clip_depth,
                         });
                     }
                 }
@@ -748,6 +805,7 @@ impl CommandStream for RetainedCommandStream {
             commands: cmds,
             damage: dmg,
             content_hash: self.hash,
+            limits: effective_limits,
         })
     }
 }
@@ -998,6 +1056,48 @@ mod tests {
             validated
                 .validate_glyph_runs(&[good_run], text, &atlas, atlas_pixels.as_slice())
                 .is_ok()
+        );
+    }
+
+    #[test]
+    fn validation_enforces_hard_max_clip_depth_cap_and_records_limits() {
+        let mut limits = ValidationLimits::for_canvas(64, 64, 0, 0);
+        limits.max_clip_depth = MAX_CLIP_DEPTH + 16;
+
+        // 32 nested clips succeed and record the hard-capped max_clip_depth.
+        let mut s = RetainedCommandStream::new();
+        s.set_full_damage(RectI32::from_size(64, 64));
+        for _ in 0..MAX_CLIP_DEPTH {
+            s.record(DrawCommand::PushClip {
+                rect: RectI32::new(0, 0, 32, 32),
+            });
+        }
+        for _ in 0..MAX_CLIP_DEPTH {
+            s.record(DrawCommand::PopClip);
+        }
+        let validated = s.validate(&limits).expect("depth == MAX_CLIP_DEPTH valid");
+        assert_eq!(validated.limits().max_clip_depth, MAX_CLIP_DEPTH);
+
+        // 33 nested clips (with an empty inner clip) must fail even when limits.max_clip_depth > 32.
+        s.clear();
+        s.set_full_damage(RectI32::from_size(64, 64));
+        for i in 0..=MAX_CLIP_DEPTH {
+            let rect = if i == MAX_CLIP_DEPTH - 1 {
+                RectI32::EMPTY
+            } else {
+                RectI32::new(0, 0, 32, 32)
+            };
+            s.record(DrawCommand::PushClip { rect });
+        }
+        for _ in 0..=MAX_CLIP_DEPTH {
+            s.record(DrawCommand::PopClip);
+        }
+        assert_eq!(
+            s.validate(&limits).unwrap_err(),
+            ValidationError::ClipStackOverflow {
+                command_index: MAX_CLIP_DEPTH,
+                max_depth: MAX_CLIP_DEPTH,
+            }
         );
     }
 }

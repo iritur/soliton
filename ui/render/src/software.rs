@@ -6,13 +6,15 @@
 //! [`crate::scratch::FrameScratch`] buffers so warmed frames perform zero tracked
 //! scratch allocations.
 
-use crate::command::{CommandBackend, DrawCommand, ReplayReport, ValidatedStream, ValidationError};
+use crate::command::{
+    CommandBackend, DrawCommand, MAX_CLIP_DEPTH, ReplayReport, ValidatedStream, ValidationError,
+};
 use crate::font::GlyphAtlas;
 use crate::geometry::{PremulRgba8, RectI32};
 use crate::scratch::GlyphRun;
 
-/// Maximum clip stack depth supported without heap allocation.
-const MAX_STACK_CLIPS: usize = 33;
+/// Maximum clip stack entries supported without heap allocation (base damage clip + `MAX_CLIP_DEPTH`).
+const MAX_STACK_CLIPS: usize = MAX_CLIP_DEPTH + 1;
 
 /// Pre-decoded premultiplied RGBA8 raster image kept off the frame path
 /// (`docs/plan/19-ui-library.md` §3.2).
@@ -172,6 +174,13 @@ impl<'a> SoftwareBackend<'a> {
             fb,
             resources,
         }
+    }
+
+    /// Returns `true` iff `stream`'s validated limits are compatible with this back end.
+    #[inline]
+    #[must_use]
+    pub const fn supports_stream(&self, stream: &ValidatedStream<'_>) -> bool {
+        stream.limits().max_clip_depth < MAX_STACK_CLIPS
     }
 
     #[inline]
@@ -498,6 +507,14 @@ impl<'a> SoftwareBackend<'a> {
 
 impl CommandBackend for SoftwareBackend<'_> {
     fn replay_validated(&mut self, stream: &ValidatedStream<'_>) -> ReplayReport {
+        if !self.supports_stream(stream) {
+            return ReplayReport {
+                commands_executed: 0,
+                commands_culled: stream.commands().len(),
+                damage_rects_processed: 0,
+            };
+        }
+
         let canvas = RectI32::from_size(self.width, self.height);
         let mut executed = 0usize;
         let mut culled = 0usize;
@@ -512,19 +529,28 @@ impl CommandBackend for SoftwareBackend<'_> {
             let mut clip_stack = [None::<RectI32>; MAX_STACK_CLIPS];
             clip_stack[0] = Some(base_clip);
             let mut clip_depth = 1usize;
+            let mut overflow_depth = 0usize;
 
             for &cmd in stream.commands() {
-                let active_clip = clip_stack[clip_depth - 1];
+                let active_clip = if overflow_depth > 0 {
+                    None
+                } else {
+                    clip_stack[clip_depth - 1]
+                };
                 match cmd {
                     DrawCommand::PushClip { rect } => {
-                        let next = active_clip.and_then(|c| c.intersect(rect));
-                        if clip_depth < MAX_STACK_CLIPS {
+                        if overflow_depth > 0 || clip_depth >= MAX_STACK_CLIPS {
+                            overflow_depth = overflow_depth.saturating_add(1);
+                        } else {
+                            let next = active_clip.and_then(|c| c.intersect(rect));
                             clip_stack[clip_depth] = next;
                             clip_depth += 1;
                         }
                     }
                     DrawCommand::PopClip => {
-                        if clip_depth > 1 {
+                        if overflow_depth > 0 {
+                            overflow_depth -= 1;
+                        } else if clip_depth > 1 {
                             clip_depth -= 1;
                         }
                     }
@@ -1144,5 +1170,109 @@ mod tests {
         let rep = backend.replay_validated(&validated);
         assert_eq!(rep.commands_executed, 0);
         assert_eq!(rep.commands_culled, 1);
+    }
+
+    #[test]
+    fn clip_overflow_beyond_max_depth_with_empty_inner_clip_never_escapes() {
+        let width = 32u32;
+        let height = 32u32;
+        let bounds = RectI32::from_size(width, height);
+        let atlas = GlyphAtlas::new();
+        let images = ImageStore::empty();
+        let res = RasterResources {
+            glyph_runs: &[],
+            text_buffer: &[],
+            atlas: &atlas,
+            atlas_pixels: &[],
+            images: &images,
+        };
+
+        // Build >32 nested clips: clips 1..=31 restrict to (0, 0, 16, 16), clip 32 is empty,
+        // then clips 33 and 34 overflow the fixed stack. Draws inside the overflow AND after
+        // popping 34 & 33 (still inside empty clip 32!) must remain completely culled; only
+        // a draw after popping empty clip 32 (back inside clip 31) may paint inside (0..16).
+        let mut cmds = Vec::new();
+        for _ in 0..(MAX_CLIP_DEPTH - 1) {
+            cmds.push(DrawCommand::PushClip {
+                rect: RectI32::new(0, 0, 16, 16),
+            });
+        }
+        // Clip #32: empty inner clip (disjoint from (0, 0, 16, 16)).
+        cmds.push(DrawCommand::PushClip {
+            rect: RectI32::new(20, 20, 8, 8),
+        });
+        // Clips #33 and #34: exceed MAX_CLIP_DEPTH.
+        cmds.push(DrawCommand::PushClip {
+            rect: RectI32::new(0, 0, 16, 16),
+        });
+        cmds.push(DrawCommand::PushClip {
+            rect: RectI32::new(0, 0, 16, 16),
+        });
+        // Draw while overflowed (must be culled).
+        cmds.push(DrawCommand::FillRect {
+            rect: bounds,
+            color: PremulRgba8::opaque(255, 0, 0),
+        });
+        // Pop overflow clips #34 and #33: still inside empty clip #32!
+        cmds.push(DrawCommand::PopClip);
+        cmds.push(DrawCommand::PopClip);
+        // Draw while still inside empty clip #32 (old bug prematurely popped #32 and painted!).
+        cmds.push(DrawCommand::FillRect {
+            rect: bounds,
+            color: PremulRgba8::opaque(255, 0, 0),
+        });
+        // Pop empty clip #32 -> back inside clip #31 (0, 0, 16, 16).
+        cmds.push(DrawCommand::PopClip);
+        // Draw inside clip #31 (must paint (4, 4) green, and NOT escape to (24, 24)).
+        cmds.push(DrawCommand::FillRect {
+            rect: bounds,
+            color: PremulRgba8::opaque(0, 200, 0),
+        });
+        for _ in 0..(MAX_CLIP_DEPTH - 1) {
+            cmds.push(DrawCommand::PopClip);
+        }
+
+        // 1. RetainedCommandStream::validate rejects >32 clips even with max_clip_depth = 64.
+        let mut stream = RetainedCommandStream::new();
+        stream.set_full_damage(bounds);
+        for &cmd in &cmds {
+            stream.record(cmd);
+        }
+        let mut high_limits = ValidationLimits::for_canvas(width, height, 0, 0);
+        high_limits.max_clip_depth = 64;
+        assert_eq!(
+            stream.validate(&high_limits).unwrap_err(),
+            ValidationError::ClipStackOverflow {
+                command_index: MAX_CLIP_DEPTH,
+                max_depth: MAX_CLIP_DEPTH,
+            }
+        );
+
+        // 2. Incompatible ValidatedStream (limits.max_clip_depth > MAX_CLIP_DEPTH) fails closed.
+        let dmg = [bounds];
+        let mut fb_incompat = vec![0u8; (width * height * 4) as usize];
+        let incompat = ValidatedStream::from_raw_for_test(&cmds, &dmg, high_limits);
+        let mut backend_incompat = SoftwareBackend::new(width, height, &mut fb_incompat, res);
+        assert!(!backend_incompat.supports_stream(&incompat));
+        let rep_incompat = backend_incompat.replay_validated(&incompat);
+        assert_eq!(rep_incompat.commands_executed, 0);
+        assert!(fb_incompat.iter().all(|&b| b == 0));
+
+        // 3. Defense-in-depth overflow_depth tracking inside SoftwareBackend prevents clip escape.
+        let mut fb = vec![0u8; (width * height * 4) as usize];
+        let compat_limits = ValidationLimits::for_canvas(width, height, 0, 0);
+        let raw_overflow = ValidatedStream::from_raw_for_test(&cmds, &dmg, compat_limits);
+        let mut backend = SoftwareBackend::new(width, height, &mut fb, res);
+        let rep = backend.replay_validated(&raw_overflow);
+        // Only the single FillRect after popping empty clip #32 executes; the two red FillRects are culled.
+        assert_eq!(rep.commands_executed, 1);
+        assert_eq!(rep.commands_culled, 2);
+
+        let px = |x: usize, y: usize| -> [u8; 4] {
+            let off = (y * (width as usize) + x) * 4;
+            [fb[off], fb[off + 1], fb[off + 2], fb[off + 3]]
+        };
+        assert_eq!(px(4, 4), [0, 200, 0, 255]);
+        assert_eq!(px(24, 24), [0, 0, 0, 0]);
     }
 }

@@ -20,8 +20,8 @@ pub mod software;
 pub mod workloads;
 
 pub use command::{
-    CommandBackend, CommandStream, DrawCommand, ReplayReport, RetainedCommandStream,
-    ValidatedStream, ValidationError, ValidationLimits,
+    CommandBackend, CommandStream, DrawCommand, MAX_CLIP_DEPTH, ReplayReport,
+    RetainedCommandStream, ValidatedStream, ValidationError, ValidationLimits,
 };
 pub use font::{ASCII_FIRST, ASCII_LAST, FONT_8X8, GLYPH_COUNT, GlyphAtlas, shape_line_run};
 pub use geometry::{
