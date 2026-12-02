@@ -53,20 +53,27 @@ pub struct MicroConfig {
 }
 
 impl MicroConfig {
+    /// Derive the file-copy sample count from the primary micro-benchmark sample count
+    /// so default runs and explicit `--samples N` replays execute identical sample counts.
+    pub fn file_copy_samples_for(samples: usize) -> usize {
+        (samples / 4).clamp(4, 25)
+    }
+
     /// Production baseline configuration for host Linux measurement.
     pub fn host_default(scratch_dir: PathBuf, cross_process_ipc: bool) -> Self {
+        let samples = 100;
         Self {
-            samples: 100,
+            samples,
             syscall_batch: 512,
             ctx_round_trips_per_sample: 32,
             // 256 x 4 KiB = 1 MiB per sample (< 2 MiB PMD THP size) so each
             // allocation faults genuine 4 KiB pages even when THP=always is active.
             pages_per_sample: MAX_NON_THP_CHUNK_PAGES,
             file_copy_bytes: 4 * 1024 * 1024,
-            file_copy_samples: 20,
+            file_copy_samples: Self::file_copy_samples_for(samples),
             scratch_dir,
             cross_process_ipc,
-            reproduce: format_micro_reproduce("linux-default", 100, None, 1, None),
+            reproduce: format_micro_reproduce("linux-default", samples, None, 1, None),
         }
     }
 
@@ -822,5 +829,16 @@ ShmemPmdMapped:        0 kB
 ";
         assert_eq!(parse_smaps_anon_huge_kib(sample), Some(129_024));
         assert_eq!(parse_smaps_anon_huge_kib("Rss: 100 kB\n"), None);
+    }
+
+    #[test]
+    fn host_default_file_copy_samples_matches_replay_formula() {
+        let cfg = MicroConfig::host_default(std::env::temp_dir(), true);
+        assert_eq!(cfg.samples, 100);
+        assert_eq!(
+            cfg.file_copy_samples,
+            MicroConfig::file_copy_samples_for(cfg.samples)
+        );
+        assert_eq!(cfg.file_copy_samples, 25);
     }
 }

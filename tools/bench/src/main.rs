@@ -91,7 +91,7 @@ fn cmd_run_micro(args: &[String]) -> Result<(), String> {
     let mut cfg = MicroConfig::host_default(scratch_dir, true);
     if let Some(n) = samples {
         cfg.samples = n.max(1);
-        cfg.file_copy_samples = (n / 4).clamp(4, 25);
+        cfg.file_copy_samples = MicroConfig::file_copy_samples_for(cfg.samples);
     }
 
     let io_mode = match profile {

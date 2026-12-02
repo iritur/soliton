@@ -9,8 +9,9 @@ Implements M0.2 (`docs/plan/21-roadmap.md`, ADR-019, ADR-022, ADR-024, ADR-025):
     metadata (applied non-root parity knobs + read-only kernel sysctl snapshot), and
     prints the `docs/plan/16-principles-and-requirements.md` §5 baseline table.
   - `--count-gate`
-    Runs deterministic instruction-count gating via `valgrind --tool=callgrind` on
-    `soliton-bench det-workload` plus pure-Rust op/allocation count assertions.
+    Runs deterministic instruction-count gating via `valgrind --tool=callgrind` and
+    heap-allocation gating via `valgrind --tool=dhat` on `soliton-bench det-workload`,
+    plus pure-Rust deterministic op/byte count assertions.
   - `--compare <base.toml> <cand.toml>`
     Computes ratio-to-Linux (P14) and refuses cross-machine `wall_time` comparisons
     while permitting cross-machine deterministic `count` comparisons (ADR-019).

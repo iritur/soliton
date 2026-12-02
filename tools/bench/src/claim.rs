@@ -395,6 +395,15 @@ fn format_float(v: f64) -> String {
     }
 }
 
+fn format_json_ratio(v: f64) -> String {
+    // Non-finite ratios (e.g. `f64::INFINITY` when baseline == 0.0 and candidate > 0.0)
+    // cannot be represented as JSON numbers and must never silently collapse to `0.0`.
+    if !v.is_finite() {
+        return "null".to_string();
+    }
+    format_float(v)
+}
+
 impl ClaimSuite {
     /// Validate structural claim invariants before recording or comparing.
     pub fn validate(&self) -> Result<(), String> {
@@ -611,27 +620,29 @@ impl ClaimSuite {
             let key = parse_toml_key(raw_key)
                 .map_err(|e| format!("line {lineno}: invalid key `{raw_key}`: {e}"))?;
             let val = raw_val.trim().to_string();
-            match sec {
-                Section::Root => {
-                    root.insert(key, val);
-                }
-                Section::Machine => {
-                    machine.insert(key, val);
-                }
-                Section::Tuning => {
-                    tuning.insert(key, val);
-                }
+            let (target, table_name, value) = match sec {
+                Section::Root => (&mut root, "root", val),
+                Section::Machine => (&mut machine, "[machine]", val),
+                Section::Tuning => (&mut tuning, "[tuning]", val),
                 Section::ExtraSysctls => {
                     let parsed = parse_toml_str(&val)
                         .map_err(|e| format!("line {lineno}: invalid string for `{key}`: {e}"))?;
-                    extra_sysctls.insert(key, parsed);
+                    (&mut extra_sysctls, "[tuning.extra_sysctls]", parsed)
                 }
-                Section::Claim => {
-                    if let Some(last) = raw_claims.last_mut() {
-                        last.insert(key, val);
-                    }
-                }
+                Section::Claim => (
+                    raw_claims
+                        .last_mut()
+                        .ok_or_else(|| format!("line {lineno}: claim key outside `[[claims]]`"))?,
+                    "[[claims]]",
+                    val,
+                ),
+            };
+            if target.contains_key(&key) {
+                return Err(format!(
+                    "line {lineno}: duplicate key `{key}` in {table_name}"
+                ));
             }
+            target.insert(key, value);
         }
 
         let req_str =
@@ -841,16 +852,16 @@ pub fn compare_rows_to_json(rows: &[CompareRow]) -> String {
             escape_quoted(&r.unit),
             format_float(r.base_p50),
             format_float(r.cand_p50),
-            format_float(r.ratio_p50),
+            format_json_ratio(r.ratio_p50),
             format_float(r.base_p95),
             format_float(r.cand_p95),
-            format_float(r.ratio_p95),
+            format_json_ratio(r.ratio_p95),
             format_float(r.base_p99),
             format_float(r.cand_p99),
-            format_float(r.ratio_p99),
+            format_json_ratio(r.ratio_p99),
             format_float(r.base_mean),
             format_float(r.cand_mean),
-            format_float(r.ratio_mean),
+            format_json_ratio(r.ratio_mean),
         ));
         if i + 1 < rows.len() {
             out.push(',');
@@ -1124,5 +1135,87 @@ mod tests {
             err,
             CompareError::DirectionMismatch { ref claim_id, .. } if claim_id == "null_syscall"
         ));
+    }
+
+    #[test]
+    fn compare_rows_to_json_serializes_non_finite_ratios_as_null() {
+        let base = sample_suite(sample_machine("host-a", "Intel i7-5500U"), 200.0, 0.0);
+        let cand = sample_suite(sample_machine("host-a", "Intel i7-5500U"), 150.0, 42.0);
+        let rows = compare_suites(&base, &cand).expect("same-machine comparison succeeds");
+        assert_eq!(rows.len(), 2);
+        assert!((rows[0].ratio_p50 - 0.75).abs() < 1e-9);
+        assert!(rows[1].ratio_p50.is_infinite());
+        assert!(rows[1].ratio_p95.is_infinite());
+        assert!(rows[1].ratio_p99.is_infinite());
+        assert!(rows[1].ratio_mean.is_infinite());
+
+        let json = compare_rows_to_json(&rows);
+        assert!(json.contains("\"ratio_p50\": 0.75"), "json was:\n{json}");
+        assert!(json.contains("\"ratio_p50\": null"), "json was:\n{json}");
+        assert!(json.contains("\"ratio_p95\": null"), "json was:\n{json}");
+        assert!(json.contains("\"ratio_p99\": null"), "json was:\n{json}");
+        assert!(json.contains("\"ratio_mean\": null"), "json was:\n{json}");
+        assert!(!json.contains("\"ratio_p50\": 0.0"), "json was:\n{json}");
+        assert!(!json.contains("\"ratio_p95\": 0.0"), "json was:\n{json}");
+        assert!(!json.contains("\"ratio_p99\": 0.0"), "json was:\n{json}");
+        assert!(!json.contains("\"ratio_mean\": 0.0"), "json was:\n{json}");
+    }
+
+    #[test]
+    fn from_toml_rejects_duplicate_keys_in_same_table() {
+        let suite = sample_suite(sample_machine("host-a", "Intel i7-5500U"), 200.0, 500_000.0);
+        let valid = suite.to_toml();
+
+        let cases = [
+            (
+                "root",
+                valid.replacen(
+                    "schema_version = 1\n",
+                    "schema_version = 1\nschema_version = 1\n",
+                    1,
+                ),
+            ),
+            (
+                "[machine]",
+                valid.replacen(
+                    "hostname = \"host-a\"\n",
+                    "hostname = \"host-a\"\nhostname = \"host-b\"\n",
+                    1,
+                ),
+            ),
+            (
+                "[tuning]",
+                valid.replacen(
+                    "io_mode = \"buffered\"\n",
+                    "io_mode = \"buffered\"\nio_mode = \"direct\"\n",
+                    1,
+                ),
+            ),
+            (
+                "[tuning.extra_sysctls]",
+                valid.replacen(
+                    "\"kernel.randomize_va_space\" = \"2\"\n",
+                    "\"kernel.randomize_va_space\" = \"2\"\n\"kernel.randomize_va_space\" = \"0\"\n",
+                    1,
+                ),
+            ),
+            (
+                "[[claims]]",
+                valid.replacen(
+                    "p50 = 200.0\n",
+                    "p50 = 200.0\np50 = 100.0\n",
+                    1,
+                ),
+            ),
+        ];
+
+        for (table, bad_toml) in cases {
+            let err = ClaimSuite::from_toml(&bad_toml)
+                .expect_err(&format!("duplicate key in {table} MUST be rejected"));
+            assert!(
+                err.contains("duplicate key") && err.contains(table),
+                "unexpected error for {table}: {err}"
+            );
+        }
     }
 }
