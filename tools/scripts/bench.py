@@ -46,6 +46,10 @@ REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 DEFAULT_OUT_DIR = REPO_ROOT / "tools" / "bench" / "baselines"
 BENCH_BIN_REL = Path("target") / "release" / "soliton-bench"
 CLAIM_SCHEMA_VERSION = 1
+VALID_PROFILES = frozenset({"linux-default", "linux-feature-matched", "soliton"})
+VALID_METRIC_KINDS = frozenset({"wall_time", "count"})
+VALID_DIRECTIONS = frozenset({"lower", "higher"})
+VALID_STATUSES = frozenset({"ok", "not_run"})
 
 # Deterministic count-gate bounds for `soliton-bench det-workload --iters 4096`.
 # Instruction count (~1.003M Ir via callgrind) and real heap allocations (~260
@@ -302,67 +306,176 @@ def suite_to_toml(suite: ClaimSuite) -> str:
     return "\n".join(lines) + "\n"
 
 
+def validate_suite(suite: ClaimSuite) -> None:
+    """Validate claim suite schema, closed enums, finite floats, and unique claim IDs."""
+    if suite.schema_version != CLAIM_SCHEMA_VERSION:
+        raise ValueError(
+            f"unsupported schema_version {suite.schema_version} (expected {CLAIM_SCHEMA_VERSION})"
+        )
+    if suite.profile not in VALID_PROFILES:
+        raise ValueError(
+            f"unknown baseline profile `{suite.profile}` (expected {'|'.join(sorted(VALID_PROFILES))})"
+        )
+    if not suite.machine.cpu_model.strip() or suite.machine.logical_cores < 1:
+        raise ValueError("machine identity must include non-empty cpu_model and logical_cores >= 1")
+    if not suite.reproduce.strip():
+        raise ValueError("claim suite missing top-level reproduce command (ADR-019)")
+
+    seen_ids: set[str] = set()
+    for claim in suite.claims:
+        if not claim.id.strip() or not claim.workload.strip():
+            raise ValueError("claim entry missing non-empty id or workload")
+        if claim.id in seen_ids:
+            raise ValueError(f"duplicate claim id `{claim.id}` in claim suite")
+        seen_ids.add(claim.id)
+        if claim.metric_kind not in VALID_METRIC_KINDS:
+            raise ValueError(
+                f"unknown metric_kind `{claim.metric_kind}` for `{claim.id}` "
+                f"(expected {'|'.join(sorted(VALID_METRIC_KINDS))})"
+            )
+        if claim.direction not in VALID_DIRECTIONS:
+            raise ValueError(
+                f"unknown direction `{claim.direction}` for `{claim.id}` "
+                f"(expected {'|'.join(sorted(VALID_DIRECTIONS))})"
+            )
+        if claim.status not in VALID_STATUSES:
+            raise ValueError(
+                f"unknown status `{claim.status}` for `{claim.id}` "
+                f"(expected {'|'.join(sorted(VALID_STATUSES))})"
+            )
+        if not claim.reproduce.strip():
+            raise ValueError(f"claim `{claim.id}` missing reproduce command (ADR-019)")
+        dist = claim.distribution
+        if dist.samples < 0:
+            raise ValueError(f"claim `{claim.id}` has negative samples={dist.samples}")
+        for field_name, val in (
+            ("min", dist.min),
+            ("p50", dist.p50),
+            ("p95", dist.p95),
+            ("p99", dist.p99),
+            ("max", dist.max),
+            ("mean", dist.mean),
+        ):
+            if not math.isfinite(val):
+                raise ValueError(f"claim `{claim.id}` has non-finite `{field_name}`={val!r}")
+        if claim.status == "ok" and dist.samples == 0:
+            raise ValueError(
+                f"claim `{claim.id}` marked ok but has samples = 0 (ADR-019 requires distribution)"
+            )
+        if claim.status == "not_run" and not claim.reason.strip():
+            raise ValueError(f"claim `{claim.id}` marked not_run without an explicit reason")
+
+
+def _req_str(mapping: dict[str, Any], key: str, ctx: str) -> str:
+    if key not in mapping:
+        raise ValueError(f"missing `{key}` in {ctx}")
+    val = mapping[key]
+    if not isinstance(val, str):
+        raise ValueError(f"expected string for `{key}` in {ctx}, got {type(val).__name__}")
+    return val
+
+
+def _req_int(mapping: dict[str, Any], key: str, ctx: str) -> int:
+    if key not in mapping:
+        raise ValueError(f"missing `{key}` in {ctx}")
+    val = mapping[key]
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ValueError(f"expected integer for `{key}` in {ctx}, got {type(val).__name__}")
+    return val
+
+
+def _req_float(mapping: dict[str, Any], key: str, ctx: str) -> float:
+    if key not in mapping:
+        raise ValueError(f"missing `{key}` in {ctx}")
+    val = mapping[key]
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"expected number for `{key}` in {ctx}, got {type(val).__name__}")
+    fval = float(val)
+    if not math.isfinite(fval):
+        raise ValueError(f"non-finite float `{key}`={val!r} in {ctx}")
+    return fval
+
+
 def suite_from_toml(text: str) -> ClaimSuite:
-    """Parse canonical claim TOML via stdlib `tomllib`."""
+    """Parse and strictly validate canonical claim TOML via stdlib `tomllib`."""
     raw = tomllib.loads(text)
-    m = raw["machine"]
-    t = raw["tuning"]
+    m = raw.get("machine")
+    t = raw.get("tuning")
+    if not isinstance(m, dict):
+        raise ValueError("missing or invalid `[machine]` table")
+    if not isinstance(t, dict):
+        raise ValueError("missing or invalid `[tuning]` table")
     machine = MachineIdentity(
-        hostname=str(m["hostname"]),
-        cpu_model=str(m["cpu_model"]),
-        logical_cores=int(m["logical_cores"]),
-        physical_cores=int(m["physical_cores"]),
-        ram_mib=int(m["ram_mib"]),
-        kernel=str(m["kernel"]),
-        os=str(m["os"]),
-        arch=str(m["arch"]),
+        hostname=_req_str(m, "hostname", "[machine]"),
+        cpu_model=_req_str(m, "cpu_model", "[machine]"),
+        logical_cores=_req_int(m, "logical_cores", "[machine]"),
+        physical_cores=_req_int(m, "physical_cores", "[machine]"),
+        ram_mib=_req_int(m, "ram_mib", "[machine]"),
+        kernel=_req_str(m, "kernel", "[machine]"),
+        os=_req_str(m, "os", "[machine]"),
+        arch=_req_str(m, "arch", "[machine]"),
     )
     extra_raw = t.get("extra_sysctls", {})
+    if not isinstance(extra_raw, dict):
+        raise ValueError("invalid `[tuning.extra_sysctls]` table")
+    extra_sysctls: dict[str, str] = {}
+    for k, v in extra_raw.items():
+        if not isinstance(v, str):
+            raise ValueError(f"expected string for extra_sysctls[{k!r}]")
+        extra_sysctls[str(k)] = v
     tuning = TuningMetadata(
-        cpu_affinity=str(t["cpu_affinity"]),
-        process_priority=str(t["process_priority"]),
-        io_mode=str(t["io_mode"]),
-        net_mode=str(t["net_mode"]),
-        perf_event_paranoid=str(t["perf_event_paranoid"]),
-        cpu_governor=str(t["cpu_governor"]),
-        mitigations=str(t["mitigations"]),
-        transparent_hugepage=str(t["transparent_hugepage"]),
-        extra_sysctls={str(k): str(v) for k, v in extra_raw.items()},
+        cpu_affinity=_req_str(t, "cpu_affinity", "[tuning]"),
+        process_priority=_req_str(t, "process_priority", "[tuning]"),
+        io_mode=_req_str(t, "io_mode", "[tuning]"),
+        net_mode=_req_str(t, "net_mode", "[tuning]"),
+        perf_event_paranoid=_req_str(t, "perf_event_paranoid", "[tuning]"),
+        cpu_governor=_req_str(t, "cpu_governor", "[tuning]"),
+        mitigations=_req_str(t, "mitigations", "[tuning]"),
+        transparent_hugepage=_req_str(t, "transparent_hugepage", "[tuning]"),
+        extra_sysctls=extra_sysctls,
     )
+    raw_claims = raw.get("claims", [])
+    if not isinstance(raw_claims, list):
+        raise ValueError("invalid `[[claims]]` array")
     claims: list[ClaimEntry] = []
-    for rc in raw.get("claims", []):
+    for idx, rc in enumerate(raw_claims):
+        ctx = f"[[claims]][{idx}]"
+        if not isinstance(rc, dict):
+            raise ValueError(f"{ctx} must be a table")
         claims.append(
             ClaimEntry(
-                id=str(rc["id"]),
-                workload=str(rc["workload"]),
-                budget_ref=str(rc["budget_ref"]),
-                metric_kind=str(rc["metric_kind"]),
-                direction=str(rc["direction"]),
-                status=str(rc["status"]),
-                reason=str(rc["reason"]),
-                reproduce=str(rc["reproduce"]),
+                id=_req_str(rc, "id", ctx),
+                workload=_req_str(rc, "workload", ctx),
+                budget_ref=_req_str(rc, "budget_ref", ctx),
+                metric_kind=_req_str(rc, "metric_kind", ctx),
+                direction=_req_str(rc, "direction", ctx),
+                status=_req_str(rc, "status", ctx),
+                reason=_req_str(rc, "reason", ctx),
+                reproduce=_req_str(rc, "reproduce", ctx),
                 distribution=Distribution(
-                    samples=int(rc["samples"]),
-                    min=float(rc["min"]),
-                    p50=float(rc["p50"]),
-                    p95=float(rc["p95"]),
-                    p99=float(rc["p99"]),
-                    max=float(rc["max"]),
-                    mean=float(rc["mean"]),
-                    unit=str(rc["unit"]),
+                    samples=_req_int(rc, "samples", ctx),
+                    min=_req_float(rc, "min", ctx),
+                    p50=_req_float(rc, "p50", ctx),
+                    p95=_req_float(rc, "p95", ctx),
+                    p99=_req_float(rc, "p99", ctx),
+                    max=_req_float(rc, "max", ctx),
+                    mean=_req_float(rc, "mean", ctx),
+                    unit=_req_str(rc, "unit", ctx),
                 ),
             )
         )
-    return ClaimSuite(
-        schema_version=int(raw["schema_version"]),
-        captured_utc=str(raw["captured_utc"]),
-        git_commit=str(raw["git_commit"]),
-        profile=str(raw["profile"]),
+    suite = ClaimSuite(
+        schema_version=_req_int(raw, "schema_version", "root"),
+        captured_utc=_req_str(raw, "captured_utc", "root"),
+        git_commit=_req_str(raw, "git_commit", "root"),
+        profile=_req_str(raw, "profile", "root"),
         machine=machine,
         tuning=tuning,
-        reproduce=str(raw["reproduce"]),
+        reproduce=_req_str(raw, "reproduce", "root"),
         claims=claims,
     )
+    validate_suite(suite)
+    return suite
 
 
 def _safe_ratio(cand: float, base: float) -> float:
@@ -373,6 +486,8 @@ def _safe_ratio(cand: float, base: float) -> float:
 
 def compare_suites(base: ClaimSuite, cand: ClaimSuite) -> list[CompareRow]:
     """Compare matched `ok` claims across two suites, enforcing ADR-019 machine identity checks."""
+    validate_suite(base)
+    validate_suite(cand)
     cand_by_id = {c.id: c for c in cand.claims}
     rows: list[CompareRow] = []
     for b in base.claims:
@@ -385,9 +500,13 @@ def compare_suites(base: ClaimSuite, cand: ClaimSuite) -> list[CompareRow]:
             raise ValueError(
                 f"metric_kind mismatch for `{b.id}`: baseline={b.metric_kind} vs candidate={c.metric_kind}"
             )
-        # ADR-019: wall-clock comparisons require identical machine identity;
-        # deterministic counts may compare across any host.
-        if b.metric_kind == "wall_time" and base.machine != cand.machine:
+        if b.direction != c.direction:
+            raise ValueError(
+                f"direction mismatch for `{b.id}`: baseline={b.direction} vs candidate={c.direction}"
+            )
+        # ADR-019 (fail-closed): only deterministic `count` claims may compare across
+        # different machines; any other kind (`wall_time`) requires identical machine identity.
+        if b.metric_kind != "count" and base.machine != cand.machine:
             raise CrossMachineWallClockError(
                 f"ADR-019 violation: refused cross-machine wall_time comparison for `{b.id}` "
                 f"(baseline={base.machine.short_id()} vs candidate={cand.machine.short_id()}); "
@@ -1549,19 +1668,110 @@ def run_selftest() -> int:
         dhat_stripped = DET_WORKLOAD_SYMBOL in str(exc)
     assert dhat_stripped, "DHAT output missing run_det_workload symbol MUST fail closed"
 
+    # 10. Schema & enum validation in suite_from_toml and compare_suites (fail-closed ADR-019).
+    invalid_toml_cases = [
+        ("unknown metric_kind", toml_text.replace('metric_kind = "wall_time"', 'metric_kind = "wall_clock"', 1)),
+        ("unknown profile", toml_text.replace('profile = "linux-default"', 'profile = "unknown-profile"', 1)),
+        ("bad schema_version", toml_text.replace("schema_version = 1", "schema_version = 99", 1)),
+        ("unknown direction", toml_text.replace('direction = "lower"', 'direction = "sideways"', 1)),
+        ("unknown status", toml_text.replace('status = "ok"', 'status = "skipped"', 1)),
+        ("ok with samples=0", toml_text.replace("samples = 100", "samples = 0", 1)),
+        ("not_run without reason", toml_text.replace('status = "ok"', 'status = "not_run"', 1)),
+        ("non-finite p50", toml_text.replace("p50 = 400.0", "p50 = nan", 1)),
+        (
+            "duplicate claim id",
+            toml_text.replace('id = "det_instructions"', 'id = "null_syscall"', 1),
+        ),
+    ]
+    for label, bad_toml in invalid_toml_cases:
+        rejected = False
+        try:
+            suite_from_toml(bad_toml)
+        except ValueError:
+            rejected = True
+        assert rejected, f"suite_from_toml MUST reject `{label}`"
+
+    # Programmatic ClaimSuite with bogus metric_kind MUST NOT bypass ADR-019 in compare_suites.
+    bogus_claim = ClaimEntry(
+        id="null_syscall",
+        workload="Linux getpid null syscall",
+        budget_ref="kernel_handle_op",
+        metric_kind="wall_clock",
+        direction="lower",
+        status="ok",
+        reason="",
+        reproduce="python3 -I tools/scripts/bench.py --baseline linux --config default",
+        distribution=host_a.claims[0].distribution,
+    )
+    bogus_a = ClaimSuite(
+        schema_version=host_a.schema_version,
+        captured_utc=host_a.captured_utc,
+        git_commit=host_a.git_commit,
+        profile=host_a.profile,
+        machine=host_a.machine,
+        tuning=host_a.tuning,
+        reproduce=host_a.reproduce,
+        claims=[bogus_claim],
+    )
+    bogus_b = ClaimSuite(
+        schema_version=host_b.schema_version,
+        captured_utc=host_b.captured_utc,
+        git_commit=host_b.git_commit,
+        profile=host_b.profile,
+        machine=host_b.machine,
+        tuning=host_b.tuning,
+        reproduce=host_b.reproduce,
+        claims=[bogus_claim],
+    )
+    bogus_rejected = False
+    try:
+        compare_suites(bogus_a, bogus_b)
+    except ValueError:
+        bogus_rejected = True
+    assert bogus_rejected, "compare_suites MUST reject unknown metric_kind instead of failing open"
+
+    # Direction mismatch between baseline and candidate MUST be rejected.
+    flipped_claim = ClaimEntry(
+        id="null_syscall",
+        workload="Linux getpid null syscall",
+        budget_ref="kernel_handle_op",
+        metric_kind="wall_time",
+        direction="higher",
+        status="ok",
+        reason="",
+        reproduce="python3 -I tools/scripts/bench.py --baseline linux --config default",
+        distribution=host_a.claims[0].distribution,
+    )
+    flipped_cand = ClaimSuite(
+        schema_version=host_a.schema_version,
+        captured_utc=host_a.captured_utc,
+        git_commit=host_a.git_commit,
+        profile=host_a.profile,
+        machine=host_a.machine,
+        tuning=host_a.tuning,
+        reproduce=host_a.reproduce,
+        claims=[flipped_claim],
+    )
+    dir_rejected = False
+    try:
+        compare_suites(host_a, flipped_cand)
+    except ValueError as exc:
+        dir_rejected = "direction mismatch" in str(exc)
+    assert dir_rejected, "compare_suites MUST reject direction mismatches"
+
     print(
         "bench selftest: OK (quantiles + ADR-019 cross-machine wall refusal + "
-        "cross-machine count acceptance + TOML round-trip + parsers + tables)"
+        "cross-machine count acceptance + TOML round-trip + schema validation + parsers + tables)"
     )
     return 0
 
 
 def cmd_compare(base_path: Path, cand_path: Path) -> int:
-    base = suite_from_toml(base_path.read_text(encoding="utf-8"))
-    cand = suite_from_toml(cand_path.read_text(encoding="utf-8"))
     try:
+        base = suite_from_toml(base_path.read_text(encoding="utf-8"))
+        cand = suite_from_toml(cand_path.read_text(encoding="utf-8"))
         rows = compare_suites(base, cand)
-    except (CrossMachineWallClockError, ValueError) as exc:
+    except (CrossMachineWallClockError, ValueError, KeyError, tomllib.TOMLDecodeError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
     print(render_compare_table(base, cand, rows))

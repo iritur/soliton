@@ -11,7 +11,7 @@
 //! - Deterministic `count` claims (`instructions`, `allocations`, `bytes`, `ops`)
 //!   may gate and compare across any host (ADR-019).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use crate::machine::{MachineIdentity, TuningMetadata};
@@ -164,6 +164,15 @@ pub enum CompareError {
         baseline: MetricKind,
         candidate: MetricKind,
     },
+    DirectionMismatch {
+        claim_id: String,
+        baseline: MetricDirection,
+        candidate: MetricDirection,
+    },
+    DuplicateClaimId {
+        side: &'static str,
+        claim_id: String,
+    },
     UnitMismatch {
         claim_id: String,
         baseline: String,
@@ -194,6 +203,19 @@ impl fmt::Display for CompareError {
                 baseline.as_str(),
                 candidate.as_str()
             ),
+            Self::DirectionMismatch {
+                claim_id,
+                baseline,
+                candidate,
+            } => write!(
+                f,
+                "direction mismatch for `{claim_id}`: baseline={} vs candidate={}",
+                baseline.as_str(),
+                candidate.as_str()
+            ),
+            Self::DuplicateClaimId { side, claim_id } => {
+                write!(f, "duplicate claim id `{claim_id}` in {side} suite")
+            }
             Self::UnitMismatch {
                 claim_id,
                 baseline,
@@ -253,9 +275,17 @@ pub fn compare_entry(
         });
     }
 
-    // ADR-019: wall-clock comparisons require identical machine identity;
-    // deterministic counts may gate across any machine.
-    if base_claim.metric_kind == MetricKind::WallTime && base_machine != cand_machine {
+    if base_claim.direction != cand_claim.direction {
+        return Err(CompareError::DirectionMismatch {
+            claim_id: base_claim.id.clone(),
+            baseline: base_claim.direction,
+            candidate: cand_claim.direction,
+        });
+    }
+
+    // ADR-019 (fail-closed): only deterministic `Count` claims may compare across
+    // different machines; wall-clock comparisons require identical machine identity.
+    if base_claim.metric_kind != MetricKind::Count && base_machine != cand_machine {
         return Err(CompareError::CrossMachineWallClock {
             claim_id: base_claim.id.clone(),
             baseline_machine: base_machine.short_id(),
@@ -297,8 +327,24 @@ pub fn compare_suites(
     base: &ClaimSuite,
     cand: &ClaimSuite,
 ) -> Result<Vec<CompareRow>, CompareError> {
-    let cand_by_id: BTreeMap<&str, &ClaimEntry> =
-        cand.claims.iter().map(|c| (c.id.as_str(), c)).collect();
+    let mut base_seen = BTreeSet::new();
+    for b in &base.claims {
+        if !base_seen.insert(b.id.as_str()) {
+            return Err(CompareError::DuplicateClaimId {
+                side: "baseline",
+                claim_id: b.id.clone(),
+            });
+        }
+    }
+    let mut cand_by_id: BTreeMap<&str, &ClaimEntry> = BTreeMap::new();
+    for c in &cand.claims {
+        if cand_by_id.insert(c.id.as_str(), c).is_some() {
+            return Err(CompareError::DuplicateClaimId {
+                side: "candidate",
+                claim_id: c.id.clone(),
+            });
+        }
+    }
     let mut rows = Vec::new();
     for b in &base.claims {
         if b.status != ClaimStatus::Ok {
@@ -364,15 +410,34 @@ impl ClaimSuite {
         if self.reproduce.trim().is_empty() {
             return Err("claim suite missing top-level reproduce command (ADR-019)".into());
         }
+        let mut seen_ids = BTreeSet::new();
         for c in &self.claims {
             if c.id.trim().is_empty() || c.workload.trim().is_empty() {
                 return Err("claim entry missing id or workload".into());
+            }
+            if !seen_ids.insert(c.id.as_str()) {
+                return Err(format!("duplicate claim id `{}` in claim suite", c.id));
             }
             if c.reproduce.trim().is_empty() {
                 return Err(format!(
                     "claim `{}` missing reproduce command (ADR-019)",
                     c.id
                 ));
+            }
+            for (field, val) in [
+                ("min", c.distribution.min),
+                ("p50", c.distribution.p50),
+                ("p95", c.distribution.p95),
+                ("p99", c.distribution.p99),
+                ("max", c.distribution.max),
+                ("mean", c.distribution.mean),
+            ] {
+                if !val.is_finite() {
+                    return Err(format!(
+                        "claim `{}` has non-finite `{field}` value ({val})",
+                        c.id
+                    ));
+                }
             }
             if c.status == ClaimStatus::Ok && c.distribution.samples == 0 {
                 return Err(format!(
@@ -1023,5 +1088,41 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].id, "null_syscall");
         assert!((rows[0].ratio_p50 - 0.75).abs() < 1e-9);
+    }
+
+    #[test]
+    fn rejects_duplicate_claim_ids_and_non_finite_floats() {
+        let mut dup = sample_suite(sample_machine("host-a", "Intel i7-5500U"), 200.0, 500_000.0);
+        let extra = dup.claims[0].clone();
+        dup.claims.push(extra);
+        let err = dup.validate().expect_err("duplicate claim id MUST fail");
+        assert!(err.contains("duplicate claim id"), "unexpected err: {err}");
+
+        let dup_toml = dup.to_toml();
+        assert!(ClaimSuite::from_toml(&dup_toml).is_err());
+
+        let cmp_err = compare_suites(
+            &dup,
+            &sample_suite(sample_machine("host-a", "Intel i7-5500U"), 200.0, 500_000.0),
+        )
+        .expect_err("compare_suites MUST reject duplicate claim ids");
+        assert!(matches!(cmp_err, CompareError::DuplicateClaimId { .. }));
+
+        let mut bad_float =
+            sample_suite(sample_machine("host-a", "Intel i7-5500U"), 200.0, 500_000.0);
+        bad_float.claims[0].distribution.p95 = f64::NAN;
+        assert!(bad_float.validate().is_err());
+    }
+
+    #[test]
+    fn rejects_direction_mismatch_in_compare_suites() {
+        let base = sample_suite(sample_machine("host-a", "Intel i7-5500U"), 200.0, 500_000.0);
+        let mut cand = sample_suite(sample_machine("host-a", "Intel i7-5500U"), 150.0, 500_000.0);
+        cand.claims[0].direction = MetricDirection::HigherIsBetter;
+        let err = compare_suites(&base, &cand).expect_err("direction mismatch MUST fail");
+        assert!(matches!(
+            err,
+            CompareError::DirectionMismatch { ref claim_id, .. } if claim_id == "null_syscall"
+        ));
     }
 }
