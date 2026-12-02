@@ -632,11 +632,51 @@ def _run_soliton_micro(
     return machine, tuning, claims
 
 
+def parse_fio_lat_distribution(payload: dict[str, Any], section: str) -> Distribution | None:
+    """Extract completion latency distribution in `us` from fio JSON.
+
+    Refuses payloads with non-zero `sync.lat_ns.N` because fio reports `--fsync=1`
+    separately from `write.clat_ns`; durable writes must use `--sync=1` (`O_SYNC`)
+    so per-IO sync time is included directly in `write.clat_ns`.
+    """
+    jobs = payload.get("jobs")
+    if not isinstance(jobs, list) or not jobs:
+        raise ValueError("fio JSON missing non-empty `jobs` list")
+    job = jobs[0]
+    sync_lat = job.get("sync", {}).get("lat_ns", {})
+    sync_n = int(sync_lat.get("N", 0)) if isinstance(sync_lat, dict) else 0
+    if sync_n > 0:
+        raise ValueError(
+            f"fio job emitted {sync_n} separate sync.lat_ns samples not included in "
+            f"{section}.clat_ns; use --sync=1 (O_SYNC) for end-to-end durable write latency"
+        )
+    sec = job.get(section)
+    if not isinstance(sec, dict) or "clat_ns" not in sec:
+        raise ValueError(f"fio JSON missing `{section}.clat_ns`")
+    clat = sec["clat_ns"]
+    pct = clat.get("percentile", {})
+    n_ios = int(clat.get("N", 0))
+    if n_ios == 0:
+        return None
+    return Distribution(
+        samples=n_ios,
+        min=float(clat["min"]) / 1000.0,
+        p50=float(pct.get("50.000000", clat["mean"])) / 1000.0,
+        p95=float(pct.get("95.000000", clat["max"])) / 1000.0,
+        p99=float(pct.get("99.000000", clat["max"])) / 1000.0,
+        max=float(clat["max"]) / 1000.0,
+        mean=float(clat["mean"]) / 1000.0,
+        unit="us",
+    )
+
+
 def _probe_fio(profile: str, scratch_dir: Path) -> list[ClaimEntry]:
     """Run optional `fio` 4 KiB random-read and sequential-write probes without root."""
     fio_bin = shutil.which("fio")
     direct = "1" if profile == "linux-feature-matched" else "0"
-    fsync = "1" if profile == "linux-feature-matched" else "0"
+    # Use `--sync=1` (`O_SYNC`) rather than `--fsync=1` so fio's `write.clat_ns`
+    # measures full durable write completion latency instead of dropping fsync().
+    sync = "1" if profile == "linux-feature-matched" else "0"
     repro_base = f"python3 -I tools/scripts/bench.py --baseline linux --config {'feature-matched' if direct == '1' else 'default'}"
 
     if not fio_bin:
@@ -654,7 +694,7 @@ def _probe_fio(profile: str, scratch_dir: Path) -> list[ClaimEntry]:
             ),
             ClaimEntry(
                 id="fio_4k_seqwrite_lat",
-                workload=f"fio 4 KiB sequential write latency (direct={direct}, fsync={fsync})",
+                workload=f"fio 4 KiB sequential write completion latency (direct={direct}, sync={sync})",
                 budget_ref="block_io",
                 metric_kind="wall_time",
                 direction="lower",
@@ -679,10 +719,10 @@ def _probe_fio(profile: str, scratch_dir: Path) -> list[ClaimEntry]:
         ),
         (
             "fio_4k_seqwrite_lat",
-            f"fio 4 KiB sequential write completion latency (direct={direct}, fsync={fsync})",
+            f"fio 4 KiB sequential write completion latency (direct={direct}, sync={sync})",
             "write",
             "write",
-            ["--direct=" + direct, "--fsync=" + fsync],
+            ["--direct=" + direct, "--sync=" + sync],
         ),
     ]
     try:
@@ -729,11 +769,8 @@ def _probe_fio(profile: str, scratch_dir: Path) -> list[ClaimEntry]:
                 )
                 continue
             data = json.loads(proc.stdout)
-            sec = data["jobs"][0][section]
-            clat = sec["clat_ns"]
-            pct = clat.get("percentile", {})
-            n_ios = int(clat.get("N", 0))
-            if n_ios == 0:
+            dist = parse_fio_lat_distribution(data, section)
+            if dist is None:
                 claims.append(
                     ClaimEntry(
                         id=cid,
@@ -748,16 +785,6 @@ def _probe_fio(profile: str, scratch_dir: Path) -> list[ClaimEntry]:
                     )
                 )
                 continue
-            dist = Distribution(
-                samples=n_ios,
-                min=float(clat["min"]) / 1000.0,
-                p50=float(pct.get("50.000000", clat["mean"])) / 1000.0,
-                p95=float(pct.get("95.000000", clat["max"])) / 1000.0,
-                p99=float(pct.get("99.000000", clat["max"])) / 1000.0,
-                max=float(clat["max"]) / 1000.0,
-                mean=float(clat["mean"]) / 1000.0,
-                unit="us",
-            )
             claims.append(
                 ClaimEntry(
                     id=cid,
@@ -1300,6 +1327,56 @@ def run_selftest() -> int:
     assert parse_hyperfine_times_ms({"results": [{"times": [0.005]}]}) == [5.0]
     port = allocate_ephemeral_port()
     assert 1024 <= port <= 65535
+
+    # 8. fio latency parser: accepts O_SYNC (sync.lat_ns.N == 0), rejects uncaptured fsync.
+    fio_ok = parse_fio_lat_distribution(
+        {
+            "jobs": [
+                {
+                    "write": {
+                        "clat_ns": {
+                            "N": 120,
+                            "min": 8_000_000,
+                            "max": 25_000_000,
+                            "mean": 15_000_000.0,
+                            "percentile": {
+                                "50.000000": 14_000_000,
+                                "95.000000": 22_000_000,
+                                "99.000000": 24_000_000,
+                            },
+                        }
+                    },
+                    "sync": {"lat_ns": {"N": 0}},
+                }
+            ]
+        },
+        "write",
+    )
+    assert fio_ok is not None
+    assert fio_ok.samples == 120 and math.isclose(fio_ok.p50, 14_000.0) and fio_ok.unit == "us"
+    assert (
+        parse_fio_lat_distribution(
+            {"jobs": [{"write": {"clat_ns": {"N": 0}}, "sync": {"lat_ns": {"N": 0}}}]},
+            "write",
+        )
+        is None
+    )
+    fio_dropped_sync = False
+    try:
+        parse_fio_lat_distribution(
+            {
+                "jobs": [
+                    {
+                        "write": {"clat_ns": {"N": 218, "min": 70_000, "max": 370_000, "mean": 170_000.0}},
+                        "sync": {"lat_ns": {"N": 218, "min": 3_000_000, "max": 19_000_000, "mean": 9_000_000.0}},
+                    }
+                ]
+            },
+            "write",
+        )
+    except ValueError as exc:
+        fio_dropped_sync = "sync.lat_ns" in str(exc)
+    assert fio_dropped_sync, "fio payload with uncaptured sync.lat_ns MUST be rejected"
 
     print(
         "bench selftest: OK (quantiles + ADR-019 cross-machine wall refusal + "
