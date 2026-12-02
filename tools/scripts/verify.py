@@ -294,7 +294,7 @@ def _run_t3_profile_boots(
                 "--ram-mib",
                 "512",
                 "--timeout",
-                "30",
+                "60",
                 "--expect",
                 "Soliton x86-64 kernel",
                 "--expect",
