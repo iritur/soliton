@@ -78,18 +78,29 @@ fn parse_str(s: &str) -> Result<String, String> {
     if !(s.starts_with('"') && s.ends_with('"') && s.len() >= 2) {
         return Err(format!("expected quoted string, got {s:?}"));
     }
+    // Strict basic-string rules: an unescaped `"` may only appear as the closing
+    // delimiter, and only known escapes are accepted — silent pass-through would
+    // let a malformed catalogue look like a valid one.
+    let interior = &s[1..s.len() - 1];
     let mut out = String::new();
-    let mut chars = s[1..s.len() - 1].chars();
+    let mut chars = interior.chars();
     while let Some(c) = chars.next() {
         if c == '\\' {
             match chars.next() {
                 Some('n') => out.push('\n'),
                 Some('t') => out.push('\t'),
+                Some('r') => out.push('\r'),
+                Some('b') => out.push('\u{8}'),
+                Some('f') => out.push('\u{c}'),
                 Some('"') => out.push('"'),
                 Some('\\') => out.push('\\'),
-                Some(other) => out.push(other),
+                Some(other) => {
+                    return Err(format!("unsupported escape `\\{other}` in string {s:?}"));
+                }
                 None => return Err("dangling escape in string".into()),
             }
+        } else if c == '"' {
+            return Err(format!("unescaped `\"` inside string {s:?}"));
         } else {
             out.push(c);
         }
@@ -186,6 +197,15 @@ pub fn parse(input: &str) -> Result<Doc, String> {
         }
         if line.starts_with('[') && line.ends_with(']') {
             section = line[1..line.len() - 1].trim().to_string();
+            if section.is_empty() {
+                return Err(format!("line {}: empty section name `[]`", lineno + 1));
+            }
+            if section.contains('[') || section.contains(']') {
+                return Err(format!(
+                    "line {}: nested brackets in section name [{section}]",
+                    lineno + 1
+                ));
+            }
             if doc.contains_key(&section) {
                 return Err(format!(
                     "line {}: duplicate section [{section}]",
@@ -247,5 +267,44 @@ pager = true
 
         let dup_key = "[a]\nx = 1\nx = 2\n";
         assert!(parse(dup_key).unwrap_err().contains("duplicate key"));
+    }
+
+    #[test]
+    fn rejects_malformed_sections_and_strings() {
+        // Empty section header must be rejected, not inserted under "".
+        assert!(
+            parse("[]\nx = 1\n")
+                .unwrap_err()
+                .contains("empty section name")
+        );
+
+        // Nested brackets in a section name must be rejected.
+        assert!(
+            parse("[a[b]\nx = 1\n")
+                .unwrap_err()
+                .contains("nested brackets in section name")
+        );
+
+        // Unescaped interior quotes must be rejected, not silently joined.
+        let bad = "[a]\nname = \"x\" junk \"y\"\n";
+        assert!(parse(bad).unwrap_err().contains("unescaped"));
+
+        // Unknown escapes must be rejected instead of passing the letter through.
+        let unknown_esc = "[a]\nname = \"bad\\qescape\"\n";
+        assert!(
+            parse(unknown_esc)
+                .unwrap_err()
+                .contains("unsupported escape")
+        );
+
+        // Dangling escape stays rejected.
+        assert!(parse("[a]\nname = \"oops\\\"\n").is_err());
+    }
+
+    #[test]
+    fn accepts_known_escapes_and_empty_string() {
+        let doc = parse("[a]\nname = \"line\\ntab\\tquote\\\"back\\\\\"\nempty = \"\"\n").unwrap();
+        assert_eq!(doc["a"]["name"].as_str(), Some("line\ntab\tquote\"back\\"));
+        assert_eq!(doc["a"]["empty"].as_str(), Some(""));
     }
 }
