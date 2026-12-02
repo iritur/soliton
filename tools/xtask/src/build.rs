@@ -143,6 +143,13 @@ pub fn make_plan(repo_root: &Path, opts: &BuildOpts) -> Result<BuildPlan, String
 
     let target_dir = std::env::var_os("CARGO_TARGET_DIR")
         .map(PathBuf::from)
+        .map(|p| {
+            if p.is_absolute() {
+                p
+            } else {
+                repo_root.join(p)
+            }
+        })
         .unwrap_or_else(|| repo_root.join("target"));
     let mode_dir = if opts.release { "release" } else { "debug" };
     let artifact_path = target_dir
@@ -175,6 +182,8 @@ pub fn run(repo_root: &Path, args: &[String]) -> Result<(), String> {
     let status = Command::new(&cargo_bin)
         .current_dir(repo_root)
         .env_remove("RUSTFLAGS")
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .env_remove("CARGO_TARGET_X86_64_UNKNOWN_NONE_RUSTFLAGS")
         .args(&plan.cargo_args)
         .status()
         .map_err(|e| format!("spawn cargo build: {e}"))?;
@@ -184,6 +193,12 @@ pub fn run(repo_root: &Path, args: &[String]) -> Result<(), String> {
             plan.profile_name,
             status.code().unwrap_or(-1)
         ));
+    }
+
+    if plan.profile_name == "minimal" {
+        size::check_file(&plan.artifact_path, pins.minimal_kernel_max_bytes)?;
+    } else {
+        size::report_file(&plan.artifact_path, None)?;
     }
 
     if let Some(parent) = plan.out_path.parent()
@@ -198,12 +213,6 @@ pub fn run(repo_root: &Path, args: &[String]) -> Result<(), String> {
             plan.out_path.display()
         )
     })?;
-
-    if plan.profile_name == "minimal" {
-        size::check_file(&plan.out_path, pins.minimal_kernel_max_bytes)?;
-    } else {
-        size::report_file(&plan.out_path, None)?;
-    }
     println!(
         "built: {} (profile={}, mode={}, qemu-exit={})",
         plan.out_path.display(),
