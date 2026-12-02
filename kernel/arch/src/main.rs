@@ -19,7 +19,7 @@ mod kernel_entry {
     use sol_arch::limine::{LIMINE_BASE_REVISION, LIMINE_FRAMEBUFFER_REQUEST, markers_intact};
     #[cfg(feature = "qemu-exit")]
     use sol_arch::serial::PortIo as _;
-    use sol_arch::serial::{COM1_PORT, Uart16550, X86PortIo};
+    use sol_arch::serial::{COM1_PORT, UART_PORT_LEN, Uart16550, X86PortRange};
     use sol_arch::{QEMU_DEBUG_EXIT_FAILURE, QEMU_DEBUG_EXIT_SUCCESS, write_boot_banner};
 
     /// Higher-half kernel entry point invoked directly by Limine 12.11.1
@@ -28,9 +28,14 @@ mod kernel_entry {
     #[unsafe(no_mangle)]
     pub extern "sysv64" fn _start() -> ! {
         // SAFETY: `_start` runs in ring 0 on the bootstrap processor with
-        // exclusive ownership of COM1 (0x3f8) during early single-CPU boot.
-        let port_io = unsafe { X86PortIo::new() };
-        let mut serial = Uart16550::new(COM1_PORT, port_io);
+        // exclusive ownership of COM1 (`0x3f8..=0x3fd`) during early single-CPU
+        // boot; COM1 registers are safe byte-wide serial UART I/O ports.
+        let Some(port_io) = (unsafe { X86PortRange::new(COM1_PORT, UART_PORT_LEN) }) else {
+            exit_or_halt(QEMU_DEBUG_EXIT_FAILURE);
+        };
+        let Some(mut serial) = Uart16550::new(COM1_PORT, port_io) else {
+            exit_or_halt(QEMU_DEBUG_EXIT_FAILURE);
+        };
         serial.init();
 
         if !markers_intact() || !LIMINE_BASE_REVISION.is_supported() {
@@ -87,10 +92,11 @@ mod kernel_entry {
     pub(super) fn exit_or_halt(code: u8) -> ! {
         #[cfg(feature = "qemu-exit")]
         {
-            // SAFETY: Ring-0 early boot with exclusive access to QEMU's
-            // `isa-debug-exit` port `0xf4`.
-            let mut io = unsafe { X86PortIo::new() };
-            io.outb(QEMU_DEBUG_EXIT_PORT, code);
+            // SAFETY: Ring-0 early boot with exclusive ownership of QEMU's
+            // single `isa-debug-exit` port `0xf4` (disjoint from COM1 `0x3f8..=0x3fd`).
+            if let Some(mut io) = unsafe { X86PortRange::new(QEMU_DEBUG_EXIT_PORT, 1) } {
+                io.outb(QEMU_DEBUG_EXIT_PORT, code);
+            }
         }
         let _ = code;
         halt_forever()
@@ -116,11 +122,15 @@ mod kernel_entry {
 fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
     use core::fmt::Write as _;
     use sol_arch::QEMU_DEBUG_EXIT_FAILURE;
-    use sol_arch::serial::{COM1_PORT, Uart16550, X86PortIo};
+    use sol_arch::serial::{COM1_PORT, UART_PORT_LEN, Uart16550, X86PortRange};
 
-    // SAFETY: Ring-0 panic handler; best-effort diagnostic write to COM1.
-    let io = unsafe { X86PortIo::new() };
-    let mut serial = Uart16550::new(COM1_PORT, io);
-    let _ = writeln!(serial, "Soliton kernel panic: {info}");
+    // SAFETY: Ring-0 fatal panic handler on the single bootstrap processor;
+    // execution never resumes `_start`, so claiming COM1 (`0x3f8..=0x3fd`) for
+    // best-effort diagnostics cannot alias a live caller.
+    if let Some(io) = unsafe { X86PortRange::new(COM1_PORT, UART_PORT_LEN) }
+        && let Some(mut serial) = Uart16550::new(COM1_PORT, io)
+    {
+        let _ = writeln!(serial, "Soliton kernel panic: {info}");
+    }
     kernel_entry::exit_or_halt(QEMU_DEBUG_EXIT_FAILURE);
 }
