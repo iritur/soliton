@@ -75,25 +75,40 @@ pub fn inspect_elf64(bytes: &[u8]) -> Result<ElfFootprint, String> {
     })
 }
 
-pub fn check_file(path: &Path, max_bytes: u64) -> Result<(), String> {
+pub fn report_file(path: &Path, max_bytes: Option<u64>) -> Result<ElfFootprint, String> {
     let bytes = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
     let fp = inspect_elf64(&bytes)?;
-    let pct = (fp.mem_bytes as f64 / max_bytes as f64) * 100.0;
-    println!(
-        "size {}: PT_LOAD={} file={} B mem={} B / {} B ({pct:.1}%)",
-        path.display(),
-        fp.load_segments,
-        fp.file_bytes,
-        fp.mem_bytes,
-        max_bytes
-    );
-    if fp.mem_bytes > max_bytes {
-        return Err(format!(
-            "footprint budget exceeded: {} B > {} B (R-EFF-5)",
-            fp.mem_bytes, max_bytes
-        ));
+    match max_bytes {
+        Some(limit) => {
+            let pct = (fp.mem_bytes as f64 / limit as f64) * 100.0;
+            println!(
+                "size {}: PT_LOAD={} file={} B mem={} B / {} B ({pct:.1}%)",
+                path.display(),
+                fp.load_segments,
+                fp.file_bytes,
+                fp.mem_bytes,
+                limit
+            );
+            if fp.mem_bytes > limit {
+                return Err(format!(
+                    "footprint budget exceeded: {} B > {} B (R-EFF-5)",
+                    fp.mem_bytes, limit
+                ));
+            }
+        }
+        None => println!(
+            "size {}: PT_LOAD={} file={} B mem={} B",
+            path.display(),
+            fp.load_segments,
+            fp.file_bytes,
+            fp.mem_bytes
+        ),
     }
-    Ok(())
+    Ok(fp)
+}
+
+pub fn check_file(path: &Path, max_bytes: u64) -> Result<(), String> {
+    report_file(path, Some(max_bytes)).map(|_| ())
 }
 
 pub fn run_selftest() -> Result<(), String> {
