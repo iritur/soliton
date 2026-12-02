@@ -58,14 +58,14 @@ mod kernel_entry {
         // harness watching serial for `M0 ok` sees a completed framebuffer.
         if let Some(fb) = fb_opt
             && let Some(info) = FramebufferInfo::from_limine(fb)
-            && let Some(byte_len) = fb.byte_len()
-            && !fb.address.is_null()
-            && byte_len > 0
+            && let Some((addr, byte_len)) = fb.validated_buffer_bounds()
         {
-            // SAFETY: Limine maps the GOP framebuffer linearly at `fb.address`
-            // for `height * pitch` writable bytes; single-CPU early boot has
-            // exclusive access and drops `pixels` before halting/exiting.
-            let pixels = unsafe { core::slice::from_raw_parts_mut(fb.address, byte_len) };
+            // SAFETY: `validated_buffer_bounds` enforces non-null `addr`,
+            // `0 < byte_len <= isize::MAX`, and non-wrapping `addr + byte_len`;
+            // Limine maps the GOP framebuffer linearly for `height * pitch`
+            // writable bytes, and single-CPU early boot holds exclusive access
+            // and drops `pixels` before halting/exiting.
+            let pixels = unsafe { core::slice::from_raw_parts_mut(addr, byte_len) };
             let scale = if info.width >= 800 && info.height >= 600 {
                 2
             } else {

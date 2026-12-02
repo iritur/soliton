@@ -231,11 +231,29 @@ impl Framebuffer {
         self.memory_model == LIMINE_FRAMEBUFFER_RGB
     }
 
-    /// Computes total byte size (`height * pitch`) with overflow checking.
+    /// Computes total byte size (`height * pitch`) bounded to `isize::MAX` so
+    /// the result satisfies Rust slice and pointer-offset invariants.
     pub fn byte_len(&self) -> Option<usize> {
         let height = usize::try_from(self.height).ok()?;
         let pitch = usize::try_from(self.pitch).ok()?;
-        height.checked_mul(pitch)
+        let len = height.checked_mul(pitch)?;
+        (len <= isize::MAX as usize).then_some(len)
+    }
+
+    /// Validates that the framebuffer base address and byte length satisfy
+    /// Rust slice/pointer-offset preconditions: non-null, non-empty,
+    /// `byte_len <= isize::MAX`, and `address + byte_len` does not wrap the
+    /// address space.
+    pub fn validated_buffer_bounds(&self) -> Option<(*mut u8, usize)> {
+        if self.address.is_null() {
+            return None;
+        }
+        let byte_len = self.byte_len()?;
+        if byte_len == 0 {
+            return None;
+        }
+        self.address.addr().checked_add(byte_len)?;
+        Some((self.address, byte_len))
     }
 }
 
@@ -416,13 +434,12 @@ mod tests {
         assert_eq!(got_fb.byte_len(), Some(64));
     }
 
-    #[test]
-    fn framebuffer_byte_len_rejects_overflow() {
-        let fb = Framebuffer {
-            address: ptr::null_mut(),
-            width: 1,
-            height: u64::MAX,
-            pitch: 4,
+    fn make_test_fb(address: *mut u8, width: u64, height: u64, pitch: u64) -> Framebuffer {
+        Framebuffer {
+            address,
+            width,
+            height,
+            pitch,
             bpp: 32,
             memory_model: LIMINE_FRAMEBUFFER_RGB,
             red_mask_size: 8,
@@ -434,7 +451,49 @@ mod tests {
             unused: [0; 7],
             edid_size: 0,
             edid: ptr::null(),
-        };
-        assert_eq!(fb.byte_len(), None);
+        }
+    }
+
+    #[test]
+    fn framebuffer_byte_len_rejects_overflow_and_over_isize_max() {
+        let overflow_fb = make_test_fb(ptr::null_mut(), 1, u64::MAX, 4);
+        assert_eq!(overflow_fb.byte_len(), None);
+
+        let over_isize_max = make_test_fb(ptr::null_mut(), 1, (isize::MAX as u64) + 1, 1);
+        assert_eq!(over_isize_max.byte_len(), None);
+
+        let product_over_isize_max =
+            make_test_fb(ptr::null_mut(), 1, 2, (isize::MAX as u64 / 2) + 1);
+        assert_eq!(product_over_isize_max.byte_len(), None);
+
+        let exact_isize_max = make_test_fb(ptr::null_mut(), 1, isize::MAX as u64, 1);
+        assert_eq!(exact_isize_max.byte_len(), Some(isize::MAX as usize));
+    }
+
+    #[test]
+    fn framebuffer_validated_buffer_bounds_checks_null_zero_isize_and_wraparound() {
+        let null_fb = make_test_fb(ptr::null_mut(), 4, 4, 16);
+        assert_eq!(null_fb.validated_buffer_bounds(), None);
+
+        let hhdm_addr = ptr::without_provenance_mut::<u8>(0xffff_8000_0000_0000);
+        let empty_fb = make_test_fb(hhdm_addr, 4, 0, 16);
+        assert_eq!(empty_fb.validated_buffer_bounds(), None);
+
+        let over_isize_fb = make_test_fb(hhdm_addr, 1, (isize::MAX as u64) + 1, 1);
+        assert_eq!(over_isize_fb.validated_buffer_bounds(), None);
+
+        let wrapping_addr = ptr::without_provenance_mut::<u8>(usize::MAX - 15);
+        let wrapping_fb = make_test_fb(wrapping_addr, 4, 1, 16);
+        assert_eq!(wrapping_fb.validated_buffer_bounds(), None);
+
+        let upper_edge_addr = ptr::without_provenance_mut::<u8>(usize::MAX - 16);
+        let upper_edge_fb = make_test_fb(upper_edge_addr, 4, 1, 16);
+        assert_eq!(
+            upper_edge_fb.validated_buffer_bounds(),
+            Some((upper_edge_addr, 16))
+        );
+
+        let valid_fb = make_test_fb(hhdm_addr, 4, 4, 16);
+        assert_eq!(valid_fb.validated_buffer_bounds(), Some((hhdm_addr, 64)));
     }
 }

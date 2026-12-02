@@ -120,6 +120,7 @@ impl FramebufferInfo {
         if pitch < min_pitch {
             return None;
         }
+        fb.byte_len()?;
         Some(Self {
             width,
             height,
@@ -508,5 +509,27 @@ mod tests {
         write!(con24, "\nM").unwrap();
         let row1_lit24 = 10 * info24.pitch + 3; // (x=1, y=10)
         assert_eq!(&buf24[row1_lit24..row1_lit24 + 3], &[0x33, 0x22, 0x11]);
+    }
+
+    #[test]
+    fn from_limine_rejects_byte_len_above_isize_max() {
+        let fb = Framebuffer {
+            address: core::ptr::without_provenance_mut(0xffff_8000_0000_0000),
+            width: 1,
+            height: (isize::MAX as u64 / 4) + 1,
+            pitch: 4,
+            bpp: 32,
+            memory_model: crate::limine::LIMINE_FRAMEBUFFER_RGB,
+            red_mask_size: 8,
+            red_mask_shift: 16,
+            green_mask_size: 8,
+            green_mask_shift: 8,
+            blue_mask_size: 8,
+            blue_mask_shift: 0,
+            unused: [0; 7],
+            edid_size: 0,
+            edid: core::ptr::null(),
+        };
+        assert_eq!(FramebufferInfo::from_limine(&fb), None);
     }
 }
