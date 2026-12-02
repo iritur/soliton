@@ -6,6 +6,29 @@ license.workspace = true
 publish.workspace = true
 description = "x86-64 architecture layer: boot, paging, interrupts, SMP, timers, IOMMU."
 
+[[bin]]
+name = "soliton-kernel"
+path = "src/main.rs"
+required-features = ["kernel-bin"]
+
+[features]
+default = []
+# Profile features matching `kernel/profiles/{minimal,desktop,debug}.toml`
+# (`tools/xtask/src/profile.rs`).
+sched-eevdf = []
+frames-buddy-percpu = []
+iommu-required = []
+iommu-optional = []
+pager = []
+rings = []
+intel_vtd = []
+amd_vi = []
+debug-tracing = []
+fault-injection = []
+# Kernel binary entry and QEMU automated-exit opt-ins.
+kernel-bin = []
+qemu-exit = []
+
 # Allow-list entry (ADR-001). This crate does not inherit `workspace.lints` — Cargo
 # forbids inheriting and overriding at once — so its lints are spelled out here.
 # A crate that does not inherit is a crate that may use `unsafe`; `cargo xtask`
