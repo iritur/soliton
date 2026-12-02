@@ -14,4 +14,7 @@
 #[cfg(test)]
 extern crate std;
 
+pub mod fb;
+pub mod font;
 pub mod limine;
+pub mod serial;
