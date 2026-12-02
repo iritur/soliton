@@ -9,8 +9,9 @@
 
 use core::fmt;
 
+use crate::font::GlyphAtlas;
 use crate::geometry::{PremulRgba8, RectI32, coalesce_damage_into, exact_union_area};
-use crate::scratch::{AllocStats, TrackedVec};
+use crate::scratch::{AllocStats, GlyphRun, TrackedVec};
 
 /// A single self-contained, `Copy` draw command carried across the renderer seam.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -116,6 +117,36 @@ pub enum ValidationError {
         run_index: u32,
         available: usize,
     },
+    InvalidGlyphRunClip {
+        command_index: usize,
+        run_index: u32,
+        clip: RectI32,
+    },
+    InvalidGlyphRunColor {
+        command_index: usize,
+        run_index: u32,
+        color: PremulRgba8,
+    },
+    GlyphRunTextOutOfBounds {
+        command_index: usize,
+        run_index: u32,
+        text_end: usize,
+        available: usize,
+    },
+    GlyphRunAtlasMismatch {
+        command_index: usize,
+        run_index: u32,
+        run_dims: (u16, u16),
+        atlas_dims: (u16, u16),
+    },
+    GlyphAtlasUnwarmed {
+        command_index: usize,
+    },
+    GlyphAtlasBufferTooShort {
+        command_index: usize,
+        required_bytes: usize,
+        available_bytes: usize,
+    },
     ImageOutOfBounds {
         command_index: usize,
         image_id: u16,
@@ -173,6 +204,52 @@ impl fmt::Display for ValidationError {
                 f,
                 "command #{command_index} referenced glyph run {run_index} >= {available}"
             ),
+            Self::InvalidGlyphRunClip {
+                command_index,
+                run_index,
+                clip,
+            } => write!(
+                f,
+                "command #{command_index} glyph run {run_index} has invalid clip {clip:?}"
+            ),
+            Self::InvalidGlyphRunColor {
+                command_index,
+                run_index,
+                color,
+            } => write!(
+                f,
+                "command #{command_index} glyph run {run_index} has non-premultiplied color {color:?}"
+            ),
+            Self::GlyphRunTextOutOfBounds {
+                command_index,
+                run_index,
+                text_end,
+                available,
+            } => write!(
+                f,
+                "command #{command_index} glyph run {run_index} text range ends at {text_end} > {available}"
+            ),
+            Self::GlyphRunAtlasMismatch {
+                command_index,
+                run_index,
+                run_dims,
+                atlas_dims,
+            } => write!(
+                f,
+                "command #{command_index} glyph run {run_index} dims {run_dims:?} != atlas dims {atlas_dims:?}"
+            ),
+            Self::GlyphAtlasUnwarmed { command_index } => write!(
+                f,
+                "command #{command_index} referenced glyph run with an unwarmed glyph atlas"
+            ),
+            Self::GlyphAtlasBufferTooShort {
+                command_index,
+                required_bytes,
+                available_bytes,
+            } => write!(
+                f,
+                "command #{command_index} glyph atlas buffer has {available_bytes} bytes (< required {required_bytes})"
+            ),
             Self::ImageOutOfBounds {
                 command_index,
                 image_id,
@@ -224,6 +301,82 @@ impl<'a> ValidatedStream<'a> {
     #[must_use]
     pub fn damage_pixels(&self) -> u64 {
         exact_union_area(self.damage)
+    }
+
+    /// Validates every [`DrawCommand::DrawGlyphRun`] in this stream against the
+    /// referenced [`GlyphRun`] records, `text_buffer`, and warmed [`GlyphAtlas`].
+    pub fn validate_glyph_runs(
+        &self,
+        glyph_runs: &[GlyphRun],
+        text_buffer: &[u8],
+        atlas: &GlyphAtlas,
+        atlas_pixels: &[u8],
+    ) -> Result<(), ValidationError> {
+        let mut atlas_checked = false;
+        let atlas_dims = (atlas.glyph_w(), atlas.glyph_h());
+
+        for (idx, &cmd) in self.commands.iter().enumerate() {
+            let DrawCommand::DrawGlyphRun { run_index } = cmd else {
+                continue;
+            };
+            if !atlas_checked {
+                let Some(required_bytes) = atlas.required_bytes() else {
+                    return Err(ValidationError::GlyphAtlasUnwarmed { command_index: idx });
+                };
+                if atlas_pixels.len() < required_bytes {
+                    return Err(ValidationError::GlyphAtlasBufferTooShort {
+                        command_index: idx,
+                        required_bytes,
+                        available_bytes: atlas_pixels.len(),
+                    });
+                }
+                atlas_checked = true;
+            }
+            let Some(&run) = glyph_runs.get(run_index as usize) else {
+                return Err(ValidationError::GlyphRunOutOfBounds {
+                    command_index: idx,
+                    run_index,
+                    available: glyph_runs.len(),
+                });
+            };
+            if !run.clip.is_valid() {
+                return Err(ValidationError::InvalidGlyphRunClip {
+                    command_index: idx,
+                    run_index,
+                    clip: run.clip,
+                });
+            }
+            if !run.color.is_valid() {
+                return Err(ValidationError::InvalidGlyphRunColor {
+                    command_index: idx,
+                    run_index,
+                    color: run.color,
+                });
+            }
+            let run_dims = (run.glyph_w, run.glyph_h);
+            if run_dims != atlas_dims {
+                return Err(ValidationError::GlyphRunAtlasMismatch {
+                    command_index: idx,
+                    run_index,
+                    run_dims,
+                    atlas_dims,
+                });
+            }
+            let text_start = run.text_offset as usize;
+            let text_end = text_start.checked_add(run.text_len as usize);
+            match text_end {
+                Some(end) if end <= text_buffer.len() => {}
+                other => {
+                    return Err(ValidationError::GlyphRunTextOutOfBounds {
+                        command_index: idx,
+                        run_index,
+                        text_end: other.unwrap_or(usize::MAX),
+                        available: text_buffer.len(),
+                    });
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Replays this validated stream into `backend`.
@@ -731,5 +884,120 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn validate_glyph_runs_rejects_unwarmed_short_and_mismatched_runs() {
+        use crate::font::shape_line_run;
+        use crate::geometry::ScaleFactor;
+
+        let mut s = RetainedCommandStream::new();
+        s.set_full_damage(RectI32::from_size(64, 64));
+        s.record(DrawCommand::DrawGlyphRun { run_index: 0 });
+        let limits = ValidationLimits::for_canvas(64, 64, 1, 0);
+        let validated = s.validate(&limits).expect("stream syntax valid");
+
+        let text = b"hello";
+        let good_run = shape_line_run(
+            RectI32::new(0, 0, 64, 16),
+            PremulRgba8::opaque(255, 255, 255),
+            ScaleFactor::One,
+            0,
+            text.len() as u16,
+        );
+
+        // 1. Unwarmed atlas
+        let mut atlas = GlyphAtlas::new();
+        assert_eq!(
+            validated
+                .validate_glyph_runs(&[good_run], text, &atlas, &[])
+                .unwrap_err(),
+            ValidationError::GlyphAtlasUnwarmed { command_index: 0 }
+        );
+
+        // 2. Warmed atlas with truncated pixel buffer
+        let mut atlas_pixels = TrackedVec::new();
+        atlas.ensure_warmed(ScaleFactor::One, &mut atlas_pixels);
+        assert!(matches!(
+            validated
+                .validate_glyph_runs(&[good_run], text, &atlas, &atlas_pixels.as_slice()[..32])
+                .unwrap_err(),
+            ValidationError::GlyphAtlasBufferTooShort {
+                command_index: 0,
+                ..
+            }
+        ));
+
+        // 3. Mismatched glyph_w/glyph_h
+        let mut bad_dims = good_run;
+        bad_dims.glyph_w = 16;
+        bad_dims.glyph_h = 16;
+        assert_eq!(
+            validated
+                .validate_glyph_runs(&[bad_dims], text, &atlas, atlas_pixels.as_slice())
+                .unwrap_err(),
+            ValidationError::GlyphRunAtlasMismatch {
+                command_index: 0,
+                run_index: 0,
+                run_dims: (16, 16),
+                atlas_dims: (8, 8),
+            }
+        );
+
+        // 4. Invalid clip rect
+        let mut bad_clip = good_run;
+        bad_clip.clip = RectI32::new(i32::MAX - 2, 0, 10, 10);
+        assert!(matches!(
+            validated
+                .validate_glyph_runs(&[bad_clip], text, &atlas, atlas_pixels.as_slice())
+                .unwrap_err(),
+            ValidationError::InvalidGlyphRunClip {
+                command_index: 0,
+                run_index: 0,
+                ..
+            }
+        ));
+
+        // 5. Invalid non-premultiplied color
+        let mut bad_color = good_run;
+        bad_color.color = PremulRgba8 {
+            r: 200,
+            g: 0,
+            b: 0,
+            a: 100,
+        };
+        assert!(matches!(
+            validated
+                .validate_glyph_runs(&[bad_color], text, &atlas, atlas_pixels.as_slice())
+                .unwrap_err(),
+            ValidationError::InvalidGlyphRunColor {
+                command_index: 0,
+                run_index: 0,
+                ..
+            }
+        ));
+
+        // 6. Out-of-bounds text range
+        let mut bad_text = good_run;
+        bad_text.text_offset = 3;
+        bad_text.text_len = 5;
+        assert_eq!(
+            validated
+                .validate_glyph_runs(&[bad_text], text, &atlas, atlas_pixels.as_slice())
+                .unwrap_err(),
+            ValidationError::GlyphRunTextOutOfBounds {
+                command_index: 0,
+                run_index: 0,
+                text_end: 8,
+                available: 5,
+            }
+        );
+
+        // Valid run passes.
+        assert!(
+            validated
+                .validate_glyph_runs(&[good_run], text, &atlas, atlas_pixels.as_slice())
+                .is_ok()
+        );
     }
 }

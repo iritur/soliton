@@ -264,18 +264,40 @@ impl GlyphAtlas {
         self.advance_x
     }
 
-    /// Returns the A8 coverage bitmap slice (`glyph_w * glyph_h`) for ASCII byte `ch`.
+    /// Minimum required byte length of `atlas_pixels` for the warmed atlas, or `None` if unwarmed.
     #[inline]
     #[must_use]
-    pub fn glyph_bitmap<'a>(&self, ch: u8, atlas_pixels: &'a [u8]) -> &'a [u8] {
+    pub const fn required_bytes(&self) -> Option<usize> {
+        if self.warmed_scale.is_none() {
+            return None;
+        }
+        let Some(stride) = (self.glyph_w as usize).checked_mul(self.glyph_h as usize) else {
+            return None;
+        };
+        if stride == 0 {
+            return None;
+        }
+        GLYPH_COUNT.checked_mul(stride)
+    }
+
+    /// Returns the A8 coverage bitmap slice (`glyph_w * glyph_h`) for ASCII byte `ch`,
+    /// or `None` if the atlas is unwarmed or `atlas_pixels` is too short.
+    #[inline]
+    #[must_use]
+    pub fn glyph_bitmap<'a>(&self, ch: u8, atlas_pixels: &'a [u8]) -> Option<&'a [u8]> {
+        self.warmed_scale?;
         let idx = if (ASCII_FIRST..=ASCII_LAST).contains(&ch) {
             (ch - ASCII_FIRST) as usize
         } else {
             (b'?' - ASCII_FIRST) as usize
         };
-        let stride = (self.glyph_w as usize) * (self.glyph_h as usize);
-        let start = idx * stride;
-        &atlas_pixels[start..start + stride]
+        let stride = (self.glyph_w as usize).checked_mul(self.glyph_h as usize)?;
+        if stride == 0 {
+            return None;
+        }
+        let start = idx.checked_mul(stride)?;
+        let end = start.checked_add(stride)?;
+        atlas_pixels.get(start..end)
     }
 }
 
@@ -327,7 +349,9 @@ mod tests {
         // 1.5x box resample must produce partial coverage values (0 < cov < 255) on 'A'.
         atlas.ensure_warmed(ScaleFactor::OnePointFive, &mut pixels);
         assert_eq!(atlas.glyph_w(), 12);
-        let a_mask = atlas.glyph_bitmap(b'A', pixels.as_slice());
+        let a_mask = atlas
+            .glyph_bitmap(b'A', pixels.as_slice())
+            .expect("warmed 1.5x atlas bitmap");
         assert_eq!(a_mask.len(), 144);
         assert!(a_mask.iter().any(|&c| c > 0 && c < 255));
         assert!(a_mask.contains(&255));
@@ -335,6 +359,29 @@ mod tests {
         // 2.0x scales cleanly to 16x16.
         atlas.ensure_warmed(ScaleFactor::Two, &mut pixels);
         assert_eq!(atlas.glyph_w(), 16);
-        assert_eq!(atlas.glyph_bitmap(b'M', pixels.as_slice()).len(), 256);
+        assert_eq!(
+            atlas
+                .glyph_bitmap(b'M', pixels.as_slice())
+                .expect("warmed 2.0x atlas bitmap")
+                .len(),
+            256
+        );
+    }
+
+    #[test]
+    fn glyph_bitmap_returns_none_for_unwarmed_or_short_atlas() {
+        let mut atlas = GlyphAtlas::new();
+        let full_1x = vec![0u8; GLYPH_COUNT * 64];
+        // Unwarmed atlas must never slice into arbitrary caller buffers.
+        assert_eq!(atlas.required_bytes(), None);
+        assert_eq!(atlas.glyph_bitmap(b'A', &[]), None);
+        assert_eq!(atlas.glyph_bitmap(b'A', &full_1x), None);
+
+        let mut pixels = TrackedVec::with_capacity(GLYPH_COUNT * 64);
+        atlas.ensure_warmed(ScaleFactor::One, &mut pixels);
+        assert_eq!(atlas.required_bytes(), Some(GLYPH_COUNT * 64));
+        // Short buffer must return None instead of panicking.
+        assert_eq!(atlas.glyph_bitmap(b'~', &pixels.as_slice()[..64]), None);
+        assert_eq!(atlas.glyph_bitmap(b'A', &[]), None);
     }
 }

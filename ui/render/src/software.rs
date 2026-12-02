@@ -6,7 +6,7 @@
 //! [`crate::scratch::FrameScratch`] buffers so warmed frames perform zero tracked
 //! scratch allocations.
 
-use crate::command::{CommandBackend, DrawCommand, ReplayReport, ValidatedStream};
+use crate::command::{CommandBackend, DrawCommand, ReplayReport, ValidatedStream, ValidationError};
 use crate::font::GlyphAtlas;
 use crate::geometry::{PremulRgba8, RectI32};
 use crate::scratch::GlyphRun;
@@ -139,6 +139,19 @@ pub struct RasterResources<'a> {
     pub atlas: &'a GlyphAtlas,
     pub atlas_pixels: &'a [u8],
     pub images: &'a ImageStore,
+}
+
+impl RasterResources<'_> {
+    /// Validates every glyph run referenced by `stream` against these resources
+    /// before replay (`docs/plan/19-ui-library.md` §3.1).
+    pub fn validate_stream(&self, stream: &ValidatedStream<'_>) -> Result<(), ValidationError> {
+        stream.validate_glyph_runs(
+            self.glyph_runs,
+            self.text_buffer,
+            self.atlas,
+            self.atlas_pixels,
+        )
+    }
 }
 
 /// Pure-Rust software CPU rasterizer implementing [`CommandBackend`].
@@ -289,50 +302,80 @@ impl<'a> SoftwareBackend<'a> {
         let Some(&run) = self.resources.glyph_runs.get(run_index as usize) else {
             return false;
         };
-        if run.text_len == 0 || run.color.is_transparent() {
+        if run.text_len == 0
+            || !run.clip.is_valid()
+            || !run.color.is_valid()
+            || run.color.is_transparent()
+        {
+            return false;
+        }
+        let Some(required_atlas_bytes) = self.resources.atlas.required_bytes() else {
+            return false;
+        };
+        if self.resources.atlas_pixels.len() < required_atlas_bytes {
+            return false;
+        }
+        let atlas_w = self.resources.atlas.glyph_w();
+        let atlas_h = self.resources.atlas.glyph_h();
+        if run.glyph_w != atlas_w || run.glyph_h != atlas_h {
             return false;
         }
         let Some(run_clip) = run.clip.intersect(clip) else {
             return false;
         };
 
-        let adv = run.advance_x as i32;
-        let gw = run.glyph_w as i32;
-        let gh = run.glyph_h as i32;
+        let adv = i64::from(run.advance_x);
+        let gw = i64::from(atlas_w);
+        let gh = i64::from(atlas_h);
         if adv <= 0 || gw <= 0 || gh <= 0 {
             return false;
         }
 
-        let run_bbox = RectI32::new(
-            run.origin_x,
-            run.origin_y,
-            (run.text_len as i32).saturating_mul(adv),
-            gh,
-        );
-        let Some(vis) = run_bbox.intersect(run_clip) else {
+        let origin_x = i64::from(run.origin_x);
+        let origin_y = i64::from(run.origin_y);
+        let text_len = i64::from(run.text_len);
+
+        let clip_x0 = i64::from(run_clip.x);
+        let clip_y0 = i64::from(run_clip.y);
+        let clip_x1 = clip_x0 + i64::from(run_clip.width);
+        let clip_y1 = clip_y0 + i64::from(run_clip.height);
+
+        let run_x0 = origin_x;
+        let run_x1 = origin_x + (text_len - 1) * adv + gw;
+        let run_y0 = origin_y;
+        let run_y1 = origin_y + gh;
+
+        let vis_x0 = clip_x0.max(run_x0);
+        let vis_x1 = clip_x1.min(run_x1);
+        let vis_y0 = clip_y0.max(run_y0);
+        let vis_y1 = clip_y1.min(run_y1);
+        if vis_x0 >= vis_x1 || vis_y0 >= vis_y1 {
+            return false;
+        }
+
+        let start_num = vis_x0 - origin_x - gw + 1;
+        let start_idx_i64 = if start_num <= 0 {
+            0
+        } else {
+            (start_num + adv - 1) / adv
+        };
+        let end_idx_i64 = ((vis_x1 - origin_x + adv - 1) / adv).clamp(0, text_len);
+        if start_idx_i64 >= end_idx_i64 {
+            return false;
+        }
+        let start_idx = start_idx_i64 as usize;
+        let end_idx = end_idx_i64 as usize;
+
+        let text_start = run.text_offset as usize;
+        let Some(text_end) = text_start.checked_add(run.text_len as usize) else {
+            return false;
+        };
+        let Some(bytes) = self.resources.text_buffer.get(text_start..text_end) else {
             return false;
         };
 
-        let start_idx = ((vis.x - run.origin_x) / adv).max(0) as usize;
-        let vis_right = vis.x + vis.width;
-        let end_idx = (((vis_right - run.origin_x) + adv - 1) / adv)
-            .max(0)
-            .min(run.text_len as i32) as usize;
-        if start_idx >= end_idx {
-            return false;
-        }
-
-        let text_start = run.text_offset as usize;
-        let text_end = text_start.saturating_add(run.text_len as usize);
-        if text_end > self.resources.text_buffer.len() {
-            return false;
-        }
-        let bytes = &self.resources.text_buffer[text_start..text_end];
-
         let stride = (self.width as usize) * 4;
-        let y_start = vis.y.max(run.origin_y);
-        let y_end = (vis.y + vis.height).min(run.origin_y + gh);
-        let gw_usize = gw as usize;
+        let gw_usize = atlas_w as usize;
         let fg_opaque = run.color.is_opaque();
         let fg_bytes = run.color.to_bytes();
 
@@ -340,19 +383,25 @@ impl<'a> SoftwareBackend<'a> {
             if ch == b' ' {
                 continue;
             }
-            let glyph_x = run.origin_x + ((start_idx + i) as i32) * adv;
-            let gx_start = vis.x.max(glyph_x);
-            let gx_end = vis_right.min(glyph_x + gw);
+            let glyph_x = origin_x + ((start_idx + i) as i64) * adv;
+            let gx_start = vis_x0.max(glyph_x);
+            let gx_end = vis_x1.min(glyph_x + gw);
             if gx_start >= gx_end {
                 continue;
             }
-            let mask = self
+            let Some(mask) = self
                 .resources
                 .atlas
-                .glyph_bitmap(ch, self.resources.atlas_pixels);
-            for y in y_start..y_end {
-                let sy = (y - run.origin_y) as usize;
-                let mask_row = &mask[sy * gw_usize..(sy + 1) * gw_usize];
+                .glyph_bitmap(ch, self.resources.atlas_pixels)
+            else {
+                continue;
+            };
+            for y in vis_y0..vis_y1 {
+                let sy = (y - origin_y) as usize;
+                let row_start = sy * gw_usize;
+                let Some(mask_row) = mask.get(row_start..row_start + gw_usize) else {
+                    continue;
+                };
                 let fb_row = (y as usize) * stride;
                 for x in gx_start..gx_end {
                     let sx = (x - glyph_x) as usize;
@@ -939,5 +988,161 @@ mod tests {
         // Pixel outside damage rect stays untouched (0).
         let off = (35 * 64 + 35) * 4;
         assert_eq!(&fb[off..off + 4], &[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn negative_glyph_run_unwarmed_short_atlas_mismatched_dims_and_extreme_origin_do_not_panic() {
+        let width = 64u32;
+        let height = 32u32;
+        let mut fb = vec![0u8; (width * height * 4) as usize];
+        let images = ImageStore::empty();
+
+        let mut stream = RetainedCommandStream::with_capacity(4, 2);
+        stream.set_full_damage(RectI32::from_size(width, height));
+        stream.record(DrawCommand::DrawGlyphRun { run_index: 0 });
+        let limits = ValidationLimits::for_canvas(width, height, 1, 0);
+        let validated = stream.validate(&limits).expect("stream syntax valid");
+
+        let text = b"A";
+        let valid_run = shape_line_run(
+            RectI32::new(0, 0, 32, 16),
+            PremulRgba8::opaque(255, 255, 255),
+            ScaleFactor::One,
+            0,
+            1,
+        );
+
+        // 1. Unwarmed atlas: rejected by validate_stream and safely culled during replay.
+        let unwarmed_atlas = GlyphAtlas::new();
+        let unwarmed_res = RasterResources {
+            glyph_runs: &[valid_run],
+            text_buffer: text,
+            atlas: &unwarmed_atlas,
+            atlas_pixels: &[],
+            images: &images,
+        };
+        assert_eq!(
+            unwarmed_res.validate_stream(&validated).unwrap_err(),
+            ValidationError::GlyphAtlasUnwarmed { command_index: 0 }
+        );
+        let mut backend = SoftwareBackend::new(width, height, &mut fb, unwarmed_res);
+        let rep = backend.replay_validated(&validated);
+        assert_eq!(rep.commands_executed, 0);
+        assert_eq!(rep.commands_culled, 1);
+
+        // 2. Warmed atlas with short atlas_pixels slice: rejected and culled without panic.
+        let mut atlas = GlyphAtlas::new();
+        let mut atlas_pixels = TrackedVec::new();
+        atlas.ensure_warmed(ScaleFactor::One, &mut atlas_pixels);
+        let short_res = RasterResources {
+            glyph_runs: &[valid_run],
+            text_buffer: text,
+            atlas: &atlas,
+            atlas_pixels: &atlas_pixels.as_slice()[..16],
+            images: &images,
+        };
+        assert!(matches!(
+            short_res.validate_stream(&validated).unwrap_err(),
+            ValidationError::GlyphAtlasBufferTooShort {
+                command_index: 0,
+                ..
+            }
+        ));
+        let mut backend = SoftwareBackend::new(width, height, &mut fb, short_res);
+        let rep = backend.replay_validated(&validated);
+        assert_eq!(rep.commands_executed, 0);
+        assert_eq!(rep.commands_culled, 1);
+
+        // 3. Mismatched run.glyph_w/glyph_h (e.g. 16x16 run against 8x8 atlas).
+        let mut mismatched_run = valid_run;
+        mismatched_run.glyph_w = 16;
+        mismatched_run.glyph_h = 16;
+        let mismatch_res = RasterResources {
+            glyph_runs: &[mismatched_run],
+            text_buffer: text,
+            atlas: &atlas,
+            atlas_pixels: atlas_pixels.as_slice(),
+            images: &images,
+        };
+        assert_eq!(
+            mismatch_res.validate_stream(&validated).unwrap_err(),
+            ValidationError::GlyphRunAtlasMismatch {
+                command_index: 0,
+                run_index: 0,
+                run_dims: (16, 16),
+                atlas_dims: (8, 8),
+            }
+        );
+        let mut backend = SoftwareBackend::new(width, height, &mut fb, mismatch_res);
+        let rep = backend.replay_validated(&validated);
+        assert_eq!(rep.commands_executed, 0);
+        assert_eq!(rep.commands_culled, 1);
+
+        // 4. Extreme negative origin_x with large text_len * advance_x that overflows i32
+        // arithmetic: glyph #32_768 lands exactly at x = 0 (-32_768 * 65_535 + 32_768 * 65_535).
+        let mut long_text = vec![b' '; 65_535];
+        long_text[32_768] = b'A';
+        let extreme_run = GlyphRun {
+            origin_x: -2_147_450_880,
+            origin_y: 4,
+            clip: RectI32::new(0, 0, width as i32, height as i32),
+            color: PremulRgba8::opaque(120, 220, 180),
+            scale: ScaleFactor::One,
+            text_offset: 0,
+            text_len: 65_535,
+            advance_x: 65_535,
+            glyph_w: 8,
+            glyph_h: 8,
+        };
+        let extreme_res = RasterResources {
+            glyph_runs: &[extreme_run],
+            text_buffer: &long_text,
+            atlas: &atlas,
+            atlas_pixels: atlas_pixels.as_slice(),
+            images: &images,
+        };
+        assert!(extreme_res.validate_stream(&validated).is_ok());
+        let mut backend = SoftwareBackend::new(width, height, &mut fb, extreme_res);
+        let rep = backend.replay_validated(&validated);
+        assert_eq!(rep.commands_executed, 1);
+        // Verify glyph 'A' actually rendered near x in 0..8, y in 4..12 without panic.
+        let mut lit = 0usize;
+        for y in 4..12usize {
+            for x in 0..8usize {
+                let off = (y * (width as usize) + x) * 4;
+                if fb[off..off + 4] == [120, 220, 180, 255] {
+                    lit += 1;
+                }
+            }
+        }
+        assert!(
+            lit > 10,
+            "expected glyph 'A' at x=0 under extreme negative origin_x"
+        );
+
+        // Also test origin_x = i32::MIN and origin_y = i32::MAX - 2 (no overflow/panic).
+        let min_origin_run = GlyphRun {
+            origin_x: i32::MIN,
+            origin_y: i32::MAX - 2,
+            clip: RectI32::new(0, 0, width as i32, height as i32),
+            color: PremulRgba8::opaque(255, 255, 255),
+            scale: ScaleFactor::One,
+            text_offset: 0,
+            text_len: 65_535,
+            advance_x: 65_535,
+            glyph_w: 8,
+            glyph_h: 8,
+        };
+        let min_res = RasterResources {
+            glyph_runs: &[min_origin_run],
+            text_buffer: &long_text,
+            atlas: &atlas,
+            atlas_pixels: atlas_pixels.as_slice(),
+            images: &images,
+        };
+        let mut backend = SoftwareBackend::new(width, height, &mut fb, min_res);
+        let rep = backend.replay_validated(&validated);
+        assert_eq!(rep.commands_executed, 0);
+        assert_eq!(rep.commands_culled, 1);
     }
 }

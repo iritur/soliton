@@ -277,7 +277,13 @@ impl FrameDriver {
                 sc.glyph_runs.len(),
                 self.images.len(),
             );
-            sc.command_stream.validate(&limits).map(|_| ())
+            let validated = sc.command_stream.validate(&limits)?;
+            validated.validate_glyph_runs(
+                sc.glyph_runs.as_slice(),
+                sc.text_buffer.as_slice(),
+                &self.atlas,
+                sc.glyph_atlas_pixels.as_slice(),
+            )
         });
         validation_result?;
 
@@ -400,6 +406,12 @@ impl FrameDriver {
             driver.images.len(),
         );
         let validated = scratch.command_stream.validate(&limits)?;
+        validated.validate_glyph_runs(
+            scratch.glyph_runs.as_slice(),
+            scratch.text_buffer.as_slice(),
+            &driver.atlas,
+            scratch.glyph_atlas_pixels.as_slice(),
+        )?;
         let damage_pixels = exact_union_area(scratch.compositor_damage.as_slice());
         let damage_fraction = (damage_pixels as f64) / (config.canvas_pixels() as f64);
 
