@@ -30,12 +30,16 @@ REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 OVMF_CODE_CANDIDATES = (
     Path("/usr/share/edk2/x64/OVMF_CODE.4m.fd"),
     Path("/usr/share/edk2-ovmf/x64/OVMF_CODE.4m.fd"),
+    Path("/usr/share/OVMF/OVMF_CODE_4M.fd"),
+    Path("/usr/share/OVMF/OVMF_CODE.fd"),
     Path("/usr/share/ovmf/x64/OVMF_CODE.fd"),
     Path("/usr/share/edk2-ovmf/x64/OVMF_CODE.fd"),
 )
 OVMF_VARS_CANDIDATES = (
     Path("/usr/share/edk2/x64/OVMF_VARS.4m.fd"),
     Path("/usr/share/edk2-ovmf/x64/OVMF_VARS.4m.fd"),
+    Path("/usr/share/OVMF/OVMF_VARS_4M.fd"),
+    Path("/usr/share/OVMF/OVMF_VARS.fd"),
     Path("/usr/share/ovmf/x64/OVMF_VARS.fd"),
     Path("/usr/share/edk2-ovmf/x64/OVMF_VARS.fd"),
 )
@@ -158,9 +162,9 @@ def main() -> int:
 
     ovmf_code, ovmf_vars_src = find_ovmf()
     if not args.dry_run and (ovmf_code is None or ovmf_vars_src is None):
-        raise SystemExit("OVMF firmware not found — install `edk2-ovmf` via setup_dev.py")
+        raise SystemExit("OVMF firmware not found — install `edk2-ovmf`/`ovmf` via tools/scripts/setup.py")
     if not args.dry_run and not shutil.which("qemu-system-x86_64"):
-        raise SystemExit("qemu-system-x86_64 not found — install `qemu-system-x86` via setup_dev.py")
+        raise SystemExit("qemu-system-x86_64 not found — install `qemu-system-x86` via tools/scripts/setup.py")
 
     use_kvm = (not args.tcg) and os.access("/dev/kvm", os.R_OK | os.W_OK)
     with (

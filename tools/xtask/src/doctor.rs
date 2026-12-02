@@ -174,6 +174,7 @@ fn build_checks(stable_pin: &str, nightly_pin: &str) -> Vec<Check> {
             probe: Probe::PathAny(&[
                 "/usr/share/edk2/x64/OVMF_CODE.4m.fd",
                 "/usr/share/edk2-ovmf/x64/OVMF_CODE.4m.fd",
+                "/usr/share/OVMF/OVMF_CODE_4M.fd",
                 "/usr/share/ovmf/x64/OVMF_CODE.fd",
                 "/usr/share/edk2-ovmf/x64/OVMF_CODE.fd",
                 "/usr/share/OVMF/OVMF_CODE.fd",
@@ -537,7 +538,7 @@ pub fn run(repo_root: &Path, verbose: bool, as_json: bool) -> Result<(), String>
     }
     if missing_m0 > 0 {
         println!(
-            "run `python3 -I tools/scripts/setup_dev.py` to install missing Arch packages and toolchains."
+            "run `python3 -I tools/scripts/setup.py` to install missing packages and toolchains."
         );
         return Err(format!(
             "{missing_m0} M0-required environment checks missing"

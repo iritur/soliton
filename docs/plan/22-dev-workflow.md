@@ -21,18 +21,21 @@ Soliton uses **two** host development languages and **zero** shell scripts:
 
 ---
 
-## 2. The 2026 instrument stack & Arch Linux bootstrap
+## 2. The 2026 instrument stack & environment bootstrap
 
-Bootstrap a fresh Arch Linux host with the interactive TUI (or non-interactively in CI):
+Bootstrap a minimal cross-platform source-build host (Linux, macOS, Windows, FreeBSD) or a
+full Arch Linux / Ubuntu development host with the interactive TUI (or non-interactively in CI):
 
 ```
-python3 -I tools/scripts/setup_dev.py                   # interactive curses dialogs (M0 / M1 / Full / Custom)
-python3 -I tools/scripts/setup_dev.py --check           # audit readiness via `cargo xtask doctor`
-python3 -I tools/scripts/setup_dev.py --profile m0 --dry-run
+python3 -I tools/scripts/setup.py                       # interactive profile dialog (Build / M0 / M1 / Full / Custom)
+python3 -I tools/scripts/setup.py --profile build       # minimal stable-only source build (cross-platform)
+python3 -I tools/scripts/setup.py --check               # audit readiness (add `--profile build` for build-only audit)
+python3 -I tools/scripts/setup.py --profile dev --dry-run
 ```
 
-Both `tools/scripts/setup_dev.py` and `tools/xtask` read one pin file:
-`tools/toolchain-pins.toml`. Every tool below is pinned by version in CI and chosen from
+Both `tools/scripts/setup.py` and `tools/xtask` read one pin file:
+`tools/toolchain-pins.toml` (with cross-platform `build` and Ubuntu development mappings in
+`tools/setup-platforms.toml`). Every tool below is pinned by version in CI and chosen from
 Study 18's verified audit:
 
 | Stage | Primary Instruments | Notes / Scope |
