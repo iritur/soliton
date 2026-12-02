@@ -12,8 +12,9 @@
 //! - `detail`: per-code `u32` detail word whose contract is documented in
 //!   `kernel/abi/errors.toml`.
 
-/// Kernel-only error domain (`0`). Never legal on the wire; `SolError::pack_wire`
-/// refuses it in debug builds and `SolError::unpack_wire` always rejects it.
+/// Kernel-only error domain (`0`). Never legal on the wire; `SolError::try_pack_wire`
+/// returns `None`, `SolError::pack_wire` panics in all build profiles, and
+/// `SolError::unpack_wire` always rejects it.
 pub const INTERNAL: u8 = 0;
 
 /// Highest valid wire error domain (`DEVICE = 6`).
@@ -71,16 +72,41 @@ impl SolError {
         Self { flags, ..self }
     }
 
+    /// Try to pack `(domain, code)` into the negative wire return format
+    /// `-((domain << 16) | code)`.
+    ///
+    /// `detail` travels out-of-band (e.g., in `Cqe.ext`), and `flags` stay in-process or
+    /// in the completion flags word. Returns `None` in all build profiles when `domain` is
+    /// outside `1..=MAX_WIRE_DOMAIN` (including kernel-only `INTERNAL = 0`) or `code == 0`
+    /// (reserved), so invalid or internal errors never cross the wire or fail open to `0`.
+    #[must_use]
+    pub const fn try_pack_wire(self) -> Option<i32> {
+        if self.domain == INTERNAL || self.domain > MAX_WIRE_DOMAIN || self.code == 0 {
+            return None;
+        }
+        Some(-(((self.domain as i32) << 16) | (self.code as i32)))
+    }
+
     /// Pack `(domain, code)` into the negative wire return format `-((domain << 16) | code)`.
     ///
     /// `detail` travels out-of-band (e.g., in `Cqe.ext`), and `flags` stay in-process or
-    /// in the completion flags word. `INTERNAL` (`0`) and any domain `> 6` are forbidden
-    /// on the wire and trigger a `debug_assert!` in debug builds.
+    /// in the completion flags word.
+    ///
+    /// # Panics
+    ///
+    /// Panics unconditionally (including in release builds) if `self.domain` is outside
+    /// `1..=MAX_WIRE_DOMAIN` (including kernel-only `INTERNAL = 0`) or if `self.code == 0`.
+    /// Use [`SolError::try_pack_wire`] when a non-panicking boundary check is needed.
     #[must_use]
     pub const fn pack_wire(self) -> i32 {
-        debug_assert!(self.domain != INTERNAL && self.domain <= MAX_WIRE_DOMAIN);
-        debug_assert!(self.code != 0);
-        -(((self.domain as i32) << 16) | (self.code as i32))
+        if let Some(packed) = self.try_pack_wire() {
+            return packed;
+        }
+        assert!(
+            self.domain != INTERNAL && self.domain <= MAX_WIRE_DOMAIN,
+            "SolError::pack_wire: domain must be in 1..=MAX_WIRE_DOMAIN"
+        );
+        panic!("SolError::pack_wire: code must be nonzero");
     }
 
     /// Decode a wire `i32` return value into `Some((domain, code))` when it encodes a
@@ -131,9 +157,11 @@ mod tests {
             for code in [1u16, 2, 42, 0x7FFF, u16::MAX] {
                 let err = SolError::new(domain, code, 0xDEAD_BEEF);
                 assert!(!err.is_internal());
+                let expected = -(((domain as i32) << 16) | (code as i32));
+                assert_eq!(err.try_pack_wire(), Some(expected));
                 let packed = err.pack_wire();
                 assert!(packed < 0);
-                assert_eq!(packed, -(((domain as i32) << 16) | (code as i32)));
+                assert_eq!(packed, expected);
                 assert_eq!(SolError::unpack_wire(packed), Some((domain, code)));
             }
         }
@@ -183,24 +211,61 @@ mod tests {
         assert_eq!(FLAG_PARTIAL, 2);
     }
 
-    #[cfg(debug_assertions)]
     #[test]
-    #[should_panic]
-    fn pack_wire_refuses_internal_in_debug() {
+    fn try_pack_wire_rejects_invalid_and_internal_errors() {
+        // (0, 0) must never fail open to wire 0 (success).
+        assert_eq!(SolError::new(INTERNAL, 0, 0).try_pack_wire(), None);
+
+        // Kernel-only INTERNAL domain is rejected for every code.
+        for code in [0u16, 1, 2, 3, u16::MAX] {
+            assert_eq!(SolError::new(INTERNAL, code, 0).try_pack_wire(), None);
+        }
+
+        // Out-of-range domains (> MAX_WIRE_DOMAIN) are rejected.
+        for domain in [MAX_WIRE_DOMAIN + 1, 8, 127, u8::MAX] {
+            assert_eq!(SolError::new(domain, 0, 0).try_pack_wire(), None);
+            assert_eq!(SolError::new(domain, 1, 0).try_pack_wire(), None);
+        }
+
+        // Reserved code 0 is rejected across all wire domains.
+        for domain in 1..=MAX_WIRE_DOMAIN {
+            assert_eq!(SolError::new(domain, 0, 0).try_pack_wire(), None);
+        }
+
+        // Verify const evaluation preserves fail-closed behavior.
+        const ZERO_PACKED: Option<i32> = SolError::new(0, 0, 0).try_pack_wire();
+        const INTERNAL_PACKED: Option<i32> = SolError::new(INTERNAL, 1, 0).try_pack_wire();
+        assert_eq!(ZERO_PACKED, None);
+        assert_eq!(INTERNAL_PACKED, None);
+    }
+
+    #[test]
+    #[should_panic(expected = "domain must be in 1..=MAX_WIRE_DOMAIN")]
+    fn pack_wire_refuses_zero_domain_and_code() {
+        let _ = SolError::new(0, 0, 0).pack_wire();
+    }
+
+    #[test]
+    #[should_panic(expected = "domain must be in 1..=MAX_WIRE_DOMAIN")]
+    fn pack_wire_refuses_internal() {
         let _ = SolError::new(INTERNAL, 1, 0).pack_wire();
     }
 
-    #[cfg(debug_assertions)]
     #[test]
-    #[should_panic]
-    fn pack_wire_refuses_domain_above_six_in_debug() {
+    #[should_panic(expected = "domain must be in 1..=MAX_WIRE_DOMAIN")]
+    fn pack_wire_refuses_domain_above_six() {
         let _ = SolError::new(7, 1, 0).pack_wire();
     }
 
-    #[cfg(debug_assertions)]
     #[test]
-    #[should_panic]
-    fn pack_wire_refuses_reserved_code_zero_in_debug() {
+    #[should_panic(expected = "domain must be in 1..=MAX_WIRE_DOMAIN")]
+    fn pack_wire_refuses_domain_u8_max() {
+        let _ = SolError::new(u8::MAX, 1, 0).pack_wire();
+    }
+
+    #[test]
+    #[should_panic(expected = "code must be nonzero")]
+    fn pack_wire_refuses_reserved_code_zero() {
         let _ = SolError::new(1, 0, 0).pack_wire();
     }
 }
