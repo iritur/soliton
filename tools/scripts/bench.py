@@ -373,7 +373,7 @@ def _req_str(mapping: dict[str, Any], key: str, ctx: str) -> str:
         raise ValueError(f"missing `{key}` in {ctx}")
     val = mapping[key]
     if not isinstance(val, str):
-        raise ValueError(f"expected string for `{key}` in {ctx}, got {type(val).__name__}")
+        raise TypeError(f"expected string for `{key}` in {ctx}, got {type(val).__name__}")
     return val
 
 
@@ -382,7 +382,7 @@ def _req_int(mapping: dict[str, Any], key: str, ctx: str) -> int:
         raise ValueError(f"missing `{key}` in {ctx}")
     val = mapping[key]
     if isinstance(val, bool) or not isinstance(val, int):
-        raise ValueError(f"expected integer for `{key}` in {ctx}, got {type(val).__name__}")
+        raise TypeError(f"expected integer for `{key}` in {ctx}, got {type(val).__name__}")
     return val
 
 
@@ -391,7 +391,7 @@ def _req_float(mapping: dict[str, Any], key: str, ctx: str) -> float:
         raise ValueError(f"missing `{key}` in {ctx}")
     val = mapping[key]
     if isinstance(val, bool) or not isinstance(val, (int, float)):
-        raise ValueError(f"expected number for `{key}` in {ctx}, got {type(val).__name__}")
+        raise TypeError(f"expected number for `{key}` in {ctx}, got {type(val).__name__}")
     fval = float(val)
     if not math.isfinite(fval):
         raise ValueError(f"non-finite float `{key}`={val!r} in {ctx}")
@@ -404,9 +404,9 @@ def suite_from_toml(text: str) -> ClaimSuite:
     m = raw.get("machine")
     t = raw.get("tuning")
     if not isinstance(m, dict):
-        raise ValueError("missing or invalid `[machine]` table")
+        raise TypeError("missing or invalid `[machine]` table")
     if not isinstance(t, dict):
-        raise ValueError("missing or invalid `[tuning]` table")
+        raise TypeError("missing or invalid `[tuning]` table")
     machine = MachineIdentity(
         hostname=_req_str(m, "hostname", "[machine]"),
         cpu_model=_req_str(m, "cpu_model", "[machine]"),
@@ -419,11 +419,11 @@ def suite_from_toml(text: str) -> ClaimSuite:
     )
     extra_raw = t.get("extra_sysctls", {})
     if not isinstance(extra_raw, dict):
-        raise ValueError("invalid `[tuning.extra_sysctls]` table")
+        raise TypeError("invalid `[tuning.extra_sysctls]` table")
     extra_sysctls: dict[str, str] = {}
     for k, v in extra_raw.items():
         if not isinstance(v, str):
-            raise ValueError(f"expected string for extra_sysctls[{k!r}]")
+            raise TypeError(f"expected string for extra_sysctls[{k!r}]")
         extra_sysctls[str(k)] = v
     tuning = TuningMetadata(
         cpu_affinity=_req_str(t, "cpu_affinity", "[tuning]"),
@@ -438,12 +438,12 @@ def suite_from_toml(text: str) -> ClaimSuite:
     )
     raw_claims = raw.get("claims", [])
     if not isinstance(raw_claims, list):
-        raise ValueError("invalid `[[claims]]` array")
+        raise TypeError("invalid `[[claims]]` array")
     claims: list[ClaimEntry] = []
     for idx, rc in enumerate(raw_claims):
         ctx = f"[[claims]][{idx}]"
         if not isinstance(rc, dict):
-            raise ValueError(f"{ctx} must be a table")
+            raise TypeError(f"{ctx} must be a table")
         claims.append(
             ClaimEntry(
                 id=_req_str(rc, "id", ctx),
@@ -630,7 +630,7 @@ def parse_dhat_allocations(payload: dict[str, Any]) -> DhatAllocSummary:
     pps = payload.get("pps")
     ftbl = payload.get("ftbl")
     if not isinstance(pps, list) or not isinstance(ftbl, list):
-        raise ValueError("DHAT JSON missing `pps` or `ftbl` arrays")
+        raise TypeError("DHAT JSON missing `pps` or `ftbl` arrays")
 
     total_blocks = 0
     total_bytes = 0
@@ -641,12 +641,12 @@ def parse_dhat_allocations(payload: dict[str, Any]) -> DhatAllocSummary:
 
     for pp in pps:
         if not isinstance(pp, dict):
-            raise ValueError("DHAT `pps` entry is not an object")
+            raise TypeError("DHAT `pps` entry is not an object")
         blocks = int(pp["tbk"])
         nbytes = int(pp["tb"])
         frames_idx = pp.get("fs", [])
         if not isinstance(frames_idx, list):
-            raise ValueError("DHAT `pps` entry missing `fs` frame list")
+            raise TypeError("DHAT `pps` entry missing `fs` frame list")
         frames: list[str] = []
         for idx in frames_idx:
             f_idx = int(idx)
@@ -1779,7 +1779,7 @@ def cmd_compare(base_path: Path, cand_path: Path) -> int:
         base = suite_from_toml(base_path.read_text(encoding="utf-8"))
         cand = suite_from_toml(cand_path.read_text(encoding="utf-8"))
         rows = compare_suites(base, cand)
-    except (CrossMachineWallClockError, ValueError, KeyError, tomllib.TOMLDecodeError) as exc:
+    except (CrossMachineWallClockError, ValueError, TypeError, KeyError, tomllib.TOMLDecodeError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
     print(render_compare_table(base, cand, rows))
