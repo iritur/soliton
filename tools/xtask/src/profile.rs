@@ -129,23 +129,36 @@ pub fn validate_toml(raw: &str) -> Result<ValidatedProfile, String> {
     })
 }
 
+pub fn load(repo_root: &Path, name: &str) -> Result<ValidatedProfile, String> {
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+    {
+        return Err(format!("invalid profile name `{name}`"));
+    }
+    let path = repo_root
+        .join("kernel/profiles")
+        .join(format!("{name}.toml"));
+    let raw = fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let vp = validate_toml(&raw)?;
+    if vp.name != name {
+        return Err(format!(
+            "{}: profile.name `{}` does not match file name `{name}`",
+            path.display(),
+            vp.name
+        ));
+    }
+    Ok(vp)
+}
+
 pub fn check_all(repo_root: &Path, single: Option<&str>) -> Result<(), String> {
-    let dir = repo_root.join("kernel/profiles");
     let names: Vec<String> = match single {
         Some(n) => vec![n.to_string()],
         None => vec!["minimal".into(), "desktop".into(), "debug".into()],
     };
     for name in names {
-        let path = dir.join(format!("{name}.toml"));
-        let raw = fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
-        let vp = validate_toml(&raw)?;
-        if vp.name != name {
-            return Err(format!(
-                "{}: profile.name `{}` does not match file name `{name}`",
-                path.display(),
-                vp.name
-            ));
-        }
+        let vp = load(repo_root, &name)?;
         println!(
             "profile {:<8} OK  (sched={}, frames={}, cpus={}, iommu={}, features=[{}])",
             vp.name,
