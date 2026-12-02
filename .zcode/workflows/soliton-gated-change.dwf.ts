@@ -14,6 +14,10 @@ args:
     type: string
     description: "Base git ref to branch the worktree from"
     default: main
+  repo:
+    type: string
+    description: "Path to the Soliton checkout the task branches from (relative to the session workspace, or absolute) — keeps git operations on Soliton even when the session cwd is another repo"
+    default: ../soliton
   specialist:
     type: string
     description: "Implementation persona for focused infrastructure or docs tasks: none (default implementer), devops, or documenter"
@@ -97,6 +101,7 @@ if (!/^[a-z0-9][a-z0-9._-]{0,40}$/.test(rawTaskId)) {
 }
 const taskPrompt = String(args.task).trim();
 const baseRef = String(args.base ?? "main").trim();
+const repoRoot = String(args.repo ?? "../soliton").trim();
 const wtPath = `../soliton-wt/${rawTaskId}`;
 const branch = `zcode/task/${rawTaskId}`;
 
@@ -113,8 +118,8 @@ async function runFullVerify(): Promise<{ ok: boolean; output: string }> {
 }
 
 phase("Create isolated worktree and verify baseline");
-log(`Creating worktree ${wtPath} on branch ${branch} from ${baseRef}`);
-const wt = await world.run("git", ["worktree", "add", "-b", branch, wtPath, baseRef]);
+log(`Creating worktree ${wtPath} on branch ${branch} from ${baseRef} (repo ${repoRoot})`);
+const wt = await world.run("git", ["-C", repoRoot, "worktree", "add", "-b", branch, wtPath, baseRef]);
 if (wt.exitCode !== 0) {
   throw new Error(
     `Refusing to overwrite existing worktree/branch ${wtPath} (${branch}): ${wt.stderr.slice(0, 800)}`,

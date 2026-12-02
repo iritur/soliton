@@ -14,6 +14,10 @@ args:
     type: boolean
     description: "Pause at a hole after independent plan review before creating worktrees"
     default: false
+  repo:
+    type: string
+    description: "Path to the Soliton checkout tasks branch from (relative to the session workspace, or absolute)"
+    default: ../soliton
 */
 // Scope: current-project — Soliton multi-task studio workflow (ADR-020, ADR-024, ADR-025).
 
@@ -90,6 +94,7 @@ artifact.board("tasks", {
 
 const requestText = String(args.request).trim();
 const baseRef = String(args.base ?? "main").trim();
+const repoRoot = String(args.repo ?? "../soliton").trim();
 const pauseForPlan = Boolean(args.confirm_plan ?? false);
 
 function sanitizeId(raw: string, fallbackIdx: number): string {
@@ -257,7 +262,7 @@ for (const wave of waves) {
       }
 
       report({ id: t.id, title: t.title, status: "implementing", detail: wt }, "tasks");
-      const add = await world.run("git", ["worktree", "add", "-b", branch, wt, baseRef]);
+      const add = await world.run("git", ["-C", repoRoot, "worktree", "add", "-b", branch, wt, baseRef]);
       if (add.exitCode !== 0) {
         report({ id: t.id, title: t.title, status: "blocked", detail: "worktree/branch already exists" }, "tasks");
         return { id: t.id, worktree: wt, branch, verdict: "BLOCKED", summary: add.stderr.slice(0, 400), commits: [], trapNote: "" };
@@ -394,7 +399,7 @@ let mergedOk = false;
 let mergeNotes = "No READY tasks to integrate.";
 
 if (readyTasks.length > 0) {
-  const mk = await world.run("git", ["worktree", "add", "-b", mergeBranch, mergeWt, baseRef]);
+  const mk = await world.run("git", ["-C", repoRoot, "worktree", "add", "-b", mergeBranch, mergeWt, baseRef]);
   if (mk.exitCode === 0) {
     let cleanMerge = true;
     for (const rt of readyTasks) {
