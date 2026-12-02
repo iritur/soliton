@@ -45,6 +45,8 @@ from typing import Any
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 DEFAULT_OUT_DIR = REPO_ROOT / "tools" / "bench" / "baselines"
 BENCH_BIN_REL = Path("target") / "release" / "soliton-bench"
+SCRATCH_DIR_REL = Path("target") / "bench-tmp"
+DEFAULT_MICRO_SAMPLES = 64
 CLAIM_SCHEMA_VERSION = 1
 VALID_PROFILES = frozenset({"linux-default", "linux-feature-matched", "soliton"})
 VALID_METRIC_KINDS = frozenset({"wall_time", "count"})
@@ -1204,12 +1206,16 @@ def capture_linux_baseline(
     """Run one Linux baseline profile (`default` or `feature-matched`), save TOML, and print table."""
     profile = "linux-feature-matched" if config == "feature-matched" else "linux-default"
     bench_bin = _ensure_release_bench_bin()
-    scratch_dir = REPO_ROOT / "target" / "bench-tmp"
+    scratch_dir = REPO_ROOT / SCRATCH_DIR_REL
     scratch_dir.mkdir(parents=True, exist_ok=True)
 
     try:
         with _pinned_affinity(enable_pin=(config == "feature-matched")):
-            machine, tuning, micro_claims = _run_soliton_micro(bench_bin, config, samples, scratch_dir)
+            # Pass repo-relative scratch dir so emitted claim `reproduce` commands
+            # stay portable across machines/worktrees while using the workspace disk.
+            machine, tuning, micro_claims = _run_soliton_micro(
+                bench_bin, config, samples, SCRATCH_DIR_REL
+            )
             if config == "feature-matched":
                 tuning = TuningMetadata(
                     cpu_affinity=tuning.cpu_affinity,
@@ -1229,6 +1235,8 @@ def capture_linux_baseline(
         shutil.rmtree(scratch_dir, ignore_errors=True)
 
     repro_cmd = f"python3 -I tools/scripts/bench.py --baseline linux --config {config}"
+    if samples != DEFAULT_MICRO_SAMPLES:
+        repro_cmd += f" --samples {samples}"
     suite = ClaimSuite(
         schema_version=CLAIM_SCHEMA_VERSION,
         captured_utc=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -1801,8 +1809,8 @@ def main() -> int:
     parser.add_argument(
         "--samples",
         type=int,
-        default=64,
-        help="Sample count for micro-benchmarks (default: 64).",
+        default=DEFAULT_MICRO_SAMPLES,
+        help=f"Sample count for micro-benchmarks (default: {DEFAULT_MICRO_SAMPLES}).",
     )
     parser.add_argument(
         "--count-gate",

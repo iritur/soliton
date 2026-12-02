@@ -49,6 +49,7 @@ pub struct MicroConfig {
     pub file_copy_samples: usize,
     pub scratch_dir: PathBuf,
     pub cross_process_ipc: bool,
+    pub reproduce: String,
 }
 
 impl MicroConfig {
@@ -65,6 +66,7 @@ impl MicroConfig {
             file_copy_samples: 20,
             scratch_dir,
             cross_process_ipc,
+            reproduce: format_micro_reproduce("linux-default", 100, None, 1, None),
         }
     }
 
@@ -79,8 +81,66 @@ impl MicroConfig {
             file_copy_samples: 4,
             scratch_dir,
             cross_process_ipc: false,
+            reproduce: format_micro_reproduce("linux-default", 8, None, 1, None),
         }
     }
+}
+
+/// Count logical CPUs represented by a Linux `Cpus_allowed_list` string (e.g. `0-1`, `0,2`, `0-1,4-5`).
+fn count_cpus_in_list(list: &str) -> Option<u32> {
+    let trimmed = list.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut total: u32 = 0;
+    for part in trimmed.split(',') {
+        let token = part.trim();
+        if let Some((lo_s, hi_s)) = token.split_once('-') {
+            let lo = lo_s.trim().parse::<u32>().ok()?;
+            let hi = hi_s.trim().parse::<u32>().ok()?;
+            if hi < lo {
+                return None;
+            }
+            total = total.checked_add(hi - lo + 1)?;
+        } else {
+            let _ = token.parse::<u32>().ok()?;
+            total = total.checked_add(1)?;
+        }
+    }
+    Some(total)
+}
+
+/// Format an exact one-command reproduction string for `soliton-bench run-micro`,
+/// including `--profile`, `--samples`, optional `--scratch-dir`, and `taskset -c`
+/// whenever CPU affinity is restricted to a subset of host logical cores.
+pub fn format_micro_reproduce(
+    profile: &str,
+    samples: usize,
+    cpu_affinity: Option<&str>,
+    logical_cores: u32,
+    scratch_dir_arg: Option<&str>,
+) -> String {
+    let mut cmd = format!(
+        "cargo run --release -p soliton-bench -- run-micro --profile {profile} --samples {samples}"
+    );
+    if let Some(dir) = scratch_dir_arg
+        && !dir.trim().is_empty()
+    {
+        cmd.push_str(" --scratch-dir ");
+        cmd.push_str(dir.trim());
+    }
+    if let Some(aff) = cpu_affinity {
+        let aff = aff.trim();
+        if !aff.is_empty()
+            && aff != "unknown"
+            && let Some(pinned_cpus) = count_cpus_in_list(aff)
+            && pinned_cpus > 0
+            && pinned_cpus < logical_cores
+        {
+            return format!("taskset -c {aff} {cmd}");
+        }
+    }
+    cmd
 }
 
 struct TempDirGuard {
@@ -184,7 +244,7 @@ pub fn bench_null_syscall(samples: usize, batch: usize) -> Result<ClaimEntry, St
         status: ClaimStatus::Ok,
         reason: String::new(),
         distribution,
-        reproduce: "cargo run --release -p soliton-bench -- run-micro --json".into(),
+        reproduce: format_micro_reproduce("linux-default", samples, None, 1, None),
     })
 }
 
@@ -207,7 +267,7 @@ pub fn bench_pipe_ipc_rtt(samples: usize, cross_process: bool) -> Result<ClaimEn
         status: ClaimStatus::Ok,
         reason: String::new(),
         distribution,
-        reproduce: "cargo run --release -p soliton-bench -- run-micro --json".into(),
+        reproduce: format_micro_reproduce("linux-default", samples, None, 1, None),
     })
 }
 
@@ -407,7 +467,7 @@ pub fn bench_thread_ctx_switch(
         status: ClaimStatus::Ok,
         reason: String::new(),
         distribution,
-        reproduce: "cargo run --release -p soliton-bench -- run-micro --json".into(),
+        reproduce: format_micro_reproduce("linux-default", samples, None, 1, None),
     })
 }
 
@@ -539,7 +599,7 @@ pub fn bench_anon_page_fault(
         status: ClaimStatus::Ok,
         reason: String::new(),
         distribution,
-        reproduce: "cargo run --release -p soliton-bench -- run-micro --json".into(),
+        reproduce: format_micro_reproduce("linux-default", samples, None, 1, None),
     })
 }
 
@@ -627,13 +687,13 @@ pub fn bench_file_copy(
         status: ClaimStatus::Ok,
         reason: String::new(),
         distribution,
-        reproduce: "cargo run --release -p soliton-bench -- run-micro --json".into(),
+        reproduce: format_micro_reproduce("linux-default", samples, None, 1, None),
     })
 }
 
 /// Run the full pure-Rust Linux host micro-benchmark suite.
 pub fn run_micro_suite(cfg: &MicroConfig) -> Result<Vec<ClaimEntry>, String> {
-    Ok(vec![
+    let mut claims = vec![
         bench_null_syscall(cfg.samples, cfg.syscall_batch)?,
         bench_pipe_ipc_rtt(cfg.samples, cfg.cross_process_ipc)?,
         bench_thread_ctx_switch(cfg.samples, cfg.ctx_round_trips_per_sample)?,
@@ -650,7 +710,11 @@ pub fn run_micro_suite(cfg: &MicroConfig) -> Result<Vec<ClaimEntry>, String> {
             true,
             &cfg.scratch_dir,
         )?,
-    ])
+    ];
+    for claim in &mut claims {
+        claim.reproduce = cfg.reproduce.clone();
+    }
+    Ok(claims)
 }
 
 #[cfg(test)]
@@ -680,7 +744,40 @@ mod tests {
             assert!(claim.distribution.p50 <= claim.distribution.p95);
             assert!(claim.distribution.p95 <= claim.distribution.p99);
             assert!(claim.distribution.p99 <= claim.distribution.max);
+            assert_eq!(claim.reproduce, cfg.reproduce);
+            assert!(claim.reproduce.contains("--profile "));
+            assert!(claim.reproduce.contains("--samples "));
         }
+    }
+
+    #[test]
+    fn formats_micro_reproduce_with_profile_samples_and_affinity() {
+        assert_eq!(
+            format_micro_reproduce("linux-default", 64, Some("0-3"), 4, None),
+            "cargo run --release -p soliton-bench -- run-micro --profile linux-default --samples 64"
+        );
+        assert_eq!(
+            format_micro_reproduce(
+                "linux-feature-matched",
+                64,
+                Some("0-1"),
+                4,
+                Some("target/bench-tmp")
+            ),
+            "taskset -c 0-1 cargo run --release -p soliton-bench -- run-micro --profile linux-feature-matched --samples 64 --scratch-dir target/bench-tmp"
+        );
+        assert_eq!(
+            format_micro_reproduce("linux-feature-matched", 32, Some("0,2"), 4, None),
+            "taskset -c 0,2 cargo run --release -p soliton-bench -- run-micro --profile linux-feature-matched --samples 32"
+        );
+        assert_eq!(
+            format_micro_reproduce("linux-default", 100, Some("0"), 1, None),
+            "cargo run --release -p soliton-bench -- run-micro --profile linux-default --samples 100"
+        );
+        assert_eq!(
+            format_micro_reproduce("linux-default", 100, Some("unknown"), 4, None),
+            "cargo run --release -p soliton-bench -- run-micro --profile linux-default --samples 100"
+        );
     }
 
     #[test]

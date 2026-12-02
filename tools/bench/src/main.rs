@@ -22,7 +22,9 @@ use soliton_bench::det_workload::{DEFAULT_DET_ITERS, run_det_workload};
 use soliton_bench::machine::{
     capture_machine_identity, capture_tuning_snapshot, current_utc_iso8601,
 };
-use soliton_bench::micro::{MicroConfig, run_micro_suite, run_pipe_echo_worker};
+use soliton_bench::micro::{
+    MicroConfig, format_micro_reproduce, run_micro_suite, run_pipe_echo_worker,
+};
 
 fn print_usage() {
     eprintln!(
@@ -42,6 +44,7 @@ fn cmd_run_micro(args: &[String]) -> Result<(), String> {
     let mut profile = BaselineProfile::LinuxDefault;
     let mut samples: Option<usize> = None;
     let mut scratch_dir = env::temp_dir();
+    let mut scratch_dir_arg: Option<String> = None;
     let mut json_out = false;
 
     let mut i = 0;
@@ -77,6 +80,7 @@ fn cmd_run_micro(args: &[String]) -> Result<(), String> {
                     .get(i)
                     .ok_or_else(|| "--scratch-dir requires a path".to_string())?;
                 scratch_dir = PathBuf::from(raw);
+                scratch_dir_arg = Some(raw.clone());
             }
             "--json" => json_out = true,
             other => return Err(format!("unknown argument `{other}` for run-micro")),
@@ -101,18 +105,26 @@ fn cmd_run_micro(args: &[String]) -> Result<(), String> {
         BaselineProfile::Soliton => "soliton-native",
     };
 
+    let machine = capture_machine_identity();
+    let tuning = capture_tuning_snapshot(io_mode, net_mode);
+    let reproduce = format_micro_reproduce(
+        profile.as_str(),
+        cfg.samples,
+        Some(&tuning.cpu_affinity),
+        machine.logical_cores,
+        scratch_dir_arg.as_deref(),
+    );
+    cfg.reproduce = reproduce.clone();
+
     let claims = run_micro_suite(&cfg)?;
     let suite = ClaimSuite {
         schema_version: CLAIM_SCHEMA_VERSION,
         captured_utc: current_utc_iso8601(),
         git_commit: "unknown".into(),
         profile,
-        machine: capture_machine_identity(),
-        tuning: capture_tuning_snapshot(io_mode, net_mode),
-        reproduce: format!(
-            "cargo run --release -p soliton-bench -- run-micro --profile {}",
-            profile.as_str()
-        ),
+        machine,
+        tuning,
+        reproduce,
         claims,
     };
     suite.validate()?;
