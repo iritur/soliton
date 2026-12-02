@@ -13,9 +13,10 @@ fn main() {}
 #[cfg(target_os = "none")]
 mod kernel_entry {
     use core::fmt::Write as _;
+    use core::sync::atomic::{Ordering, fence};
     #[cfg(feature = "qemu-exit")]
     use sol_arch::QEMU_DEBUG_EXIT_PORT;
-    use sol_arch::fb::{FramebufferConsole, FramebufferInfo};
+    use sol_arch::fb::{FramebufferConsole, FramebufferInfo, MmioBuffer};
     use sol_arch::limine::{LIMINE_BASE_REVISION, LIMINE_FRAMEBUFFER_REQUEST, markers_intact};
     #[cfg(feature = "qemu-exit")]
     use sol_arch::serial::PortIo as _;
@@ -59,29 +60,36 @@ mod kernel_entry {
         let gop_dims = fb_opt.map(|fb| (fb.width, fb.height, fb.bpp));
 
         // Render Soliton banner, profile/feature summary, GOP dimensions, and
-        // `M0 ok` to the UEFI GOP framebuffer before logging to COM1 so any
-        // harness watching serial for `M0 ok` sees a completed framebuffer.
+        // `M0 ok` to the UEFI GOP framebuffer via volatile MMIO stores before
+        // logging to COM1 so any harness watching serial for `M0 ok` sees a
+        // completed framebuffer.
         if let Some(fb) = fb_opt
             && let Some(info) = FramebufferInfo::from_limine(fb)
             && let Some((addr, byte_len)) = fb.validated_buffer_bounds()
+            && let Some(mmio) = {
+                // SAFETY: `validated_buffer_bounds` enforces non-null `addr`,
+                // `0 < byte_len <= isize::MAX`, and non-wrapping `addr + byte_len`;
+                // Limine maps the GOP framebuffer linearly for `height * pitch`
+                // writable MMIO bytes, and single-CPU early boot holds exclusive
+                // writer access for the scope of `console`.
+                unsafe { MmioBuffer::new(addr, byte_len) }
+            }
         {
-            // SAFETY: `validated_buffer_bounds` enforces non-null `addr`,
-            // `0 < byte_len <= isize::MAX`, and non-wrapping `addr + byte_len`;
-            // Limine maps the GOP framebuffer linearly for `height * pitch`
-            // writable bytes, and single-CPU early boot holds exclusive access
-            // and drops `pixels` before halting/exiting.
-            let pixels = unsafe { core::slice::from_raw_parts_mut(addr, byte_len) };
             let scale = if info.width >= 800 && info.height >= 600 {
                 2
             } else {
                 1
             };
-            let mut console = FramebufferConsole::new(pixels, info)
+            let mut console = FramebufferConsole::with_storage(mmio, info)
                 .with_scale(scale)
                 .with_margins(16, 16);
             console.clear();
             let _ = write_boot_banner(&mut console, gop_dims);
         }
+
+        // Order all GOP MMIO writes (and flush write-combining buffers) strictly
+        // ahead of COM1 `M0 ok` and QEMU `isa-debug-exit` port I/O.
+        fence(Ordering::SeqCst);
 
         // Mirror the exact boot banner and `M0 ok` marker to COM1 serial.
         let _ = write_boot_banner(&mut serial, gop_dims);

@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Bounds-checked linear UEFI GOP framebuffer text console.
 //!
-//! Operates on any `&mut [u8]` backing slice (zero `unsafe` in this module),
-//! supporting arbitrary width, height, pitch, bpp (16/24/32), and RGB channel
-//! shift/mask layouts so rendering is fully host-testable.
+//! Abstracts backing pixel storage behind [`FramebufferStorage`]: `&mut [u8]`
+//! supports zero-`unsafe` host unit testing while [`MmioBuffer`] performs
+//! bounds-checked volatile raw-pointer stores (`core::ptr::write_volatile`) for
+//! real GOP MMIO VRAM without constructing `&mut [u8]` over device memory.
+//! Supports arbitrary width, height, pitch, bpp (16/24/32), and RGB channel
+//! shift/mask layouts.
 
 use crate::font::{self, GLYPH_HEIGHT, GLYPH_WIDTH};
 use crate::limine::Framebuffer;
@@ -130,9 +133,138 @@ impl FramebufferInfo {
     }
 }
 
-/// Bounds-checked text console rendering onto a linear RGB framebuffer slice.
-pub struct FramebufferConsole<'a> {
-    buf: &'a mut [u8],
+/// Backing byte store for [`FramebufferConsole`].
+///
+/// Implemented for `&mut [u8]` (host tests and RAM backbuffers) and for
+/// [`MmioBuffer`] (bounds-checked volatile MMIO writes for UEFI GOP VRAM).
+pub trait FramebufferStorage {
+    /// Total accessible length of the backing buffer in bytes.
+    fn len(&self) -> usize;
+
+    /// Returns `true` when the backing buffer has zero bytes.
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Writes `bytes` starting at byte `offset` if `[offset, offset + bytes.len())`
+    /// lies within [`Self::len`]; out-of-range writes are ignored.
+    fn write_bytes(&mut self, offset: usize, bytes: &[u8]);
+
+    /// Repeats `pixel` across `[offset, offset + row_bytes)`, clamped to
+    /// [`Self::len`] and writing only complete `pixel.len()`-byte chunks.
+    fn fill_pixels(&mut self, offset: usize, row_bytes: usize, pixel: &[u8]) {
+        if pixel.is_empty() || offset >= self.len() {
+            return;
+        }
+        let row_end = offset.saturating_add(row_bytes).min(self.len());
+        let mut pos = offset;
+        while let Some(next) = pos.checked_add(pixel.len())
+            && next <= row_end
+        {
+            self.write_bytes(pos, pixel);
+            pos = next;
+        }
+    }
+}
+
+impl FramebufferStorage for &mut [u8] {
+    #[inline]
+    fn len(&self) -> usize {
+        <[u8]>::len(self)
+    }
+
+    #[inline]
+    fn write_bytes(&mut self, offset: usize, bytes: &[u8]) {
+        if let Some(end) = offset.checked_add(bytes.len())
+            && end <= <[u8]>::len(self)
+        {
+            self[offset..end].copy_from_slice(bytes);
+        }
+    }
+
+    #[inline]
+    fn fill_pixels(&mut self, offset: usize, row_bytes: usize, pixel: &[u8]) {
+        if pixel.is_empty() || offset >= <[u8]>::len(self) {
+            return;
+        }
+        let row_end = offset.saturating_add(row_bytes).min(<[u8]>::len(self));
+        for chunk in self[offset..row_end].chunks_exact_mut(pixel.len()) {
+            chunk.copy_from_slice(pixel);
+        }
+    }
+}
+
+/// Bounds-checked volatile MMIO framebuffer region.
+///
+/// Writes directly through raw pointers via `core::ptr::write_volatile` without
+/// creating a `&mut [u8]` reference over device MMIO memory, preventing the
+/// compiler from eliding or reordering pixel stores before halting or signaling
+/// COM1 / QEMU exit.
+pub struct MmioBuffer {
+    base: *mut u8,
+    len: usize,
+}
+
+impl MmioBuffer {
+    /// Constructs a volatile MMIO buffer covering `[base, base + len)`.
+    ///
+    /// Returns `None` if `base` is null, `len == 0`, `len > isize::MAX`, or
+    /// `base + len` wraps the address space.
+    ///
+    /// # Safety
+    /// `[base, base + len)` must point to a valid, writable, linearly mapped
+    /// MMIO/VRAM region that remains mapped and exclusively written by this
+    /// `MmioBuffer` for its entire lifetime.
+    pub unsafe fn new(base: *mut u8, len: usize) -> Option<Self> {
+        if base.is_null() || len == 0 || len > isize::MAX as usize {
+            return None;
+        }
+        base.addr().checked_add(len)?;
+        Some(Self { base, len })
+    }
+}
+
+impl FramebufferStorage for MmioBuffer {
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    fn write_bytes(&mut self, offset: usize, bytes: &[u8]) {
+        let Some(end) = offset.checked_add(bytes.len()) else {
+            return;
+        };
+        if end > self.len {
+            return;
+        }
+        // Fast path for 4-byte aligned 32bpp GOP pixels: single 32-bit volatile store.
+        if bytes.len() == 4 && (self.base.addr() + offset).is_multiple_of(4) {
+            let word = u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            // SAFETY: `offset + 4 <= self.len <= isize::MAX` and `base + len`
+            // does not wrap, so `base.add(offset)` stays inside the validated
+            // MMIO region owned by `self`.
+            let dst = unsafe { self.base.add(offset) }.cast::<u32>();
+            // SAFETY: `dst` is 4-byte aligned (checked above) and covers 4
+            // writable bytes inside the validated MMIO region.
+            unsafe { core::ptr::write_volatile(dst, word) };
+            return;
+        }
+        for (i, &byte) in bytes.iter().enumerate() {
+            // SAFETY: `offset + i < end <= self.len <= isize::MAX` and
+            // `base + len` does not wrap, so `base.add(offset + i)` stays
+            // inside the validated MMIO region.
+            let dst = unsafe { self.base.add(offset + i) };
+            // SAFETY: `dst` points to a writable byte within the validated MMIO
+            // region owned by `self`.
+            unsafe { core::ptr::write_volatile(dst, byte) };
+        }
+    }
+}
+
+/// Bounds-checked text console rendering onto a linear RGB framebuffer store.
+pub struct FramebufferConsole<S> {
+    buf: S,
     info: FramebufferInfo,
     fg: Rgb,
     bg: Rgb,
@@ -143,9 +275,18 @@ pub struct FramebufferConsole<'a> {
     cursor_row: usize,
 }
 
-impl<'a> FramebufferConsole<'a> {
-    /// Creates a console at 1× scale with zero margins and default colors.
+impl<'a> FramebufferConsole<&'a mut [u8]> {
+    /// Creates a console backed by a byte slice at 1× scale with zero margins
+    /// and default colors.
     pub fn new(buf: &'a mut [u8], info: FramebufferInfo) -> Self {
+        Self::with_storage(buf, info)
+    }
+}
+
+impl<S: FramebufferStorage> FramebufferConsole<S> {
+    /// Creates a console backed by `buf` at 1× scale with zero margins and
+    /// default colors.
+    pub fn with_storage(buf: S, info: FramebufferInfo) -> Self {
         Self {
             buf,
             info,
@@ -237,7 +378,7 @@ impl<'a> FramebufferConsole<'a> {
             return false;
         }
         let packed = self.info.format.pack(color).to_le_bytes();
-        self.buf[offset..end].copy_from_slice(&packed[..bpp_bytes]);
+        self.buf.write_bytes(offset, &packed[..bpp_bytes]);
         true
     }
 
@@ -256,10 +397,7 @@ impl<'a> FramebufferConsole<'a> {
                 if row_start >= self.buf.len() {
                     break;
                 }
-                let row_end = row_start.saturating_add(row_bytes).min(self.buf.len());
-                for chunk in self.buf[row_start..row_end].chunks_exact_mut(bpp_bytes) {
-                    chunk.copy_from_slice(px);
-                }
+                self.buf.fill_pixels(row_start, row_bytes, px);
             }
         }
         self.cursor_col = 0;
@@ -330,7 +468,7 @@ impl<'a> FramebufferConsole<'a> {
     }
 }
 
-impl fmt::Write for FramebufferConsole<'_> {
+impl<S: FramebufferStorage> fmt::Write for FramebufferConsole<S> {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         for ch in s.chars() {
             self.write_char(ch);
@@ -531,5 +669,100 @@ mod tests {
             edid: core::ptr::null(),
         };
         assert_eq!(FramebufferInfo::from_limine(&fb), None);
+    }
+
+    #[test]
+    fn mmio_buffer_rejects_null_zero_isize_overflow_and_wraparound() {
+        // SAFETY: Invalid bounds return `None` without dereferencing the pointer.
+        assert!(unsafe { MmioBuffer::new(core::ptr::null_mut(), 64) }.is_none());
+
+        let mut backing = [0u8; 16];
+        // SAFETY: `len == 0` returns `None` without dereferencing.
+        assert!(unsafe { MmioBuffer::new(backing.as_mut_ptr(), 0) }.is_none());
+
+        let hhdm = core::ptr::without_provenance_mut::<u8>(0xffff_8000_0000_0000);
+        // SAFETY: `len > isize::MAX` returns `None` without dereferencing.
+        assert!(unsafe { MmioBuffer::new(hhdm, (isize::MAX as usize) + 1) }.is_none());
+
+        let wrapping = core::ptr::without_provenance_mut::<u8>(usize::MAX - 15);
+        // SAFETY: Wrapping `base + len` returns `None` without dereferencing.
+        assert!(unsafe { MmioBuffer::new(wrapping, 16) }.is_none());
+    }
+
+    #[test]
+    fn mmio_buffer_renders_volatile_32bpp_padded_and_unaligned_24bpp() {
+        // 32bpp aligned fast path with inter-scanline pitch padding preserved.
+        let width = 16;
+        let height = 10;
+        let pitch = width * 4 + 8;
+        let sentinel = 0x5au8;
+        let mut backing32 = std::vec![sentinel; height * pitch];
+        let info32 = FramebufferInfo {
+            width,
+            height,
+            pitch,
+            format: BGRX_32,
+        };
+        let fg = Rgb::new(0xaa, 0xbb, 0xcc);
+        let bg = Rgb::new(0x11, 0x22, 0x33);
+
+        {
+            // SAFETY: `backing32` stays live and unaliased for the scope of `con32`.
+            let mmio32 = unsafe { MmioBuffer::new(backing32.as_mut_ptr(), backing32.len()) }
+                .expect("valid MMIO bounds");
+            let mut con32 = FramebufferConsole::with_storage(mmio32, info32).with_colors(fg, bg);
+            con32.clear();
+            write!(con32, "M0").unwrap();
+        }
+
+        let fg_bytes = BGRX_32.pack(fg).to_le_bytes();
+        let bg_bytes = BGRX_32.pack(bg).to_le_bytes();
+        assert_eq!(&backing32[0..4], &bg_bytes);
+        assert_eq!(&backing32[4..8], &fg_bytes);
+        for y in 0..height {
+            let pad_start = y * pitch + width * 4;
+            assert!(
+                backing32[pad_start..pad_start + 8]
+                    .iter()
+                    .all(|&b| b == sentinel)
+            );
+        }
+
+        // Unaligned 32bpp base (offset +1) and 24bpp both exercise the byte-wise volatile path.
+        let mut raw_unaligned32 = [0u8; 4 * 2 + 1];
+        {
+            // SAFETY: `raw_unaligned32[1..]` stays live and unaliased for the scope of `mmio`.
+            let mut mmio = unsafe {
+                MmioBuffer::new(raw_unaligned32[1..].as_mut_ptr(), raw_unaligned32.len() - 1)
+            }
+            .expect("valid unaligned 32bpp MMIO bounds");
+            mmio.write_bytes(0, &fg_bytes);
+            // Out-of-bounds write must be ignored without writing past the buffer.
+            mmio.write_bytes(6, &fg_bytes);
+        }
+        assert_eq!(raw_unaligned32[0], 0);
+        assert_eq!(&raw_unaligned32[1..5], &fg_bytes);
+        assert_eq!(&raw_unaligned32[5..9], &[0, 0, 0, 0]);
+
+        let mut raw = [0u8; 8 * 10 * 3 + 1];
+        let info24 = FramebufferInfo {
+            width: 8,
+            height: 10,
+            pitch: 8 * 3,
+            format: RGB_24,
+        };
+        {
+            // SAFETY: `raw[1..]` stays live and unaliased for the scope of `con24`.
+            let mmio24 = unsafe { MmioBuffer::new(raw[1..].as_mut_ptr(), raw.len() - 1) }
+                .expect("valid unaligned 24bpp MMIO bounds");
+            let mut con24 = FramebufferConsole::with_storage(mmio24, info24)
+                .with_colors(Rgb::new(0x11, 0x22, 0x33), Rgb::new(0, 0, 0));
+            con24.clear();
+            write!(con24, "M").unwrap();
+        }
+
+        assert_eq!(raw[0], 0);
+        // Pixel (1, 0) in 'M' starts at offset 3 inside `raw[1..]`, i.e., `raw[4..7]`.
+        assert_eq!(&raw[4..7], &[0x33, 0x22, 0x11]);
     }
 }

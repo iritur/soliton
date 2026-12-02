@@ -126,13 +126,16 @@ impl PortIo for X86PortRange {
             self.len
         );
         // SAFETY: `self.contains(port)` verified `port` is inside the range
-        // exclusively granted to `X86PortRange::new` in ring 0.
+        // exclusively granted to `X86PortRange::new` in ring 0. `nomem` is
+        // intentionally omitted because port I/O can have device-visible memory
+        // side effects or trigger VM exits and must stay ordered after prior
+        // MMIO writes.
         unsafe {
             core::arch::asm!(
                 "out dx, al",
                 in("dx") port,
                 in("al") value,
-                options(nomem, nostack, preserves_flags),
+                options(nostack, preserves_flags),
             );
         }
     }
@@ -147,13 +150,15 @@ impl PortIo for X86PortRange {
         );
         let value: u8;
         // SAFETY: `self.contains(port)` verified `port` is inside the range
-        // exclusively granted to `X86PortRange::new` in ring 0.
+        // exclusively granted to `X86PortRange::new` in ring 0. `nomem` is
+        // intentionally omitted so port reads stay strictly ordered with prior
+        // MMIO writes and device state transitions.
         unsafe {
             core::arch::asm!(
                 "in al, dx",
                 in("dx") port,
                 out("al") value,
-                options(nomem, nostack, preserves_flags),
+                options(nostack, preserves_flags),
             );
         }
         value
