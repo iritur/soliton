@@ -152,12 +152,10 @@ fn cmd_det_workload(args: &[String]) -> Result<(), String> {
         println!("{}", report.to_json());
     } else {
         println!(
-            "det-workload: iters={} ops={} ring_transfers={} hot_allocs={} buf_allocs={} bytes={} checksum=0x{:016x}",
+            "det-workload: iters={} ops={} ring_transfers={} bytes={} checksum=0x{:016x}",
             report.iters,
             report.ops_completed,
             report.ring_transfers,
-            report.ring_hot_loop_allocations,
-            report.buffer_allocations,
             report.bytes_processed,
             report.checksum,
         );

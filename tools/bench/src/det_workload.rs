@@ -2,9 +2,11 @@
 //! Deterministic CPU & allocation workload for host-portable count gating (ADR-019, ADR-024).
 //!
 //! Observes ZERO wall-clock time and ZERO ambient randomness: identical input
-//! `iters` produces the exact same `checksum`, `ops_completed`, `bytes_processed`,
-//! and `buffer_allocations` on every machine, and gives `valgrind --tool=callgrind`
-//! a stable, reproducible instruction-count target.
+//! `iters` produces the exact same `checksum`, `ops_completed`, `ring_transfers`,
+//! and `bytes_processed` on every machine, and gives `valgrind --tool=callgrind`
+//! (instruction count) and `valgrind --tool=dhat` (real heap allocation blocks
+//! and bytes, including zero-allocation enforcement for `run_ring_hot_loop`) a
+//! stable, reproducible target without requiring `unsafe impl GlobalAlloc`.
 
 use std::collections::BTreeMap;
 use std::hint::black_box;
@@ -70,27 +72,27 @@ fn xorshift64(state: &mut u64) -> u64 {
 }
 
 /// Deterministic counts emitted by `run_det_workload`.
+///
+/// Heap allocation counts are measured externally by `valgrind --tool=dhat` in
+/// `tools/scripts/bench.py --count-gate` because `soliton-bench` inherits
+/// workspace `#![forbid(unsafe_code)]` and cannot install an `unsafe impl GlobalAlloc`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DetWorkloadReport {
     pub iters: u64,
     pub checksum: u64,
     pub ops_completed: u64,
     pub ring_transfers: u64,
-    pub ring_hot_loop_allocations: u64,
-    pub buffer_allocations: u64,
     pub bytes_processed: u64,
 }
 
 impl DetWorkloadReport {
     pub fn to_json(&self) -> String {
         format!(
-            "{{\"iters\": {}, \"checksum\": {}, \"ops_completed\": {}, \"ring_transfers\": {}, \"ring_hot_loop_allocations\": {}, \"buffer_allocations\": {}, \"bytes_processed\": {}}}",
+            "{{\"iters\": {}, \"checksum\": {}, \"ops_completed\": {}, \"ring_transfers\": {}, \"bytes_processed\": {}}}",
             self.iters,
             self.checksum,
             self.ops_completed,
             self.ring_transfers,
-            self.ring_hot_loop_allocations,
-            self.buffer_allocations,
             self.bytes_processed,
         )
     }
@@ -122,16 +124,16 @@ impl DetWorkloadReport {
         };
         vec![
             make(
-                "det_ring_hot_loop_allocations",
-                "SPSC ring hot-loop heap allocations (must stay 0)",
-                self.ring_hot_loop_allocations,
-                "allocations",
+                "det_ring_transfers",
+                "Deterministic SPSC ring transfers completed",
+                self.ring_transfers,
+                "transfers",
             ),
             make(
-                "det_buffer_allocations",
-                "Deterministic workload explicit buffer allocations",
-                self.buffer_allocations,
-                "allocations",
+                "det_ops_completed",
+                "Deterministic workload total operations completed",
+                self.ops_completed,
+                "ops",
             ),
             make(
                 "det_bytes_processed",
@@ -143,24 +145,25 @@ impl DetWorkloadReport {
     }
 }
 
-/// Execute the deterministic CPU/allocation workload with zero ambient time or randomness.
-pub fn run_det_workload(iters: u64) -> Result<DetWorkloadReport, String> {
-    let iters = iters.max(1);
-    let mut rng = FIXED_SEED;
+/// Phase 1: Fixed-capacity SPSC ring transfers.
+///
+/// Kept `#[inline(never)]` so `valgrind --tool=dhat` attributes any accidental
+/// heap allocation inside this hot loop directly to `run_ring_hot_loop`.
+#[inline(never)]
+fn run_ring_hot_loop(iters: u64, rng: &mut u64) -> Result<(u64, u64, u64, u64), String> {
+    let iters = black_box(iters);
     let mut ring = FixedRing::new();
     let mut checksum: u64 = 0;
     let mut ring_transfers: u64 = 0;
     let mut ops_completed: u64 = 0;
     let mut bytes_processed: u64 = 0;
-    let mut buffer_allocations: u64 = 0;
 
-    // Phase 1: Fixed-capacity SPSC ring transfers — zero heap allocations inside hot loop.
     let batch = 64u64;
     let mut remaining = iters;
     while remaining > 0 {
         let n = remaining.min(batch);
         for _ in 0..n {
-            let v = xorshift64(&mut rng);
+            let v = xorshift64(rng);
             let pushed = ring.push(v);
             debug_assert!(pushed);
             ops_completed += 1;
@@ -174,25 +177,42 @@ pub fn run_det_workload(iters: u64) -> Result<DetWorkloadReport, String> {
         }
         remaining -= n;
     }
-    let ring_hot_loop_allocations: u64 = 0;
+
+    Ok(black_box((
+        checksum,
+        ring_transfers,
+        ops_completed,
+        bytes_processed,
+    )))
+}
+
+/// Execute the deterministic CPU/allocation workload with zero ambient time or randomness.
+///
+/// Kept `#[inline(never)]` so `valgrind --tool=dhat` attributes workload heap
+/// allocations directly to `run_det_workload`.
+#[inline(never)]
+pub fn run_det_workload(iters: u64) -> Result<DetWorkloadReport, String> {
+    let iters = iters.max(1);
+    let mut rng = FIXED_SEED;
+
+    // Phase 1: Fixed-capacity SPSC ring transfers — zero heap allocations inside hot loop.
+    let (mut checksum, ring_transfers, mut ops_completed, mut bytes_processed) =
+        run_ring_hot_loop(iters, &mut rng)?;
 
     // Phase 2: Deterministic quantile distribution over 1,024 synthetic samples.
     let mut sample_buf = Vec::with_capacity(QUANTILE_SAMPLES);
-    buffer_allocations += 1;
     for _ in 0..QUANTILE_SAMPLES {
         let v = (xorshift64(&mut rng) % 100_000) as f64 / 100.0;
         sample_buf.push(v);
         ops_completed += 1;
     }
     let dist = Distribution::from_samples(&sample_buf, "ns")?;
-    buffer_allocations += 1; // Distribution::from_samples sorts one cloned Vec<f64>.
     checksum ^= dist.p50.to_bits() ^ dist.p95.to_bits() ^ dist.p99.to_bits();
     bytes_processed += (QUANTILE_SAMPLES * 8) as u64;
 
     // Phase 3: Deterministic ClaimSuite TOML serialize + parse round-trip.
     let fixture = build_det_fixture(dist);
     let toml_text = fixture.to_toml();
-    buffer_allocations += 1; // Serialized TOML buffer.
     let parsed = ClaimSuite::from_toml(&toml_text)?;
     if parsed != fixture {
         return Err("deterministic TOML round-trip mismatch".into());
@@ -208,8 +228,6 @@ pub fn run_det_workload(iters: u64) -> Result<DetWorkloadReport, String> {
         checksum,
         ops_completed,
         ring_transfers,
-        ring_hot_loop_allocations,
-        buffer_allocations,
         bytes_processed,
     })
 }
@@ -268,8 +286,7 @@ mod tests {
         let b = run_det_workload(DEFAULT_DET_ITERS).expect("run B");
         assert_eq!(a, b);
         assert_eq!(a.ring_transfers, DEFAULT_DET_ITERS);
-        assert_eq!(a.ring_hot_loop_allocations, 0);
-        assert_eq!(a.buffer_allocations, 3);
+        assert_eq!(a.ops_completed, DEFAULT_DET_ITERS * 2 + 1_024 + 1);
         assert!(a.bytes_processed > DEFAULT_DET_ITERS * 8);
         assert_eq!(a.to_claim_entries().len(), 3);
     }

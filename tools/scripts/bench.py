@@ -48,17 +48,35 @@ BENCH_BIN_REL = Path("target") / "release" / "soliton-bench"
 CLAIM_SCHEMA_VERSION = 1
 
 # Deterministic count-gate bounds for `soliton-bench det-workload --iters 4096`.
-# Instruction count measured ~1.003M on Linux x86_64 release; ceiling allows minor
-# compiler/libc variance across hosts while catching algorithmic regressions.
+# Instruction count (~1.003M Ir via callgrind) and real heap allocations (~260
+# blocks / ~37 KiB under `run_det_workload`, 0 blocks in `run_ring_hot_loop`
+# via valgrind DHAT) allow minor compiler/libc variance across hosts while
+# catching algorithmic and allocation regressions.
 DET_WORKLOAD_ITERS = 4096
 DET_EXPECTED_RING_TRANSFERS = 4096
 DET_EXPECTED_OPS = 9217
-DET_MAX_HOT_LOOP_ALLOCS = 0
-DET_MAX_BUFFER_ALLOCS = 3
+DET_MAX_RING_HOT_LOOP_ALLOC_BLOCKS = 0
+DET_MAX_WORKLOAD_ALLOC_BLOCKS = 320
+DET_MAX_WORKLOAD_ALLOC_BYTES = 48_000
+DET_MAX_TOTAL_ALLOC_BLOCKS = 350
 DET_MIN_BYTES_PROCESSED = 40_000
 DET_MAX_CALLGRIND_IR = 2_500_000
+DET_WORKLOAD_SYMBOL = "soliton_bench::det_workload::run_det_workload"
+DET_RING_HOT_LOOP_SYMBOL = "soliton_bench::det_workload::run_ring_hot_loop"
 
 CALLGRIND_SUMMARY_RE = re.compile(r"^summary:\s*(\d+)\s*$", re.MULTILINE)
+
+
+@dataclass(frozen=True)
+class DhatAllocSummary:
+    """Real heap allocation counts parsed from `valgrind --tool=dhat` JSON."""
+
+    total_blocks: int
+    total_bytes: int
+    workload_blocks: int
+    workload_bytes: int
+    ring_hot_loop_blocks: int
+    ring_hot_loop_bytes: int
 
 
 class CrossMachineWallClockError(ValueError):
@@ -480,6 +498,64 @@ def parse_callgrind_ir(callgrind_text: str) -> int:
     if not match:
         raise ValueError("callgrind output missing `summary: <Ir>` line")
     return int(match.group(1))
+
+
+def parse_dhat_allocations(payload: dict[str, Any]) -> DhatAllocSummary:
+    """Parse real heap allocation block & byte counts from `valgrind --tool=dhat` JSON.
+
+    Fails closed if `run_det_workload` is absent from DHAT attribution so stripped
+    binaries cannot trivially pass with 0 attributed allocations.
+    """
+    pps = payload.get("pps")
+    ftbl = payload.get("ftbl")
+    if not isinstance(pps, list) or not isinstance(ftbl, list):
+        raise ValueError("DHAT JSON missing `pps` or `ftbl` arrays")
+
+    total_blocks = 0
+    total_bytes = 0
+    workload_blocks = 0
+    workload_bytes = 0
+    ring_hot_loop_blocks = 0
+    ring_hot_loop_bytes = 0
+
+    for pp in pps:
+        if not isinstance(pp, dict):
+            raise ValueError("DHAT `pps` entry is not an object")
+        blocks = int(pp["tbk"])
+        nbytes = int(pp["tb"])
+        frames_idx = pp.get("fs", [])
+        if not isinstance(frames_idx, list):
+            raise ValueError("DHAT `pps` entry missing `fs` frame list")
+        frames: list[str] = []
+        for idx in frames_idx:
+            f_idx = int(idx)
+            if not (0 <= f_idx < len(ftbl)):
+                raise ValueError(f"DHAT frame index {f_idx} out of range (ftbl len={len(ftbl)})")
+            frames.append(str(ftbl[f_idx]))
+
+        total_blocks += blocks
+        total_bytes += nbytes
+        if any(DET_WORKLOAD_SYMBOL in frame for frame in frames):
+            workload_blocks += blocks
+            workload_bytes += nbytes
+        if any(DET_RING_HOT_LOOP_SYMBOL in frame for frame in frames):
+            ring_hot_loop_blocks += blocks
+            ring_hot_loop_bytes += nbytes
+
+    if workload_blocks == 0:
+        raise ValueError(
+            f"DHAT JSON attributed 0 heap allocations to `{DET_WORKLOAD_SYMBOL}`; "
+            "refusing fail-open count gate (check symbol visibility)"
+        )
+
+    return DhatAllocSummary(
+        total_blocks=total_blocks,
+        total_bytes=total_bytes,
+        workload_blocks=workload_blocks,
+        workload_bytes=workload_bytes,
+        ring_hot_loop_blocks=ring_hot_loop_blocks,
+        ring_hot_loop_bytes=ring_hot_loop_bytes,
+    )
 
 
 def parse_hyperfine_times_ms(payload: dict[str, Any]) -> list[float]:
@@ -1076,7 +1152,7 @@ def run_count_gate() -> int:
     """Run deterministic instruction & allocation count gates cleanly on host (ADR-019, ADR-024)."""
     bench_bin = _ensure_release_bench_bin()
 
-    # 1. Pure-Rust deterministic op/allocation/byte count assertions.
+    # 1. Pure-Rust deterministic operation & byte count assertions.
     det_proc = subprocess.run(
         [str(bench_bin), "det-workload", "--iters", str(DET_WORKLOAD_ITERS), "--json"],
         cwd=REPO_ROOT,
@@ -1098,26 +1174,18 @@ def run_count_gate() -> int:
         )
     if int(det["ops_completed"]) != DET_EXPECTED_OPS:
         failures.append(f"ops_completed={det['ops_completed']} != expected {DET_EXPECTED_OPS}")
-    if int(det["ring_hot_loop_allocations"]) > DET_MAX_HOT_LOOP_ALLOCS:
-        failures.append(
-            f"ring_hot_loop_allocations={det['ring_hot_loop_allocations']} > ceiling {DET_MAX_HOT_LOOP_ALLOCS}"
-        )
-    if int(det["buffer_allocations"]) > DET_MAX_BUFFER_ALLOCS:
-        failures.append(
-            f"buffer_allocations={det['buffer_allocations']} > ceiling {DET_MAX_BUFFER_ALLOCS}"
-        )
     if int(det["bytes_processed"]) < DET_MIN_BYTES_PROCESSED:
         failures.append(
             f"bytes_processed={det['bytes_processed']} < minimum {DET_MIN_BYTES_PROCESSED}"
         )
 
-    # 2. Deterministic instruction-count gate via `valgrind --tool=callgrind`.
+    # 2. Deterministic instruction-count (callgrind) & real heap-allocation (DHAT) gates.
     valgrind_bin = shutil.which("valgrind")
     if not valgrind_bin:
         print("FAIL: `valgrind` not found on PATH; required for --count-gate", file=sys.stderr)
         return 1
 
-    with tempfile.TemporaryDirectory(prefix="soliton-callgrind-") as td:
+    with tempfile.TemporaryDirectory(prefix="soliton-valgrind-") as td:
         cg_out = Path(td) / "callgrind.out"
         cg_proc = subprocess.run(
             [
@@ -1144,13 +1212,70 @@ def run_count_gate() -> int:
             return 1
         ir_count = parse_callgrind_ir(cg_out.read_text(encoding="utf-8"))
 
+        dhat_out = Path(td) / "dhat.json"
+        dhat_proc = subprocess.run(
+            [
+                valgrind_bin,
+                "--tool=dhat",
+                f"--dhat-out-file={dhat_out}",
+                str(bench_bin),
+                "det-workload",
+                "--iters",
+                str(DET_WORKLOAD_ITERS),
+            ],
+            cwd=REPO_ROOT,
+            shell=False,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=120,
+        )
+        if dhat_proc.returncode != 0 or not dhat_out.is_file():
+            print(
+                f"FAIL: valgrind dhat exited {dhat_proc.returncode}:\n{dhat_proc.stderr}",
+                file=sys.stderr,
+            )
+            return 1
+        dhat = parse_dhat_allocations(json.loads(dhat_out.read_text(encoding="utf-8")))
+
     if ir_count > DET_MAX_CALLGRIND_IR:
         failures.append(f"callgrind Ir={ir_count:,} > ceiling {DET_MAX_CALLGRIND_IR:,}")
+    if dhat.ring_hot_loop_blocks > DET_MAX_RING_HOT_LOOP_ALLOC_BLOCKS:
+        failures.append(
+            f"dhat ring_hot_loop_blocks={dhat.ring_hot_loop_blocks} "
+            f"({dhat.ring_hot_loop_bytes} B) > ceiling {DET_MAX_RING_HOT_LOOP_ALLOC_BLOCKS}"
+        )
+    if dhat.workload_blocks > DET_MAX_WORKLOAD_ALLOC_BLOCKS:
+        failures.append(
+            f"dhat workload_blocks={dhat.workload_blocks} > ceiling {DET_MAX_WORKLOAD_ALLOC_BLOCKS}"
+        )
+    if dhat.workload_bytes > DET_MAX_WORKLOAD_ALLOC_BYTES:
+        failures.append(
+            f"dhat workload_bytes={dhat.workload_bytes:,} > ceiling {DET_MAX_WORKLOAD_ALLOC_BYTES:,}"
+        )
+    if dhat.total_blocks > DET_MAX_TOTAL_ALLOC_BLOCKS:
+        failures.append(
+            f"dhat total_blocks={dhat.total_blocks} > ceiling {DET_MAX_TOTAL_ALLOC_BLOCKS}"
+        )
 
     print("Soliton Deterministic Count Gate (ADR-019 / ADR-024)")
     print(f"  callgrind_ir               : {ir_count:>12,} instructions  (ceiling <= {DET_MAX_CALLGRIND_IR:,})")
-    print(f"  ring_hot_loop_allocations  : {det['ring_hot_loop_allocations']:>12} allocations   (ceiling <= {DET_MAX_HOT_LOOP_ALLOCS})")
-    print(f"  buffer_allocations         : {det['buffer_allocations']:>12} allocations   (ceiling <= {DET_MAX_BUFFER_ALLOCS})")
+    print(
+        f"  dhat_ring_hot_loop_allocs  : {dhat.ring_hot_loop_blocks:>12} blocks        "
+        f"(ceiling <= {DET_MAX_RING_HOT_LOOP_ALLOC_BLOCKS})"
+    )
+    print(
+        f"  dhat_workload_alloc_blocks : {dhat.workload_blocks:>12} blocks        "
+        f"(ceiling <= {DET_MAX_WORKLOAD_ALLOC_BLOCKS})"
+    )
+    print(
+        f"  dhat_workload_alloc_bytes  : {dhat.workload_bytes:>12,} bytes         "
+        f"(ceiling <= {DET_MAX_WORKLOAD_ALLOC_BYTES:,})"
+    )
+    print(
+        f"  dhat_total_alloc_blocks    : {dhat.total_blocks:>12} blocks        "
+        f"(ceiling <= {DET_MAX_TOTAL_ALLOC_BLOCKS})"
+    )
     print(f"  ring_transfers             : {det['ring_transfers']:>12} transfers     (exact   == {DET_EXPECTED_RING_TRANSFERS})")
     print(f"  ops_completed              : {det['ops_completed']:>12} ops           (exact   == {DET_EXPECTED_OPS})")
     print(f"  bytes_processed            : {det['bytes_processed']:>12} bytes         (floor   >= {DET_MIN_BYTES_PROCESSED})")
@@ -1378,6 +1503,52 @@ def run_selftest() -> int:
         fio_dropped_sync = "sync.lat_ns" in str(exc)
     assert fio_dropped_sync, "fio payload with uncaptured sync.lat_ns MUST be rejected"
 
+    # 9. DHAT real heap-allocation parser: positive, hot-loop regression detection, fail-closed missing symbol.
+    dhat_clean = parse_dhat_allocations(
+        {
+            "ftbl": [
+                "0x100: malloc (vgpreload_dhat.so)",
+                "0x200: soliton_bench::det_workload::run_det_workload (in soliton-bench)",
+                "0x300: std::rt::lang_start (in soliton-bench)",
+            ],
+            "pps": [
+                {"tbk": 260, "tb": 37_277, "fs": [0, 1]},
+                {"tbk": 16, "tb": 3_954, "fs": [0, 2]},
+            ],
+        }
+    )
+    assert dhat_clean.total_blocks == 276 and dhat_clean.total_bytes == 41_231
+    assert dhat_clean.workload_blocks == 260 and dhat_clean.workload_bytes == 37_277
+    assert dhat_clean.ring_hot_loop_blocks == 0 and dhat_clean.ring_hot_loop_bytes == 0
+
+    dhat_hot_alloc = parse_dhat_allocations(
+        {
+            "ftbl": [
+                "0x100: malloc (vgpreload_dhat.so)",
+                "0x200: soliton_bench::det_workload::run_ring_hot_loop (in soliton-bench)",
+                "0x300: soliton_bench::det_workload::run_det_workload (in soliton-bench)",
+            ],
+            "pps": [
+                {"tbk": 4, "tb": 256, "fs": [0, 1, 2]},
+                {"tbk": 100, "tb": 12_000, "fs": [0, 2]},
+            ],
+        }
+    )
+    assert dhat_hot_alloc.ring_hot_loop_blocks == 4 and dhat_hot_alloc.ring_hot_loop_bytes == 256
+    assert dhat_hot_alloc.workload_blocks == 104
+
+    dhat_stripped = False
+    try:
+        parse_dhat_allocations(
+            {
+                "ftbl": ["0x100: malloc (vgpreload_dhat.so)", "0x200: ??? (in soliton-bench)"],
+                "pps": [{"tbk": 276, "tb": 41_231, "fs": [0, 1]}],
+            }
+        )
+    except ValueError as exc:
+        dhat_stripped = DET_WORKLOAD_SYMBOL in str(exc)
+    assert dhat_stripped, "DHAT output missing run_det_workload symbol MUST fail closed"
+
     print(
         "bench selftest: OK (quantiles + ADR-019 cross-machine wall refusal + "
         "cross-machine count acceptance + TOML round-trip + parsers + tables)"
@@ -1426,7 +1597,7 @@ def main() -> int:
     parser.add_argument(
         "--count-gate",
         action="store_true",
-        help="Run deterministic valgrind/callgrind instruction & pure-Rust allocation count gates.",
+        help="Run deterministic valgrind callgrind (Ir) & DHAT (heap allocation) count gates.",
     )
     parser.add_argument(
         "--compare",

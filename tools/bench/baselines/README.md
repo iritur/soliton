@@ -39,11 +39,12 @@ python3 -I tools/scripts/bench.py --selftest
 
 1. **`gungraun` Rust crate macro integration deferred until external deps unlock.**
    M0 keeps zero external Cargo dependencies (`Cargo.lock` unchanged). Host
-   instruction-count gating runs `valgrind --tool=callgrind` directly against
-   `soliton-bench det-workload` via `tools/scripts/bench.py --count-gate` alongside
-   pure-Rust exact operation and allocation assertions, while `gungraun-runner` is
-   already installed on the development host for seamless activation once workspace
-   external dependencies are enabled.
+   instruction-count and real heap-allocation gating runs `valgrind --tool=callgrind`
+   and `valgrind --tool=dhat` directly against `soliton-bench det-workload` via
+   `tools/scripts/bench.py --count-gate` alongside pure-Rust deterministic operation
+   and byte-count assertions, while `gungraun-runner` is already installed on the
+   development host for seamless activation once workspace external dependencies are
+   enabled.
 2. **Reference VM dual Linux baselines deferred until a Linux guest image is provisioned.**
    The baselines committed here are captured on the named Linux host machine. Dual
    `linux-default` and `linux-feature-matched` baselines inside the QEMU/KVM
