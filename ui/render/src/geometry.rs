@@ -125,9 +125,21 @@ impl ScaleFactor {
     #[must_use]
     pub const fn logical_viewport(self, phys_w: u32, phys_h: u32) -> (i32, i32) {
         let (num, den) = self.ratio();
-        let lw = (phys_w * den).div_ceil(num);
-        let lh = (phys_h * den).div_ceil(num);
-        (lw as i32, lh as i32)
+        let num = num as u64;
+        let den = den as u64;
+        let lw = ((phys_w as u64) * den).div_ceil(num);
+        let lh = ((phys_h as u64) * den).div_ceil(num);
+        let lw_i32 = if lw > i32::MAX as u64 {
+            i32::MAX
+        } else {
+            lw as i32
+        };
+        let lh_i32 = if lh > i32::MAX as u64 {
+            i32::MAX
+        } else {
+            lh as i32
+        };
+        (lw_i32, lh_i32)
     }
 }
 
@@ -161,15 +173,43 @@ impl RectI32 {
         }
     }
 
-    /// Constructs a canvas-bounds rectangle `(0, 0, width, height)`.
+    /// Constructs a canvas-bounds rectangle `(0, 0, width, height)`, clamping dimensions
+    /// above `i32::MAX` so values never sign-wrap negative.
     #[inline]
     #[must_use]
     pub const fn from_size(width: u32, height: u32) -> Self {
+        let w = if width > i32::MAX as u32 {
+            i32::MAX
+        } else {
+            width as i32
+        };
+        let h = if height > i32::MAX as u32 {
+            i32::MAX
+        } else {
+            height as i32
+        };
         Self {
             x: 0,
             y: 0,
-            width: width as i32,
-            height: height as i32,
+            width: w,
+            height: h,
+        }
+    }
+
+    /// Fallibly constructs `(0, 0, width, height)`, returning `None` if either dimension
+    /// exceeds `i32::MAX`.
+    #[inline]
+    #[must_use]
+    pub const fn try_from_size(width: u32, height: u32) -> Option<Self> {
+        if width > i32::MAX as u32 || height > i32::MAX as u32 {
+            None
+        } else {
+            Some(Self {
+                x: 0,
+                y: 0,
+                width: width as i32,
+                height: height as i32,
+            })
         }
     }
 
@@ -644,5 +684,27 @@ mod tests {
         assert!(out.is_valid());
         assert_eq!(out.a, 255);
         assert!(out.r > bg.r && out.r < 200);
+    }
+
+    #[test]
+    fn from_size_and_logical_viewport_never_overflow_or_wrap_negative() {
+        let clamped = RectI32::from_size(u32::MAX, (i32::MAX as u32) + 1);
+        assert!(clamped.is_valid());
+        assert_eq!(clamped.width, i32::MAX);
+        assert_eq!(clamped.height, i32::MAX);
+
+        assert_eq!(RectI32::try_from_size(u32::MAX, 100), None);
+        assert_eq!(RectI32::try_from_size(100, (i32::MAX as u32) + 1), None);
+        assert_eq!(
+            RectI32::try_from_size(1920, 1080),
+            Some(RectI32::new(0, 0, 1920, 1080))
+        );
+
+        for scale in ScaleFactor::ALL {
+            let (lw, lh) = scale.logical_viewport(u32::MAX, u32::MAX);
+            assert!(lw > 0 && lh > 0, "scale {scale:?} wrapped negative");
+            assert_eq!(lw, i32::MAX);
+            assert_eq!(lh, i32::MAX);
+        }
     }
 }

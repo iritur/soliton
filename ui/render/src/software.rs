@@ -6,6 +6,8 @@
 //! [`crate::scratch::FrameScratch`] buffers so warmed frames perform zero tracked
 //! scratch allocations.
 
+use core::fmt;
+
 use crate::command::{
     CommandBackend, DrawCommand, MAX_CLIP_DEPTH, ReplayReport, ValidatedStream, ValidationError,
 };
@@ -16,6 +18,71 @@ use crate::scratch::GlyphRun;
 /// Maximum clip stack entries supported without heap allocation (base damage clip + `MAX_CLIP_DEPTH`).
 const MAX_STACK_CLIPS: usize = MAX_CLIP_DEPTH + 1;
 
+/// Error returned when a pixel target or image buffer has invalid dimensions,
+/// insufficient bytes, or exceeds `ImageStore`'s `u16` handle capacity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BufferError {
+    /// Width or height exceeds `i32::MAX`, or `width * height * 4` overflows `usize`.
+    InvalidDimensions { width: u32, height: u32 },
+    /// Backing pixel slice is shorter than `width * height * 4` bytes.
+    BufferTooShort {
+        required_bytes: usize,
+        available_bytes: usize,
+    },
+    /// `ImageStore` already holds `u16::MAX as usize + 1` images.
+    ImageStoreFull { max_images: usize },
+}
+
+impl fmt::Display for BufferError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::InvalidDimensions { width, height } => write!(
+                f,
+                "pixel buffer dimensions {width}x{height} exceed i32::MAX or overflow byte length"
+            ),
+            Self::BufferTooShort {
+                required_bytes,
+                available_bytes,
+            } => write!(
+                f,
+                "pixel buffer has {available_bytes} bytes (< required {required_bytes})"
+            ),
+            Self::ImageStoreFull { max_images } => {
+                write!(f, "image store reached maximum capacity ({max_images})")
+            }
+        }
+    }
+}
+
+impl std::error::Error for BufferError {}
+
+/// Validates `width <= i32::MAX`, `height <= i32::MAX`, and computes `width * height * 4`
+/// with checked arithmetic.
+#[inline]
+fn checked_rgba8_len(width: u32, height: u32) -> Result<usize, BufferError> {
+    if width > i32::MAX as u32 || height > i32::MAX as u32 {
+        return Err(BufferError::InvalidDimensions { width, height });
+    }
+    let w = usize::try_from(width).map_err(|_| BufferError::InvalidDimensions { width, height })?;
+    let h =
+        usize::try_from(height).map_err(|_| BufferError::InvalidDimensions { width, height })?;
+    w.checked_mul(h)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or(BufferError::InvalidDimensions { width, height })
+}
+
+#[inline]
+fn validate_rgba8_buffer(width: u32, height: u32, buf: &[u8]) -> Result<usize, BufferError> {
+    let required = checked_rgba8_len(width, height)?;
+    if buf.len() < required {
+        return Err(BufferError::BufferTooShort {
+            required_bytes: required,
+            available_bytes: buf.len(),
+        });
+    }
+    Ok(required)
+}
+
 /// Pre-decoded premultiplied RGBA8 raster image kept off the frame path
 /// (`docs/plan/19-ui-library.md` §3.2).
 #[derive(Debug, Clone)]
@@ -24,6 +91,14 @@ pub struct ImageData {
     pub height: u32,
     pub opaque: bool,
     pub pixels: Vec<u8>,
+}
+
+impl ImageData {
+    /// Validates that `width` and `height` fit within `i32::MAX` and that
+    /// `pixels.len() >= width * height * 4`.
+    pub fn validate(&self) -> Result<usize, BufferError> {
+        validate_rgba8_buffer(self.width, self.height, &self.pixels)
+    }
 }
 
 /// Collection of pre-decoded images referenced by handle in [`DrawCommand::BlitImage`].
@@ -43,8 +118,9 @@ impl ImageStore {
     /// off the frame path so image-grid benchmarks exercise realistic memory reads.
     #[must_use]
     pub fn procedural_gallery(count: usize) -> Self {
-        let mut images = Vec::with_capacity(count);
-        for idx in 0..count {
+        let clamped = count.min(usize::from(u16::MAX) + 1);
+        let mut images = Vec::with_capacity(clamped);
+        for idx in 0..clamped {
             images.push(generate_procedural_thumbnail(idx as u32, 128, 96));
         }
         Self { images }
@@ -71,8 +147,20 @@ impl ImageStore {
         self.images.get(id as usize)
     }
 
-    /// Adds a custom image (primarily for unit tests).
-    pub fn push(&mut self, image: ImageData) -> u16 {
+    /// Validates `image` dimensions/buffer length and inserts it if the `u16` handle
+    /// table has room.
+    pub fn try_push(&mut self, image: ImageData) -> Result<u16, BufferError> {
+        image.validate()?;
+        let id = u16::try_from(self.images.len()).map_err(|_| BufferError::ImageStoreFull {
+            max_images: usize::from(u16::MAX) + 1,
+        })?;
+        self.images.push(image);
+        Ok(id)
+    }
+
+    /// Test-only unchecked insert used to verify `blit_image_clipped`'s defensive bounds check.
+    #[cfg(test)]
+    pub(crate) fn push_unchecked_for_test(&mut self, image: ImageData) -> u16 {
         let id = self.images.len() as u16;
         self.images.push(image);
         id
@@ -165,15 +253,21 @@ pub struct SoftwareBackend<'a> {
 }
 
 impl<'a> SoftwareBackend<'a> {
-    /// Creates a software rasterizer bound to premultiplied RGBA8 target `fb`.
-    #[must_use]
-    pub fn new(width: u32, height: u32, fb: &'a mut [u8], resources: RasterResources<'a>) -> Self {
-        Self {
+    /// Creates a software rasterizer bound to premultiplied RGBA8 target `fb`,
+    /// validating `width <= i32::MAX`, `height <= i32::MAX`, and `fb.len() >= width * height * 4`.
+    pub fn new(
+        width: u32,
+        height: u32,
+        fb: &'a mut [u8],
+        resources: RasterResources<'a>,
+    ) -> Result<Self, BufferError> {
+        validate_rgba8_buffer(width, height, fb)?;
+        Ok(Self {
             width,
             height,
             fb,
             resources,
-        }
+        })
     }
 
     /// Returns `true` iff `stream`'s validated limits are compatible with this back end.
@@ -208,7 +302,7 @@ impl<'a> SoftwareBackend<'a> {
         if color.is_transparent() {
             return true;
         }
-        let max_r = (rect.width.min(rect.height) / 2).max(0) as u16;
+        let max_r = (rect.width.min(rect.height) / 2).clamp(0, i32::from(u16::MAX)) as u16;
         let r = radius_px.min(max_r) as i32;
         if r <= 0 {
             fill_rgba8_rect(self.fb, self.width, visible, color);
@@ -449,6 +543,9 @@ impl<'a> SoftwareBackend<'a> {
         if img.width == 0 || img.height == 0 {
             return false;
         }
+        if img.validate().is_err() {
+            return false;
+        }
 
         let dst_w = dst_rect.width as u64;
         let dst_h = dst_rect.height as u64;
@@ -460,10 +557,10 @@ impl<'a> SoftwareBackend<'a> {
         let max_sy = (img.height - 1) as usize;
         let fast_opaque = img.opaque && alpha == 255;
 
-        let x_offset = (vis.x - dst_rect.x) as u64;
-        let y_offset = (vis.y - dst_rect.y) as u64;
-        let u_start = x_offset.saturating_mul(u_step) + (u_step >> 1);
-        let mut v_acc = y_offset.saturating_mul(v_step) + (v_step >> 1);
+        let x_offset = (i64::from(vis.x) - i64::from(dst_rect.x)) as u64;
+        let y_offset = (i64::from(vis.y) - i64::from(dst_rect.y)) as u64;
+        let u_start = x_offset.saturating_mul(u_step).saturating_add(u_step >> 1);
+        let mut v_acc = y_offset.saturating_mul(v_step).saturating_add(v_step >> 1);
 
         let vis_x0 = vis.x as usize;
         let vis_w = vis.width as usize;
@@ -471,10 +568,15 @@ impl<'a> SoftwareBackend<'a> {
         for dy in 0..(vis.height as usize) {
             let sy = ((v_acc >> 16) as usize).min(max_sy);
             v_acc = v_acc.saturating_add(v_step);
-            let src_row = &img.pixels[sy * src_stride..(sy + 1) * src_stride];
+            let src_start = sy * src_stride;
+            let Some(src_row) = img.pixels.get(src_start..src_start + src_stride) else {
+                return false;
+            };
             let dst_y = (vis.y as usize) + dy;
             let dst_row_start = dst_y * dst_stride + vis_x0 * 4;
-            let dst_row = &mut self.fb[dst_row_start..dst_row_start + vis_w * 4];
+            let Some(dst_row) = self.fb.get_mut(dst_row_start..dst_row_start + vis_w * 4) else {
+                return false;
+            };
 
             let mut u_acc = u_start;
             if fast_opaque {
@@ -656,7 +758,9 @@ pub fn composite_damage(
     composite_rgba8: &mut [u8],
     damage: &[RectI32],
     overlay: &OverlaySpec,
-) {
+) -> Result<(), BufferError> {
+    validate_rgba8_buffer(width, height, scene_rgba8)?;
+    validate_rgba8_buffer(width, height, composite_rgba8)?;
     let canvas = RectI32::from_size(width, height);
     let stride = (width as usize) * 4;
 
@@ -686,6 +790,7 @@ pub fn composite_damage(
             draw_cursor_sprite(composite_rgba8, width, overlay, cur_vis);
         }
     }
+    Ok(())
 }
 
 /// Phase 5 (`Present`): converts damaged pixels from premultiplied `RGBA8` to
@@ -696,7 +801,9 @@ pub fn present_damage(
     composite_rgba8: &[u8],
     scanout_bgrx8: &mut [u8],
     damage: &[RectI32],
-) {
+) -> Result<(), BufferError> {
+    validate_rgba8_buffer(width, height, composite_rgba8)?;
+    validate_rgba8_buffer(width, height, scanout_bgrx8)?;
     let canvas = RectI32::from_size(width, height);
     let stride = (width as usize) * 4;
 
@@ -723,6 +830,7 @@ pub fn present_damage(
             }
         }
     }
+    Ok(())
 }
 
 #[inline]
@@ -802,13 +910,13 @@ fn draw_cursor_sprite(fb: &mut [u8], width: u32, overlay: &OverlaySpec, vis: Rec
         return;
     }
     let stride = (width as usize) * 4;
-    let w = cr.width;
-    let h = cr.height;
+    let w = i64::from(cr.width);
+    let h = i64::from(cr.height);
+    // Triangular pointer arrow widening down to 70% height, then a slim tail.
+    let body_h = ((h * 7) / 10).max(2);
 
     for y in vis.y..(vis.y + vis.height) {
-        let ly = y - cr.y;
-        // Triangular pointer arrow widening down to 70% height, then a slim tail.
-        let body_h = ((h * 7) / 10).max(2);
+        let ly = i64::from(y) - i64::from(cr.y);
         let max_x = if ly < body_h {
             ((ly + 1) * w) / body_h
         } else {
@@ -816,7 +924,7 @@ fn draw_cursor_sprite(fb: &mut [u8], width: u32, overlay: &OverlaySpec, vis: Rec
         };
         let row_off = (y as usize) * stride;
         for x in vis.x..(vis.x + vis.width) {
-            let lx = x - cr.x;
+            let lx = i64::from(x) - i64::from(cr.x);
             if lx >= max_x {
                 continue;
             }
@@ -857,14 +965,16 @@ mod tests {
         ));
 
         let mut images = ImageStore::empty();
-        images.push(ImageData {
-            width: 2,
-            height: 2,
-            opaque: true,
-            pixels: vec![
-                10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 100, 110, 120, 255,
-            ],
-        });
+        images
+            .try_push(ImageData {
+                width: 2,
+                height: 2,
+                opaque: true,
+                pixels: vec![
+                    10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 100, 110, 120, 255,
+                ],
+            })
+            .expect("valid 2x2 image");
 
         let bounds = RectI32::from_size(width, height);
         scratch.command_stream.set_full_damage(bounds);
@@ -901,7 +1011,8 @@ mod tests {
                 atlas_pixels: scratch.glyph_atlas_pixels.as_slice(),
                 images: &images,
             },
-        );
+        )
+        .expect("valid framebuffer");
         let report = backend.replay_validated(&validated);
         assert_eq!(report.commands_executed, 4);
 
@@ -953,14 +1064,16 @@ mod tests {
             scratch.composite_rgba8.as_mut_slice(),
             dmg.as_slice(),
             &overlay,
-        );
+        )
+        .expect("valid composite buffers");
         present_damage(
             width,
             height,
             scratch.composite_rgba8.as_slice(),
             scratch.scanout_bgrx8.as_mut_slice(),
             dmg.as_slice(),
-        );
+        )
+        .expect("valid present buffers");
         // RGBA [200, 100, 50, 255] -> BGRX [50, 100, 200, 255].
         assert_eq!(
             pixel(scratch.scanout_bgrx8.as_slice(), 10, 5),
@@ -1007,7 +1120,8 @@ mod tests {
                 atlas_pixels: &[],
                 images: &images,
             },
-        );
+        )
+        .expect("valid framebuffer");
         let report = backend.replay_validated(&validated);
         assert_eq!(report.commands_executed, 1);
         assert_eq!(report.commands_culled, 1);
@@ -1051,7 +1165,7 @@ mod tests {
             unwarmed_res.validate_stream(&validated).unwrap_err(),
             ValidationError::GlyphAtlasUnwarmed { command_index: 0 }
         );
-        let mut backend = SoftwareBackend::new(width, height, &mut fb, unwarmed_res);
+        let mut backend = SoftwareBackend::new(width, height, &mut fb, unwarmed_res).expect("fb");
         let rep = backend.replay_validated(&validated);
         assert_eq!(rep.commands_executed, 0);
         assert_eq!(rep.commands_culled, 1);
@@ -1074,7 +1188,7 @@ mod tests {
                 ..
             }
         ));
-        let mut backend = SoftwareBackend::new(width, height, &mut fb, short_res);
+        let mut backend = SoftwareBackend::new(width, height, &mut fb, short_res).expect("fb");
         let rep = backend.replay_validated(&validated);
         assert_eq!(rep.commands_executed, 0);
         assert_eq!(rep.commands_culled, 1);
@@ -1099,7 +1213,7 @@ mod tests {
                 atlas_dims: (8, 8),
             }
         );
-        let mut backend = SoftwareBackend::new(width, height, &mut fb, mismatch_res);
+        let mut backend = SoftwareBackend::new(width, height, &mut fb, mismatch_res).expect("fb");
         let rep = backend.replay_validated(&validated);
         assert_eq!(rep.commands_executed, 0);
         assert_eq!(rep.commands_culled, 1);
@@ -1128,7 +1242,7 @@ mod tests {
             images: &images,
         };
         assert!(extreme_res.validate_stream(&validated).is_ok());
-        let mut backend = SoftwareBackend::new(width, height, &mut fb, extreme_res);
+        let mut backend = SoftwareBackend::new(width, height, &mut fb, extreme_res).expect("fb");
         let rep = backend.replay_validated(&validated);
         assert_eq!(rep.commands_executed, 1);
         // Verify glyph 'A' actually rendered near x in 0..8, y in 4..12 without panic.
@@ -1166,7 +1280,7 @@ mod tests {
             atlas_pixels: atlas_pixels.as_slice(),
             images: &images,
         };
-        let mut backend = SoftwareBackend::new(width, height, &mut fb, min_res);
+        let mut backend = SoftwareBackend::new(width, height, &mut fb, min_res).expect("fb");
         let rep = backend.replay_validated(&validated);
         assert_eq!(rep.commands_executed, 0);
         assert_eq!(rep.commands_culled, 1);
@@ -1252,7 +1366,8 @@ mod tests {
         let dmg = [bounds];
         let mut fb_incompat = vec![0u8; (width * height * 4) as usize];
         let incompat = ValidatedStream::from_raw_for_test(&cmds, &dmg, high_limits);
-        let mut backend_incompat = SoftwareBackend::new(width, height, &mut fb_incompat, res);
+        let mut backend_incompat =
+            SoftwareBackend::new(width, height, &mut fb_incompat, res).expect("fb");
         assert!(!backend_incompat.supports_stream(&incompat));
         let rep_incompat = backend_incompat.replay_validated(&incompat);
         assert_eq!(rep_incompat.commands_executed, 0);
@@ -1262,7 +1377,7 @@ mod tests {
         let mut fb = vec![0u8; (width * height * 4) as usize];
         let compat_limits = ValidationLimits::for_canvas(width, height, 0, 0);
         let raw_overflow = ValidatedStream::from_raw_for_test(&cmds, &dmg, compat_limits);
-        let mut backend = SoftwareBackend::new(width, height, &mut fb, res);
+        let mut backend = SoftwareBackend::new(width, height, &mut fb, res).expect("fb");
         let rep = backend.replay_validated(&raw_overflow);
         // Only the single FillRect after popping empty clip #32 executes; the two red FillRects are culled.
         assert_eq!(rep.commands_executed, 1);
@@ -1274,5 +1389,176 @@ mod tests {
         };
         assert_eq!(px(4, 4), [0, 200, 0, 255]);
         assert_eq!(px(24, 24), [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn negative_undersized_framebuffers_truncated_images_and_extreme_cursor_bounds() {
+        let atlas = GlyphAtlas::new();
+        let images = ImageStore::empty();
+        let res = RasterResources {
+            glyph_runs: &[],
+            text_buffer: &[],
+            atlas: &atlas,
+            atlas_pixels: &[],
+            images: &images,
+        };
+
+        // 1. Undersized framebuffer & >i32::MAX dimensions rejected by SoftwareBackend::new.
+        let mut short_fb = vec![0u8; 16 * 16 * 4 - 4];
+        assert_eq!(
+            SoftwareBackend::new(16, 16, &mut short_fb, res)
+                .err()
+                .expect("must reject short fb"),
+            BufferError::BufferTooShort {
+                required_bytes: 16 * 16 * 4,
+                available_bytes: 16 * 16 * 4 - 4,
+            }
+        );
+        assert_eq!(
+            SoftwareBackend::new(u32::MAX, 1, &mut short_fb, res)
+                .err()
+                .expect("must reject >i32::MAX width"),
+            BufferError::InvalidDimensions {
+                width: u32::MAX,
+                height: 1,
+            }
+        );
+
+        // 2. Undersized buffers rejected by composite_damage and present_damage.
+        let full_buf = vec![0u8; 16 * 16 * 4];
+        let mut full_dst = vec![0u8; 16 * 16 * 4];
+        let mut short_dst = vec![0u8; 16 * 16 * 4 - 1];
+        let dmg = [RectI32::from_size(16, 16)];
+        let overlay = OverlaySpec {
+            hud_bar: RectI32::EMPTY,
+            hud_tint: PremulRgba8::TRANSPARENT,
+            cursor_rect: RectI32::new(-100, -100, i32::MAX, i32::MAX),
+            cursor_fill: PremulRgba8::opaque(255, 255, 255),
+            cursor_outline: PremulRgba8::opaque(0, 0, 0),
+        };
+        assert_eq!(
+            composite_damage(16, 16, &short_fb, &mut full_dst, &dmg, &overlay).unwrap_err(),
+            BufferError::BufferTooShort {
+                required_bytes: 16 * 16 * 4,
+                available_bytes: 16 * 16 * 4 - 4,
+            }
+        );
+        assert_eq!(
+            composite_damage(16, 16, &full_buf, &mut short_dst, &dmg, &overlay).unwrap_err(),
+            BufferError::BufferTooShort {
+                required_bytes: 16 * 16 * 4,
+                available_bytes: 16 * 16 * 4 - 1,
+            }
+        );
+        assert_eq!(
+            present_damage(16, 16, &short_fb, &mut full_dst, &dmg).unwrap_err(),
+            BufferError::BufferTooShort {
+                required_bytes: 16 * 16 * 4,
+                available_bytes: 16 * 16 * 4 - 4,
+            }
+        );
+        assert_eq!(
+            present_damage(16, 16, &full_buf, &mut short_dst, &dmg).unwrap_err(),
+            BufferError::BufferTooShort {
+                required_bytes: 16 * 16 * 4,
+                available_bytes: 16 * 16 * 4 - 1,
+            }
+        );
+
+        // Extreme cursor_rect (width=i32::MAX, height=i32::MAX, negative origin) must not overflow.
+        composite_damage(16, 16, &full_buf, &mut full_dst, &dmg, &overlay)
+            .expect("extreme cursor_rect must composite safely in i64");
+
+        // 3. Truncated ImageData and >i32::MAX image dimensions rejected by ImageStore::try_push.
+        let mut store = ImageStore::empty();
+        assert_eq!(
+            store
+                .try_push(ImageData {
+                    width: 4,
+                    height: 4,
+                    opaque: true,
+                    pixels: vec![0u8; 4 * 4 * 4 - 4],
+                })
+                .unwrap_err(),
+            BufferError::BufferTooShort {
+                required_bytes: 64,
+                available_bytes: 60,
+            }
+        );
+        assert_eq!(
+            store
+                .try_push(ImageData {
+                    width: (i32::MAX as u32) + 1,
+                    height: 1,
+                    opaque: true,
+                    pixels: Vec::new(),
+                })
+                .unwrap_err(),
+            BufferError::InvalidDimensions {
+                width: (i32::MAX as u32) + 1,
+                height: 1,
+            }
+        );
+
+        // Defensive blit_image_clipped check: truncated ImageData never panics on replay.
+        let mut bad_store = ImageStore::empty();
+        bad_store.push_unchecked_for_test(ImageData {
+            width: 4,
+            height: 4,
+            opaque: true,
+            pixels: vec![0u8; 8],
+        });
+        let mut stream = RetainedCommandStream::new();
+        stream.set_full_damage(RectI32::from_size(16, 16));
+        stream.record(DrawCommand::BlitImage {
+            image_id: 0,
+            dst_rect: RectI32::new(0, 0, 16, 16),
+            alpha: 255,
+        });
+        let limits = ValidationLimits::for_canvas(16, 16, 0, 1);
+        let validated = stream.validate(&limits).expect("valid stream");
+        let mut fb = vec![0u8; 16 * 16 * 4];
+        let mut backend = SoftwareBackend::new(
+            16,
+            16,
+            &mut fb,
+            RasterResources {
+                glyph_runs: &[],
+                text_buffer: &[],
+                atlas: &atlas,
+                atlas_pixels: &[],
+                images: &bad_store,
+            },
+        )
+        .expect("valid fb");
+        let rep = backend.replay_validated(&validated);
+        assert_eq!(rep.commands_executed, 0);
+        assert_eq!(rep.commands_culled, 1);
+
+        // 4. u16 handle space exhaustion rejected cleanly instead of truncating.
+        let mut full_store = ImageStore::empty();
+        for _ in 0..=usize::from(u16::MAX) {
+            full_store
+                .try_push(ImageData {
+                    width: 0,
+                    height: 0,
+                    opaque: true,
+                    pixels: Vec::new(),
+                })
+                .expect("within u16 handle range");
+        }
+        assert_eq!(
+            full_store
+                .try_push(ImageData {
+                    width: 0,
+                    height: 0,
+                    opaque: true,
+                    pixels: Vec::new(),
+                })
+                .unwrap_err(),
+            BufferError::ImageStoreFull {
+                max_images: usize::from(u16::MAX) + 1,
+            }
+        );
     }
 }

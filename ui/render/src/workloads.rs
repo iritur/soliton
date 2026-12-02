@@ -240,7 +240,12 @@ impl FrameDriver {
         scratch: &mut FrameScratch,
         profiler: &mut FrameProfiler,
     ) -> Result<FrameSample, ValidationError> {
-        let canvas = self.config.canvas_rect();
+        let Some(canvas) = RectI32::try_from_size(self.config.width, self.config.height) else {
+            return Err(ValidationError::InvalidCanvasDimensions {
+                width: self.config.width,
+                height: self.config.height,
+            });
+        };
         let canvas_pixels = self.config.canvas_pixels();
         let full_pass = !self.initialized || self.config.mode == RedrawMode::FullRedraw;
         let overlay = self.overlay_for_frame(frame_index);
@@ -288,16 +293,14 @@ impl FrameDriver {
         validation_result?;
 
         // Phase 3: Raster (damage-clipped replay through SoftwareBackend)
-        let replay_report = active.measure_phase(Phase::Raster, scratch, |sc| {
+        let raster_result = active.measure_phase(Phase::Raster, scratch, |sc| {
             let limits = ValidationLimits::for_canvas(
                 self.config.width,
                 self.config.height,
                 sc.glyph_runs.len(),
                 self.images.len(),
             );
-            let Ok(validated) = sc.command_stream.validate(&limits) else {
-                return ReplayReport::default();
-            };
+            let validated = sc.command_stream.validate(&limits)?;
             let mut backend = SoftwareBackend::new(
                 self.config.width,
                 self.config.height,
@@ -309,12 +312,17 @@ impl FrameDriver {
                     atlas_pixels: sc.glyph_atlas_pixels.as_slice(),
                     images: &self.images,
                 },
-            );
-            validated.replay_into(&mut backend)
+            )
+            .map_err(|_| ValidationError::InvalidCanvasDimensions {
+                width: self.config.width,
+                height: self.config.height,
+            })?;
+            Ok::<ReplayReport, ValidationError>(validated.replay_into(&mut backend))
         });
+        let replay_report = raster_result?;
 
         // Phase 4: Composite (scene copy + translucent HUD + pointer sprite over compositor_damage)
-        active.measure_phase(Phase::Composite, scratch, |sc| {
+        let composite_result = active.measure_phase(Phase::Composite, scratch, |sc| {
             composite_damage(
                 self.config.width,
                 self.config.height,
@@ -322,19 +330,31 @@ impl FrameDriver {
                 sc.composite_rgba8.as_mut_slice(),
                 sc.compositor_damage.as_slice(),
                 &overlay,
-            );
+            )
         });
+        if composite_result.is_err() {
+            return Err(ValidationError::InvalidCanvasDimensions {
+                width: self.config.width,
+                height: self.config.height,
+            });
+        }
 
         // Phase 5: Present (RGBA8 -> BGRX8888 scanout conversion over compositor_damage)
-        active.measure_phase(Phase::Present, scratch, |sc| {
+        let present_result = active.measure_phase(Phase::Present, scratch, |sc| {
             present_damage(
                 self.config.width,
                 self.config.height,
                 sc.composite_rgba8.as_slice(),
                 sc.scanout_bgrx8.as_mut_slice(),
                 sc.compositor_damage.as_slice(),
-            );
+            )
         });
+        if present_result.is_err() {
+            return Err(ValidationError::InvalidCanvasDimensions {
+                width: self.config.width,
+                height: self.config.height,
+            });
+        }
 
         self.prev_cursor_rect = overlay.cursor_rect;
         let damage_pixels = exact_union_area(scratch.compositor_damage.as_slice());

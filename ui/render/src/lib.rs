@@ -33,8 +33,8 @@ pub use scratch::{
     LayoutRole, SteadyStateAllocError, TRACKED_COLLECTION_COUNT, TrackedVec,
 };
 pub use software::{
-    ImageData, ImageStore, OverlaySpec, RasterResources, SoftwareBackend, composite_damage,
-    present_damage,
+    BufferError, ImageData, ImageStore, OverlaySpec, RasterResources, SoftwareBackend,
+    composite_damage, present_damage,
 };
 pub use workloads::{
     FrameDriver, GeometryDryRun, RedrawMode, Resolution, WorkloadConfig, WorkloadKind,

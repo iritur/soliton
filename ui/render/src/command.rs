@@ -110,6 +110,10 @@ impl ValidationLimits {
 /// Reason a [`CommandStream`] failed validation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ValidationError {
+    InvalidCanvasDimensions {
+        width: u32,
+        height: u32,
+    },
     TooManyCommands {
         count: usize,
         max: usize,
@@ -185,6 +189,10 @@ pub enum ValidationError {
 impl fmt::Display for ValidationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
+            Self::InvalidCanvasDimensions { width, height } => write!(
+                f,
+                "canvas dimensions {width}x{height} exceed i32::MAX bounds"
+            ),
             Self::TooManyCommands { count, max } => {
                 write!(f, "command stream has {count} commands (max {max})")
             }
@@ -708,10 +716,15 @@ impl CommandStream for RetainedCommandStream {
             });
         }
 
-        let canvas = RectI32::from_size(
+        let Some(canvas) = RectI32::try_from_size(
             effective_limits.canvas_width,
             effective_limits.canvas_height,
-        );
+        ) else {
+            return Err(ValidationError::InvalidCanvasDimensions {
+                width: effective_limits.canvas_width,
+                height: effective_limits.canvas_height,
+            });
+        };
         for (idx, &rect) in dmg.iter().enumerate() {
             if !rect.is_valid() || !canvas.contains_rect(rect) {
                 return Err(ValidationError::InvalidDamageRect { index: idx, rect });
@@ -942,6 +955,17 @@ mod tests {
                 ..
             }
         ));
+
+        // 7. Canvas dimensions exceeding i32::MAX
+        s.clear();
+        let bad_canvas_limits = ValidationLimits::for_canvas(u32::MAX, 100, 0, 0);
+        assert_eq!(
+            s.validate(&bad_canvas_limits).unwrap_err(),
+            ValidationError::InvalidCanvasDimensions {
+                width: u32::MAX,
+                height: 100,
+            }
+        );
     }
 
     #[test]
