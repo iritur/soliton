@@ -1,9 +1,7 @@
 # Soliton workspace Cargo configuration (ADR-006, ADR-024).
-# Managed by `cargo xtask setup-cargo`; fresh checkouts build without fast linkers.
+# Project-level and machine-independent: identical on every clone and CI runner.
+# Machine-local build acceleration (fast linker) lives in ~/.cargo/config.toml —
+# write it with `cargo xtask setup-cargo`, never here.
 
 [alias]
 xtask = "run --package soliton-xtask --bin soliton-xtask --"
-
-[target.x86_64-unknown-linux-gnu]
-linker = "clang"
-rustflags = ["-Csplit-debuginfo=unpacked", "-Clink-arg=-fuse-ld=mold"]

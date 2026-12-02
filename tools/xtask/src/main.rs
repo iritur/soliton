@@ -116,14 +116,14 @@ fn cmd_selftest(root: &Path) -> Result<(), String> {
         "doctor probes exercised: {passed}/{} currently ready",
         outcomes.len()
     );
-    println!("selftest: setup-cargo template");
-    let rendered = setup::render_config(Some("mold"));
-    if rendered
-        .matches("[target.x86_64-unknown-linux-gnu]")
-        .count()
-        != 1
-    {
-        return Err("setup-cargo emitted duplicate target table".into());
+    println!("selftest: setup-cargo templates");
+    let repo_cfg = setup::render_repo_config();
+    if repo_cfg.contains("linker =") {
+        return Err("setup-cargo emitted a linker into the committed repo config".into());
+    }
+    let snippet = setup::render_user_snippet(Some("mold"));
+    if !snippet.contains("fuse-ld=mold") || !snippet.contains("[target.x86_64-unknown-linux-gnu]") {
+        return Err("setup-cargo user snippet lost its linker block".into());
     }
     println!("selftest: xtask size budget");
     let pins = toolchain::load(root)?;

@@ -8,7 +8,8 @@ xtask:toml_lite::tests::parses_sections_lists_and_inline_tables
 xtask:profile::tests::rejects_iommu_required_without_driver
 xtask:profile::tests::rejects_minimal_with_debug_tracing
 xtask:size::tests::parses_synthetic_elf64_load_segment
-xtask:setup::tests::renders_single_target_table_for_each_linker
+xtask:setup::tests::repo_config_stays_machine_independent
+xtask:setup::tests::user_merge_replaces_previous_marker_block
 xtask:lint::tests::negative_fixtures_all_fail
 policy:lint_no_shell
 policy:guard_edits
