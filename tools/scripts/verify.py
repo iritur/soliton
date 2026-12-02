@@ -25,8 +25,19 @@ import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TypedDict
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+
+
+class DiffClassification(TypedDict):
+    classes: list[str]
+    touched_crates: list[str]
+    needs_rust: bool
+    needs_python: bool
+    needs_kvm: bool
+    security_review: bool
+    min_tier: int
 
 
 @dataclass
@@ -81,7 +92,7 @@ def needs_security_review(paths: list[str]) -> bool:
                (p == "Cargo.toml" or p.endswith(("/Cargo.toml", "/manifest.toml"))) for p in paths)
 
 
-def classify_diff(paths: list[str]) -> dict[str, object]:
+def classify_diff(paths: list[str]) -> DiffClassification:
     classes: set[str] = set()
     touched_crates: set[str] = set()
     for p in paths:
@@ -201,6 +212,166 @@ def _run_cargo(wt: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
     )
 
 
+def _summarize_boot_output(stdout: str) -> str:
+    """Extract clean Soliton boot banner lines from QEMU/OVMF serial output."""
+    picked: list[str] = []
+    for raw in stdout.splitlines():
+        for prefix in ("Soliton x86-64 kernel", "profile: ", "gop: ", "M0 ok"):
+            idx = raw.find(prefix)
+            if idx != -1:
+                picked.append(raw[idx:].strip())
+                break
+    return " | ".join(picked) if picked else "booted"
+
+
+def _run_t3_profile_boots(
+    wt: Path,
+    results: list[CheckResult],
+) -> bool:
+    """T3 gate: validate profiles, reject invalid profile, build & boot all 3 profiles under QEMU/OVMF."""
+    t0 = time.monotonic()
+    prof_res = _run_cargo(wt, ["xtask", "profile", "check"])
+    ok = prof_res.returncode == 0
+    tail = (prof_res.stderr or prof_res.stdout).strip().splitlines()[-3:]
+    results.append(CheckResult("xtask profile check", ok, time.monotonic() - t0, " | ".join(tail)))
+    if not ok:
+        return False
+
+    t0 = time.monotonic()
+    bad_prof = _run_cargo(wt, ["xtask", "profile", "check", "nonexistent-profile"])
+    bad_build = _run_cargo(wt, ["xtask", "build", "--profile", "nonexistent-profile"])
+    neg_ok = bad_prof.returncode != 0 and bad_build.returncode != 0
+    results.append(
+        CheckResult(
+            "profile invalid reject",
+            neg_ok,
+            time.monotonic() - t0,
+            f"profile_rc={bad_prof.returncode} build_rc={bad_build.returncode}",
+        )
+    )
+    if not neg_ok:
+        return False
+
+    profiles: tuple[tuple[str, int, bool], ...] = (
+        ("minimal", 1, False),
+        ("desktop", 2, True),
+        ("debug", 2, True),
+    )
+    with tempfile.TemporaryDirectory(prefix="soliton-t3-") as td:
+        td_p = Path(td)
+        for prof, cpus, iommu in profiles:
+            elf = td_p / f"soliton-{prof}.elf"
+            t0 = time.monotonic()
+            b_res = _run_cargo(
+                wt,
+                ["xtask", "build", "--profile", prof, "--qemu-exit", "--release", "--out", str(elf)],
+            )
+            b_ok = b_res.returncode == 0 and elf.is_file()
+            b_lines = [ln.strip() for ln in b_res.stdout.splitlines() if ln.strip().startswith(("size ", "built:"))]
+            b_detail = " | ".join(b_lines) if b_lines else " | ".join((b_res.stderr or b_res.stdout).strip().splitlines()[-3:])
+            results.append(CheckResult(f"build kernel ({prof})", b_ok, time.monotonic() - t0, b_detail))
+            if not b_ok:
+                return False
+
+            t0 = time.monotonic()
+            iv_res = _run_py(
+                wt,
+                "tools/scripts/image.py",
+                ["--format", "vvfat", "--kernel", str(elf), "--profile", prof, "--out-dir", str(td_p)],
+            )
+            vv_dir = td_p / f"soliton-{prof}-vvfat"
+            iv_ok = iv_res.returncode == 0 and vv_dir.is_dir()
+            iv_tail = (iv_res.stderr or iv_res.stdout).strip().splitlines()[-2:]
+            results.append(CheckResult(f"image vvfat ({prof})", iv_ok, time.monotonic() - t0, " | ".join(iv_tail)))
+            if not iv_ok:
+                return False
+
+            vm_args = [
+                "--vvfat",
+                str(vv_dir),
+                "--cpus",
+                str(cpus),
+                "--ram-mib",
+                "512",
+                "--timeout",
+                "30",
+                "--expect",
+                "Soliton x86-64 kernel",
+                "--expect",
+                f"profile: {prof} |",
+                "--expect",
+                "gop: ",
+                "--expect",
+                "M0 ok",
+                "--expect-not",
+                "gop: unavailable",
+            ]
+            if iommu:
+                vm_args.append("--iommu")
+            t0 = time.monotonic()
+            vm_res = _run_py(wt, "tools/scripts/vm.py", vm_args)
+            vm_ok = vm_res.returncode == 0
+            vm_detail = (
+                _summarize_boot_output(vm_res.stdout)
+                if vm_ok
+                else " | ".join((vm_res.stderr or vm_res.stdout).strip().splitlines()[-3:])
+            )
+            results.append(CheckResult(f"boot vvfat ({prof})", vm_ok, time.monotonic() - t0, vm_detail))
+            if not vm_ok:
+                return False
+
+            if prof == "minimal":
+                t0 = time.monotonic()
+                ig_res = _run_py(
+                    wt,
+                    "tools/scripts/image.py",
+                    ["--format", "img", "--kernel", str(elf), "--profile", "minimal", "--out-dir", str(td_p)],
+                )
+                gpt_img = td_p / "soliton-minimal.img"
+                ig_ok = ig_res.returncode == 0 and gpt_img.is_file()
+                ig_tail = (ig_res.stderr or ig_res.stdout).strip().splitlines()[-2:]
+                results.append(CheckResult("image gpt (minimal)", ig_ok, time.monotonic() - t0, " | ".join(ig_tail)))
+                if not ig_ok:
+                    return False
+
+                t0 = time.monotonic()
+                bg_res = _run_py(
+                    wt,
+                    "tools/scripts/vm.py",
+                    [
+                        "--image",
+                        str(gpt_img),
+                        "--cpus",
+                        "1",
+                        "--ram-mib",
+                        "512",
+                        "--timeout",
+                        "30",
+                        "--expect",
+                        "Soliton x86-64 kernel",
+                        "--expect",
+                        "profile: minimal |",
+                        "--expect",
+                        "gop: ",
+                        "--expect",
+                        "M0 ok",
+                        "--expect-not",
+                        "gop: unavailable",
+                    ],
+                )
+                bg_ok = bg_res.returncode == 0
+                bg_detail = (
+                    _summarize_boot_output(bg_res.stdout)
+                    if bg_ok
+                    else " | ".join((bg_res.stderr or bg_res.stdout).strip().splitlines()[-3:])
+                )
+                results.append(CheckResult("boot gpt (minimal)", bg_ok, time.monotonic() - t0, bg_detail))
+                if not bg_ok:
+                    return False
+
+    return True
+
+
 def run_tier(wt: Path, tier: int, base: str, crate_filter: str | None) -> tuple[bool, list[CheckResult], list[str]]:
     results: list[CheckResult] = []
     executed_ids: set[str] = set()
@@ -316,6 +487,9 @@ def run_tier(wt: Path, tier: int, base: str, crate_filter: str | None) -> tuple[
             return False, results, missing_no_skip
         results.append(CheckResult(name="no_skip.txt", ok=True, elapsed_s=0.0, detail=f"{len(load_no_skip(wt))} required entries verified"))
 
+    if tier >= 3 and not _run_t3_profile_boots(wt, results):
+        return False, results, missing_no_skip
+
     return all(r.ok for r in results), results, missing_no_skip
 
 
@@ -348,8 +522,12 @@ def run_selftest() -> int:
         problems = check_ci_yaml_plain_scalars(td_p)
         assert any("bad.yml" in p for p in problems), f"expected bad.yml flagged, got {problems}"
         assert not any("good.yml" in p for p in problems), f"good.yml wrongly flagged: {problems}"
+    summary = _summarize_boot_output(
+        "\x1b[2JSoliton x86-64 kernel (M0.4)\nprofile: minimal | features: rings\ngop: 1280x800 @ 32bpp\nM0 ok\n"
+    )
+    assert "profile: minimal" in summary and "gop: 1280x800 @ 32bpp" in summary and "M0 ok" in summary
     print(
-        "verify selftest: OK (4 blast-radius classes + no_skip.txt loader + ci_yaml guard + security routing)"
+        "verify selftest: OK (4 blast-radius classes + no_skip.txt loader + ci_yaml guard + security routing + boot parser)"
     )
     return 0
 

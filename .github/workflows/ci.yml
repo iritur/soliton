@@ -41,6 +41,7 @@ jobs:
         run: >-
           rustup toolchain install 1.100.1 --profile minimal
           --component rustfmt --component clippy --component rust-src
+          --target x86_64-unknown-none
       - name: Run T3 verification on merged tree
         run: python3 -I tools/scripts/verify.py --tier 3 --base HEAD~1
 
@@ -54,6 +55,7 @@ jobs:
         run: >-
           rustup toolchain install 1.100.1 --profile minimal
           --component rustfmt --component clippy --component rust-src
+          --target x86_64-unknown-none
       - name: Run T3/T4 baseline checks
         run: python3 -I tools/scripts/verify.py --tier 3 --base HEAD
 
