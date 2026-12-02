@@ -1,0 +1,725 @@
+<!doctype html>
+<html lang="en" data-zcode-design>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>01 — Building a Best-in-Class Rust OS Development Environment · Soliton Journal</title>
+  <link rel="stylesheet" href="../css/style.css" />
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="site-header">
+    <div class="shell header-inner">
+      <a class="brand" href="../index.html" aria-label="Soliton Journal home">
+        <svg class="brand-mark" viewBox="0 0 30 14" fill="none" aria-hidden="true">
+          <path d="M1 11.5 C7 11.5, 10 2.5, 15 2.5 C20 2.5, 23 11.5, 29 11.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="square" />
+        </svg>
+        <span class="brand-name">Soliton</span>
+        <span class="brand-sub">Development Journal</span>
+      </a>
+      <nav aria-label="Primary">
+        <ul class="site-nav">
+          <li><a href="../index.html">Index</a></li>
+          <li><a href="../workflow/index.html">Workflow</a></li>
+          <li><a href="../milestones/index.html">Milestones</a></li>
+          <li><a href="../phases/index.html">Phases</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" class="shell article-wrap">
+    <div class="breadcrumb">
+      <a href="../index.html">&larr; Back to Index</a>
+      <span>Entry 01 · M0.1 Foundations</span>
+    </div>
+
+    <header class="article-header">
+      <p class="eyebrow">Entry № 01 · Tooling &amp; Verification</p>
+      <h1>Building a Best-in-Class Rust OS Development Environment</h1>
+      <p class="standfirst">
+        Before writing kernel code, we engineered the host toolchain, scripting boundary, and
+        verification loop that govern every commit in Soliton — choosing every language, linker,
+        and gate from primary-source audits and measured host benchmarks.
+      </p>
+      <div class="article-meta">
+        <span>2026-12-02</span>
+        <span>Milestone M0.1</span>
+        <span>9 min read</span>
+        <span class="meta-pill">Implemented &amp; Verified</span>
+      </div>
+    </header>
+
+    <div class="article-grid">
+      <article class="prose">
+        <!-- 01 · Background & Motivation -->
+        <section id="why-first">
+          <h2><span class="sec-num">01</span>Why Build the Ruler First</h2>
+          <p id="cite-1">
+            Operating system repositories rarely fail from one dramatic kernel bug; they erode from
+            uncontrolled build complexity. Across our initial twenty-two studies of experimental
+            Rust operating systems, two opposite failure modes stood out.<a class="cite" href="#ref-1" aria-label="Reference 1">[1]</a>
+            Projects that moved fast with ad-hoc scripts accumulated untested boundaries and
+            fragile shell glue: Asterinas carries <strong>198 <code>.sh</code> files (9,046 lines)</strong>
+            and DragonOS carries <strong>9,540 lines of shell</strong> including a 38 KiB QEMU
+            launcher.<a class="cite" href="#ref-2" aria-label="Reference 2">[2]</a> Conversely,
+            systems built around monolithic build wrappers grew unwieldy — the research OS
+            <em>F</em> accumulated a single-file 40,433-line <code>xtask</code> and still leaked
+            seven shell hooks because nobody compiles Rust for a twenty-line check.
+          </p>
+          <p>
+            Dormant Rust kernels also shared a second trap: toolchain rot. Fomos fails to build on
+            a modern unpinned nightly, and Theseus remains pinned to <code>nightly-2023-10-27</code>
+            because unstable compiler features drifted underneath it.<a class="cite" href="#ref-3" aria-label="Reference 3">[3]</a>
+          </p>
+          <p>
+            Soliton's first milestone (M0) therefore builds the ruler before the kernel. A
+            best-in-class Rust OS development environment has to satisfy four hard constraints at
+            once: <strong>sub-5-second inner edits</strong> (T0), <strong>zero shell scripts</strong>,
+            <strong>repeatable single-command host setup</strong>, and <strong>machine-checked
+            policy gates</strong> that prove themselves by failing on negative fixtures.
+          </p>
+        </section>
+
+        <!-- 02 · Stable Rust + Isolated Nightly -->
+        <section id="rust-toolchain">
+          <h2><span class="sec-num">02</span>Stable Rust Source + Isolated Nightly Flags</h2>
+          <p id="cite-3">
+            Historically, writing a Rust kernel forced the whole repository onto nightly Rust for
+            naked functions, custom allocators, and inline assembly. By Rust <strong>1.100</strong>,
+            almost every language feature a kernel needs is already stable:
+            <code>#[unsafe(naked)]</code> (1.88), the <code>Allocator</code> trait and
+            <code>Box::new_in</code>/<code>Vec::new_in</code> (1.100), the never type <code>!</code>
+            (1.100), <code>core::error::Error</code> (1.81), <code>#[target_feature]</code> on safe
+            functions (1.86), 128-bit <code>asm!</code> vector registers (1.99), built-in
+            <code>-Zub-checks</code> via <code>debug-assertions</code>, and Tier 2
+            <code>x86_64-unknown-none</code> with inline stack probes.<a class="cite" href="#ref-3" aria-label="Reference 3">[3]</a>
+          </p>
+          <p id="cite-4">
+            What still lacks a stable path are compiler and Cargo <em>command-line flags</em>
+            (<code>-Z</code>): <code>-Zbuild-std</code> to compile <code>core</code> and
+            <code>alloc</code> for bare metal, <code>Miri</code> for undefined-behavior checking,
+            and kernel sanitizers. Direct inspection of <code>rust-lang/rust</code>
+            (<code>75a3786a</code>) confirmed two facts that blog posts often get wrong:
+            <code>x86_64-unknown-none</code> supports exactly
+            <code>SanitizerSet::KCFI | KERNELADDRESS</code> (forward-edge CFI and kernel KASAN),
+            while <code>-Zsanitizer=undefined</code> does not exist in <code>rustc</code> at all —
+            stable <code>debug-assertions</code> enables Rust's UB checks instead.<a class="cite" href="#ref-4" aria-label="Reference 4">[4]</a>
+          </p>
+          <p>
+            That distinction drives <strong>ADR-006</strong>: source code across all 32 workspace
+            crates stays 100% stable Rust (<code>rust-toolchain.toml</code> pinned to
+            <code>1.100.1</code>, with zero <code>#![feature(...)]</code> enforced by an AST lint),
+            and we never split compiler versions across subsystems (which would break a single
+            <code>Cargo.lock</code>, <code>sccache</code>, and <code>rust-analyzer</code>, and
+            expose unstable <code>"Rust"</code> ABI shifts). One isolated nightly
+            (<code>nightly-2026-11-30</code>, compiling into a separate <code>target/nightly</code>
+            directory) is owned solely by <code>tools/xtask</code> for <code>-Z</code> flags. Because
+            source files contain zero unstable features, bumping that nightly takes minutes rather
+            than weeks.
+          </p>
+
+          <figure class="code-figure">
+            <div class="code-head">
+              <span>tools/toolchain-pins.toml · lines 5–28</span>
+              <span class="code-lang">TOML</span>
+            </div>
+            <pre><code>[rust]
+stable = <span class="tok-st">"1.100.1"</span><a class="code-mark" href="#cn-a1">01</a>
+stable_components = [<span class="tok-st">"rust-src"</span>, <span class="tok-st">"clippy"</span>, <span class="tok-st">"rustfmt"</span>, <span class="tok-st">"llvm-tools-preview"</span>]
+stable_targets = [<span class="tok-st">"x86_64-unknown-none"</span>, <span class="tok-st">"x86_64-unknown-uefi"</span>]
+
+nightly = <span class="tok-st">"nightly-2026-11-30"</span><a class="code-mark" href="#cn-a2">02</a>
+nightly_components = [<span class="tok-st">"rust-src"</span>, <span class="tok-st">"llvm-tools-preview"</span>, <span class="tok-st">"miri"</span>]
+nightly_target_dir = <span class="tok-st">"target/nightly"</span>
+
+[limits]
+minimal_kernel_max_bytes = <span class="tok-nu">2097152</span>   <span class="tok-cm"># 2 MiB hard ceiling</span><a class="code-mark" href="#cn-a3">03</a>
+xtask_max_loc = <span class="tok-nu">3000</span>
+
+[host_sysctl]
+perf_event_paranoid = <span class="tok-nu">0</span>
+kptr_restrict = <span class="tok-nu">0</span></code></pre>
+            <ol class="code-notes">
+              <li id="cn-a1">
+                <span class="note-num">01</span>
+                <span>Single source of truth read by both Rust (<code>tools/xtask</code>) and Python (<code>setup_dev.py</code> via stdlib <code>tomllib</code>); <code>xtask toolchain</code> fails CI if <code>rust-toolchain.toml</code> drifts from this pin.</span>
+              </li>
+              <li id="cn-a2">
+                <span class="note-num">02</span>
+                <span>Dedicated <code>target/nightly</code> keeps nightly artifacts from invalidating the stable incremental cache in <code>target/</code> during daily T0 edits.</span>
+              </li>
+              <li id="cn-a3">
+                <span class="note-num">03</span>
+                <span>Operational budgets live beside toolchain pins as machine-checked data rather than prose that silently goes stale.</span>
+              </li>
+            </ol>
+          </figure>
+        </section>
+
+        <!-- 03 · Two-Language Rule (Python 3 + Thin Rust, Zero Shell) -->
+        <section id="two-languages">
+          <h2><span class="sec-num">03</span>Why Python 3 + Thin Rust, and Zero Shell</h2>
+          <p id="cite-2">
+            Every OS repository needs host glue: assembling UEFI FAT32 disk images, driving QEMU's
+            QMP Unix socket, writing GDB pretty-printers, and orchestrating CI tiers. Before
+            settling on Python 3, we benchmarked four runtimes head-to-head in
+            <code>docs/research/19-bench/</code> (Intel Core i7-5500U Arch VM, correctness-gated on
+            bit-identical outputs across three rounds, reproducible via
+            <code>cargo run --release --bin driver -- 3</code>) and audited Lua 5.5, LuaJIT, Lune,
+            Bun, Nushell, and pure Rust.<a class="cite" href="#ref-2" aria-label="Reference 2">[2]</a>
+          </p>
+
+          <figure class="diagram">
+            <div class="diagram-frame">
+              <svg viewBox="0 0 680 264" role="img" aria-labelledby="bench-t bench-d">
+                <title id="bench-t">Measured host scripting runtimes comparison (Study 19)</title>
+                <desc id="bench-d">Horizontal bar chart comparing median runtime in milliseconds across Rust, Python 3.14, Lua 5.5, and Perl 5.44 for startup, 50 subprocess spawns, and 50,000-row TSV statistics.</desc>
+
+                <text x="16" y="20" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">HOST MEASUREMENT (MS, LOWER IS BETTER · I7-5500U ARCH VM · 19-BENCH)</text>
+
+                <!-- Group 1: Startup noop -->
+                <text x="16" y="48" font-family="sans-serif" font-size="12" font-weight="600" fill="#141413">1. Bare startup (noop)</text>
+                <text x="16" y="68" font-family="monospace" font-size="10.5" fill="#3b3b38">rust-bin</text>
+                <rect x="122" y="58" width="5" height="12" fill="#edf4ee" stroke="#25563b" stroke-width="1" />
+                <text x="134" y="68" font-family="monospace" font-size="10.5" fill="#25563b">0.79 ms</text>
+
+                <text x="16" y="86" font-family="monospace" font-size="10.5" fill="#3b3b38">lua 5.5</text>
+                <rect x="122" y="76" width="6" height="12" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1" />
+                <text x="134" y="86" font-family="monospace" font-size="10.5" fill="#5e4b27">0.88 ms</text>
+
+                <text x="16" y="104" font-family="monospace" font-size="10.5" fill="#3b3b38">python 3.14</text>
+                <rect x="122" y="94" width="70" height="12" fill="#ebf2f6" stroke="#27536e" stroke-width="1" />
+                <text x="198" y="104" font-family="monospace" font-size="10.5" fill="#27536e">15.21 ms (beats warm cargo run: 36.75 ms)</text>
+
+                <!-- Group 2: 50x subprocess -->
+                <line x1="16" y1="118" x2="664" y2="118" stroke="#efefea" stroke-width="1" />
+                <text x="16" y="138" font-family="sans-serif" font-size="12" font-weight="600" fill="#141413">2. Subprocess burst (50&times; /usr/bin/true)</text>
+                <text x="16" y="158" font-family="monospace" font-size="10.5" fill="#3b3b38">rust-bin</text>
+                <rect x="122" y="148" width="118" height="12" fill="#edf4ee" stroke="#25563b" stroke-width="1" />
+                <text x="246" y="158" font-family="monospace" font-size="10.5" fill="#25563b">27.11 ms</text>
+
+                <text x="16" y="176" font-family="monospace" font-size="10.5" fill="#3b3b38">python 3.14</text>
+                <rect x="122" y="166" width="342" height="12" fill="#ebf2f6" stroke="#27536e" stroke-width="1" />
+                <text x="470" y="176" font-family="monospace" font-size="10.5" fill="#27536e">78.82 ms (posix_spawn)</text>
+
+                <text x="16" y="194" font-family="monospace" font-size="10.5" fill="#3b3b38">lua 5.5</text>
+                <rect x="122" y="184" width="366" height="12" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1" />
+                <text x="494" y="194" font-family="monospace" font-size="10.5" fill="#5e4b27">84.24 ms (forks /bin/sh!)</text>
+
+                <!-- Group 3: 50k TSV stats -->
+                <line x1="16" y1="208" x2="664" y2="208" stroke="#efefea" stroke-width="1" />
+                <text x="16" y="226" font-family="sans-serif" font-size="12" font-weight="600" fill="#141413">3. CPU loop (50,000-row TSV stats, stdlib)</text>
+                <text x="16" y="246" font-family="monospace" font-size="10.5" fill="#3b3b38">rust vs py</text>
+                <rect x="122" y="236" width="36" height="12" fill="#edf4ee" stroke="#25563b" stroke-width="1" />
+                <text x="164" y="246" font-family="monospace" font-size="10.5" fill="#25563b">8.04 ms (Rust)</text>
+                <rect x="292" y="236" width="232" height="12" fill="#ebf2f6" stroke="#27536e" stroke-width="1" />
+                <text x="530" y="246" font-family="monospace" font-size="10.5" fill="#27536e">103.87 ms (Py, 13&times;)</text>
+              </svg>
+            </div>
+            <figcaption>
+              <strong>Figure 01</strong> Measured runtime comparison from Study 19
+              (<code>docs/research/19-bench/</code>). Python beats Lua on subprocess bursts because
+              Lua's <code>os.execute</code> shells out through <code>/bin/sh -c</code>, while Rust
+              dominates CPU loops by 13&times;.
+            </figcaption>
+          </figure>
+
+          <p>
+            The numbers made the architectural split obvious (<strong>ADR-025</strong>):
+          </p>
+          <ul>
+            <li>
+              <strong>Why Lua, Lune, Bun, and Nushell lose:</strong> Bare Lua 5.5 starts in
+              0.88 ms, but lacks argv-safe process spawning, JSON, TOML, directory traversal, and
+              sockets — its <code>os.execute</code> literally invokes <code>/bin/sh -c</code>.
+              Lune (v0.11.2) adds batteries but lacks Unix domain sockets in <code>@lune/net</code>,
+              blocking QEMU's QMP control socket. Most decisively, <strong>GNU GDB 18.1 embeds
+              Python 3.14 natively</strong> (and neither Lua nor JS), so choosing any other
+              scripting language forces maintaining <em>three</em> host languages instead of two.
+            </li>
+            <li>
+              <strong>Why Python 3 (<code>python3 -I</code>) owns orchestration:</strong> Isolated
+              mode (<code>-I</code>) ignores user site-packages and environment variables for clean
+              reproducibility. Python's standard library (<code>tomllib</code>, <code>json</code>,
+              <code>subprocess</code>, <code>socket</code>, <code>fcntl</code>, <code>curses</code>)
+              covers our entire workflow with zero third-party installs, zero compile latency on
+              edits, and one explicit rule discovered in our probe: <strong>never import
+              <code>asyncio</code> in synchronous hooks</strong> (it adds +78 ms of startup alone).
+            </li>
+            <li>
+              <strong>Why thin Rust (<code>tools/xtask</code>, capped at 3,000 LOC) owns workspace
+              policy:</strong> Rust stays fast for AST/manifest lints, zero-dependency ELF64 binary
+              parsing, error-catalogue codegen (<code>gen-errors</code>), and Cargo profile checks —
+              today <code>tools/xtask</code> sits at <strong>2,458 LOC across 9 modular files</strong>
+              (following Hubris's one-file-per-command discipline) with zero external crate
+              dependencies.
+            </li>
+          </ul>
+
+          <p>
+            To keep shell scripts from creeping back in, <code>tools/scripts/lint_no_shell.py</code>
+            scans both filenames/shebangs and every Python file's abstract syntax tree, backed by
+            seven negative fixtures that run on every T2 gate:
+          </p>
+
+          <figure class="code-figure">
+            <div class="code-head">
+              <span>tools/scripts/lint_no_shell.py · lines 51–70</span>
+              <span class="code-lang">Python</span>
+            </div>
+            <pre><code>    <span class="tok-kw">for</span> node <span class="tok-kw">in</span> ast.walk(tree):
+        <span class="tok-kw">if</span> <span class="tok-kw">not</span> isinstance(node, ast.Call):
+            <span class="tok-kw">continue</span>
+        <span class="tok-kw">for</span> kw <span class="tok-kw">in</span> node.keywords:<a class="code-mark" href="#cn-b1">01</a>
+            <span class="tok-kw">if</span> kw.arg == <span class="tok-st">"shell"</span> <span class="tok-kw">and</span> isinstance(kw.value, ast.Constant) <span class="tok-kw">and</span> kw.value.value <span class="tok-kw">is</span> <span class="tok-kw">True</span>:
+                violations.append(<span class="tok-st">f"{path}:{node.lineno}: forbidden shell=True"</span>)
+        <span class="tok-kw">if</span> node.args <span class="tok-kw">and</span> isinstance(node.args[<span class="tok-nu">0</span>], (ast.List, ast.Tuple)):<a class="code-mark" href="#cn-b2">02</a>
+            elts = node.args[<span class="tok-nu">0</span>].elts
+            <span class="tok-kw">if</span> len(elts) &gt;= <span class="tok-nu">2</span> <span class="tok-kw">and</span> isinstance(elts[<span class="tok-nu">0</span>], ast.Constant):
+                <span class="tok-kw">if</span> elts[<span class="tok-nu">0</span>].value <span class="tok-kw">in</span> SHELL_BINS <span class="tok-kw">and</span> elts[<span class="tok-nu">1</span>].value == <span class="tok-st">"-c"</span>:
+                    violations.append(<span class="tok-st">f"{path}:{node.lineno}: forbidden shell -c"</span>)</code></pre>
+            <ol class="code-notes">
+              <li id="cn-b1">
+                <span class="note-num">01</span>
+                <span>Using Python's <code>ast</code> instead of plain regex avoids false positives in comments or docstrings while catching keyword arguments reliably.</span>
+              </li>
+              <li id="cn-b2">
+                <span class="note-num">02</span>
+                <span>Blocks the classic bypass of passing <code>shell=False</code> with <code>["bash", "-c", "..."]</code>; a companion check catches <code>os.system</code> and <code>from os import popen</code>.</span>
+              </li>
+            </ol>
+          </figure>
+        </section>
+
+        <!-- 04 · Linkers, Deterministic Gates & Host Stack -->
+        <section id="compile-link-verify">
+          <h2><span class="sec-num">04</span>The Rust Tool Stack: Why Each Instrument Earned Its Place</h2>
+          <p id="cite-5">
+            Every package installed by Soliton maps to one concrete engineering bottleneck observed
+            in Study 18.<a class="cite" href="#ref-5" aria-label="Reference 5">[5]</a> Nothing is
+            installed out of habit, and every tool is pinned in <code>tools/toolchain-pins.toml</code>
+            so both the Arch bootstrapper and <code>cargo xtask doctor</code> speak the same language.
+          </p>
+
+          <figure class="diagram">
+            <div class="diagram-frame">
+              <svg viewBox="0 0 680 232" role="img" aria-labelledby="arch-t arch-d">
+                <title id="arch-t">Soliton development environment architecture</title>
+                <desc id="arch-d">Unified architecture showing tools/toolchain-pins.toml feeding setup_dev.py on the left and tools/xtask on the right, both converging into verify.py tiered gates T0 through T3.</desc>
+
+                <!-- Top single source of truth -->
+                <rect x="190" y="14" width="300" height="42" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1.2" />
+                <text x="340" y="31" text-anchor="middle" font-family="monospace" font-size="11" font-weight="600" fill="#5e4b27">tools/toolchain-pins.toml</text>
+                <text x="340" y="47" text-anchor="middle" font-family="sans-serif" font-size="11" fill="#3b3b38">Single source: Rust pins, 12 groups, sysctl, limits</text>
+
+                <!-- Branch lines down -->
+                <line x1="270" y1="56" x2="175" y2="88" stroke="#141413" stroke-width="1.1" />
+                <line x1="410" y1="56" x2="505" y2="88" stroke="#141413" stroke-width="1.1" />
+
+                <!-- Left: Python Orchestration -->
+                <rect x="20" y="88" width="300" height="74" fill="#ebf2f6" stroke="#27536e" stroke-width="1.2" />
+                <text x="34" y="108" font-family="monospace" font-size="10.5" font-weight="600" fill="#27536e">PYTHON 3 (-I) · tools/scripts/ (2,785 LOC)</text>
+                <text x="34" y="127" font-family="sans-serif" font-size="12" fill="#141413">setup_dev.py (curses TUI, pacman, KVM, sysctl)</text>
+                <text x="34" y="145" font-family="sans-serif" font-size="12" fill="#141413">vm.py · image.py · lock.py (flock) · lint_no_shell.py</text>
+
+                <!-- Right: Thin Rust xtask -->
+                <rect x="360" y="88" width="300" height="74" fill="#edf4ee" stroke="#25563b" stroke-width="1.2" />
+                <text x="374" y="108" font-family="monospace" font-size="10.5" font-weight="600" fill="#25563b">THIN RUST · tools/xtask/ (2,458 / 3,000 LOC)</text>
+                <text x="374" y="127" font-family="sans-serif" font-size="12" fill="#141413">doctor (43 probes) · setup-cargo · gen-errors</text>
+                <text x="374" y="145" font-family="sans-serif" font-size="12" fill="#141413">lint (5 policy lints) · profile check · size (ELF64)</text>
+
+                <!-- Converge to verify.py -->
+                <line x1="175" y1="162" x2="290" y2="184" stroke="#141413" stroke-width="1.1" />
+                <line x1="505" y1="162" x2="390" y2="184" stroke="#141413" stroke-width="1.1" />
+
+                <!-- Bottom: verify.py -->
+                <rect x="90" y="184" width="500" height="38" fill="#ffffff" stroke="#141413" stroke-width="1.3" />
+                <text x="340" y="200" text-anchor="middle" font-family="monospace" font-size="11" font-weight="600" fill="#141413">tools/scripts/verify.py · Authoritative T0–T3 Driver</text>
+                <text x="340" y="215" text-anchor="middle" font-family="sans-serif" font-size="11" fill="#62625c">Diff blast-radius classifier · fail-fast order · enforces 14 no_skip.txt guards</text>
+              </svg>
+            </div>
+            <figcaption>
+              <strong>Figure 02</strong> How configuration, host setup, Rust workspace checks, and
+              tiered verification share one pin file without duplicating versions or logic.
+            </figcaption>
+          </figure>
+
+          <div class="spec-table-wrap">
+            <table class="spec-table">
+              <thead>
+                <tr>
+                  <th scope="col">Tool / Choice</th>
+                  <th scope="col">Why Chosen Over Alternatives</th>
+                  <th scope="col">Tier</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><code>clang</code> + <code>mold</code> + unpacked split-DWARF</td>
+                  <td>Linking dominates incremental Rust rebuilds; <code>mold</code> links in parallel while <code>-Csplit-debuginfo=unpacked</code> stops the linker from rewriting giant DWARF blobs. Kernel builds stay on <code>rust-lld</code>.</td>
+                  <td class="num">T0–T2</td>
+                </tr>
+                <tr>
+                  <td><code>sccache</code> + <code>cargo-hakari</code></td>
+                  <td><code>sccache</code> shares compiled artifacts across parallel git worktrees (<code>../soliton-wt/*</code>); <code>hakari</code> unifies host crate feature sets so builds stop recompiling shared dependencies.</td>
+                  <td class="num">T0–T3</td>
+                </tr>
+                <tr>
+                  <td><code>cargo-nextest</code></td>
+                  <td>Runs each test in its own process with cleaner timeouts, parallel scheduling, and readable failure summaries compared to stock <code>cargo test</code>.</td>
+                  <td class="num">T0–T2</td>
+                </tr>
+                <tr>
+                  <td><code>cargo-deny</code> (split) + <code>cargo-machete</code></td>
+                  <td><code>bans licenses sources</code> hard-gates every PR (enforcing permissive <code>MIT/Apache-2.0</code>, blocking GPL/AGPL); <code>advisories</code> warns on PRs and gates nightly so a midnight CVE never freezes emergency fixes.</td>
+                  <td class="num">T2–T4</td>
+                </tr>
+                <tr>
+                  <td><code>gungraun</code> (Valgrind Callgrind)</td>
+                  <td>Measures <strong>deterministic instruction and allocation counts</strong> rather than noisy VM wall-clock time — making performance regression gates reproducible on any laptop or CI runner.</td>
+                  <td class="num">T2, T4</td>
+                </tr>
+                <tr>
+                  <td><code>herd7</code> + <code>loom</code> + <code>Miri</code> + <code>Kani</code></td>
+                  <td>Axiomatic litmus checking (<code>herd7</code>, &lt; 2 s) catches weak-memory ring bugs that stress tests missed in <em>F</em>; <code>Miri</code> checks Tree Borrows UB; <code>Kani</code> bounds-checks shipped capability and ring code.</td>
+                  <td class="num">T2, T4</td>
+                </tr>
+                <tr>
+                  <td><code>xtask size</code> (pure Rust ELF64)</td>
+                  <td>144 lines of zero-dep Rust sum <code>PT_LOAD</code> <code>p_memsz</code> segments directly so <code>minimal &le; 2 MiB</code> is checked on every kernel build without shelling out to external tools.</td>
+                  <td class="num">T1–T3</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <p>
+            One small design detail in <code>tools/xtask/src/setup.rs</code> prevents a classic
+            contributor paper-cut: hardcoding <code>-fuse-ld=mold</code> in a committed
+            <code>.cargo/config.toml</code> breaks fresh checkouts on machines that do not yet have
+            <code>mold</code>. Instead, <code>cargo xtask setup-cargo</code> probes
+            <code>PATH</code> and rewrites <code>.cargo/config.toml</code> from one idempotent
+            template (preventing duplicate TOML tables):
+          </p>
+
+          <figure class="code-figure">
+            <div class="code-head">
+              <span>tools/xtask/src/setup.rs · lines 27–55</span>
+              <span class="code-lang">Rust</span>
+            </div>
+            <pre><code>    <span class="tok-kw">match</span> linker_choice {
+        <span class="tok-ty">Some</span>(<span class="tok-st">"mold"</span>) =&gt; out.push_str(
+            <span class="tok-st">"linker = \"clang\"\n\
+             rustflags = [\"-Csplit-debuginfo=unpacked\", \"-Clink-arg=-fuse-ld=mold\"]\n"</span>,<a class="code-mark" href="#cn-c1">01</a>
+        ),
+        <span class="tok-ty">Some</span>(<span class="tok-st">"wild"</span>) =&gt; out.push_str(
+            <span class="tok-st">"linker = \"clang\"\n\
+             rustflags = [\"-Csplit-debuginfo=unpacked\", \"-Clink-arg=--ld-path=wild\"]\n"</span>,
+        ),
+        _ =&gt; out.push_str(<span class="tok-st">"rustflags = [\"-Csplit-debuginfo=unpacked\"]\n"</span>),<a class="code-mark" href="#cn-c2">02</a>
+    }
+    ...
+    <span class="tok-kw">let</span> has_clang = exe_exists(<span class="tok-st">"clang"</span>);<a class="code-mark" href="#cn-c3">03</a>
+    <span class="tok-kw">let</span> choice = <span class="tok-kw">if</span> has_clang &amp;&amp; exe_exists(<span class="tok-st">"mold"</span>) { <span class="tok-ty">Some</span>(<span class="tok-st">"mold"</span>) }
+        <span class="tok-kw">else if</span> has_clang &amp;&amp; exe_exists(<span class="tok-st">"wild"</span>) { <span class="tok-ty">Some</span>(<span class="tok-st">"wild"</span>) }
+        <span class="tok-kw">else</span> { <span class="tok-ty">None</span> };</code></pre>
+            <ol class="code-notes">
+              <li id="cn-c1">
+                <span class="note-num">01</span>
+                <span>Rewriting from one template guarantees a single <code>[target.x86_64-unknown-linux-gnu]</code> table (asserted by a unit test) instead of appending duplicate sections across re-runs.</span>
+              </li>
+              <li id="cn-c2">
+                <span class="note-num">02</span>
+                <span>Graceful fallback keeps a bare checkout compilable before <code>setup_dev.py</code> installs fast linkers.</span>
+              </li>
+              <li id="cn-c3">
+                <span class="note-num">03</span>
+                <span>Requires <code>clang</code> alongside <code>mold</code>/<code>wild</code> because passing <code>-fuse-ld=mold</code> cleanly depends on the Clang driver; on this host <code>setup-cargo</code> enabled <code>clang + mold</code> (commit <code>cefbbea</code>).</span>
+              </li>
+            </ol>
+          </figure>
+        </section>
+
+        <!-- 05 · Boot, Parallel Locking & Kernel Tuning -->
+        <section id="vm-and-host">
+          <h2><span class="sec-num">05</span>QEMU/KVM vs VMware, Parallel Locks &amp; Host Tuning</h2>
+          <p id="cite-6">
+            OS verification runs inside virtual machines long before bare metal, so Soliton enforces
+            a crisp split between automation and interactive testing.<a class="cite" href="#ref-6" aria-label="Reference 6">[6]</a>
+            <strong>QEMU/KVM</strong> (driven by <code>tools/scripts/vm.py</code> with OVMF UEFI
+            firmware, QMP Unix sockets, <code>intel-iommu,intremap=on</code>, and
+            <code>isa-debug-exit</code>) runs 100% of automated and AI-driven checks.
+            <strong>VMware Workstation/Player</strong> (UEFI <code>.vmdk</code> and <code>.iso</code>
+            built by <code>tools/scripts/image.py</code> via <code>qemu-img</code> and
+            <code>xorriso</code>) is reserved strictly for human interactive testing — eliminating
+            brittle GUI automation while keeping real workstation display testing first-class.
+          </p>
+          <p>
+            Because Soliton develops tasks in parallel git worktrees (<code>../soliton-wt/&lt;id&gt;</code>),
+            two agents booting QEMU simultaneously would collide on sockets or ports without
+            coordination. Rather than inventing PID lockfiles that leak when a process is killed with
+            <code>SIGKILL</code>, <code>tools/scripts/lock.py</code> uses kernel-managed POSIX
+            <code>fcntl.flock</code> slots (<code>qemu-0..3</code>) that the Linux kernel releases
+            automatically the moment a file descriptor closes:
+          </p>
+
+          <figure class="code-figure">
+            <div class="code-head">
+              <span>tools/scripts/lock.py · lines 66–91</span>
+              <span class="code-lang">Python</span>
+            </div>
+            <pre><code><span class="tok-kw">def</span> acquire_first_free(prefix: <span class="tok-ty">str</span>, count: <span class="tok-ty">int</span> = <span class="tok-nu">4</span>, timeout_s: <span class="tok-ty">float</span> = <span class="tok-nu">60.0</span>):
+    validate_slot(prefix)
+    deadline = time.monotonic() + timeout_s
+    <span class="tok-kw">while</span> <span class="tok-kw">True</span>:
+        <span class="tok-kw">for</span> idx <span class="tok-kw">in</span> range(count):
+            fh = lock_path(<span class="tok-st">f"{prefix}-{idx}"</span>).open(<span class="tok-st">"a+"</span>, encoding=<span class="tok-st">"utf-8"</span>)
+            <span class="tok-kw">try</span>:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)<a class="code-mark" href="#cn-d1">01</a>
+            <span class="tok-kw">except</span> <span class="tok-ty">BlockingIOError</span>:
+                fh.close()
+                <span class="tok-kw">continue</span>
+            <span class="tok-kw">try</span>:
+                fh.seek(<span class="tok-nu">0</span>); fh.truncate()
+                fh.write(<span class="tok-st">f"pid={os.getpid()}\tslot={prefix}-{idx}\n"</span>); fh.flush()<a class="code-mark" href="#cn-d2">02</a>
+                <span class="tok-kw">yield</span> idx, lock_path(<span class="tok-st">f"{prefix}-{idx}"</span>)
+                <span class="tok-kw">return</span>
+            <span class="tok-kw">finally</span>:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN); fh.close()</code></pre>
+            <ol class="code-notes">
+              <li id="cn-d1">
+                <span class="note-num">01</span>
+                <span>Non-blocking exclusive <code>flock</code> tries <code>qemu-0..3</code> in order without stalling behind a single busy runner; OS crash cleanup is automatic.</span>
+              </li>
+              <li id="cn-d2">
+                <span class="note-num">02</span>
+                <span>Writes the holder PID for human diagnostics only — ownership is enforced strictly by the kernel lock, never by checking stale PID text.</span>
+              </li>
+            </ol>
+          </figure>
+
+          <p id="cite-7">
+            On the host itself, setting up a fresh Arch Linux machine involves three subtle traps
+            that <code>tools/scripts/setup_dev.py</code> (1,671 LOC, pure stdlib + interactive
+            <code>curses</code> TUI and non-interactive CLI flags) handles cleanly:<a class="cite" href="#ref-7" aria-label="Reference 7">[7]</a>
+          </p>
+          <ul>
+            <li>
+              <strong>Arch <code>rust</code> vs <code>rustup</code> conflict:</strong> Arch's distro
+              <code>rust</code> package conflicts with <code>rustup</code>, yet OS development needs
+              pinned stable plus isolated nightly + bare-metal targets. The planner detects distro
+              <code>rust</code> and sequences the clean swap to <code>rustup</code> as step one.
+            </li>
+            <li>
+              <strong>Linux <code>perf_event_paranoid</code> &amp; <code>kptr_restrict</code>:</strong>
+              Arch defaults to <code>kernel.perf_event_paranoid = 2</code>, which blocks unprivileged
+              <code>perf</code>, <code>samply</code>, <code>rr</code>, and
+              <code>perf kvm --guest</code> (essential for profiling inside interrupt-disabled kernel
+              paths). <code>setup_dev.py --tune-sysctl</code> persists level <code>0</code> and
+              <code>kptr_restrict = 0</code> in <code>/etc/sysctl.d/99-soliton-dev.conf</code>
+              (configurable to <code>1</code>, <code>0</code>, or <code>-1</code> without reboot).
+            </li>
+            <li>
+              <strong>KVM module persistence &amp; TUI discipline:</strong>
+              <code>setup_dev.py --kvm enable|disable</code> detects Intel <code>vmx</code> or AMD
+              <code>svm</code>, persists <code>/etc/modules-load.d/99-soliton-kvm.conf</code> (or a
+              modprobe blacklist when disabling), and updates the <code>kvm</code> group. Crucially,
+              the curses interface always exits full-screen mode before invoking <code>sudo</code>,
+              <code>pacman</code>, or <code>rustup</code> so interactive prompts and command output
+              stream cleanly in plain ANSI.
+            </li>
+          </ul>
+        </section>
+
+        <!-- 06 · Verified Readiness & Honesty -->
+        <section id="what-we-built">
+          <h2><span class="sec-num">06</span>Live Readiness Snapshot &amp; What Is Still Ahead</h2>
+          <p id="cite-8">
+            Both host readiness and tiered verification run as single deterministic commands on the
+            development machine today.<a class="cite" href="#ref-8" aria-label="Reference 8">[8]</a>
+            <code>cargo xtask doctor</code> reads <code>tools/toolchain-pins.toml</code> dynamically
+            (zero hardcoded versions) and passes <strong>43 of 43 probes</strong> across every
+            milestone from M0 through M5; <code>python3 -I tools/scripts/verify.py --tier 2</code>
+            passes <strong>19 of 19 checks</strong> and all <strong>14 <code>no_skip.txt</code></strong>
+            guards in <strong>1.66 seconds</strong>.
+          </p>
+
+          <figure class="diagram">
+            <div class="diagram-frame">
+              <svg viewBox="0 0 680 184" role="img" aria-labelledby="doc-t doc-d">
+                <title id="doc-t">Live cargo xtask doctor 43/43 readiness breakdown by milestone</title>
+                <desc id="doc-d">Three proportional horizontal bars showing 29 of 29 M0 probes ready, 11 of 11 M1 probes ready, and 3 of 3 M2 through M5 probes ready, totaling 43 of 43.</desc>
+
+                <text x="16" y="20" font-family="monospace" font-size="10.5" fill="#25563b" letter-spacing="0.06em">LIVE HOST AUDIT · CARGO XTASK DOCTOR (43 / 43 READY · PIN-SYNC=OK)</text>
+
+                <!-- Row 1: M0 (29/29) -->
+                <text x="16" y="52" font-family="monospace" font-size="11" fill="#141413">M0 Foundations</text>
+                <rect x="150" y="38" width="380" height="20" fill="#edf4ee" stroke="#25563b" stroke-width="1.1" />
+                <text x="542" y="52" font-family="monospace" font-size="11" font-weight="600" fill="#25563b">29 / 29</text>
+                <text x="150" y="72" font-family="sans-serif" font-size="11" fill="#62625c">rustup, nightly, python3, uv, ruff, mold, sccache, nextest, deny, qemu, ovmf, limine, gungraun, kvm</text>
+
+                <!-- Row 2: M1 (11/11) -->
+                <text x="16" y="104" font-family="monospace" font-size="11" fill="#141413">M1 Kernel Verif.</text>
+                <rect x="150" y="90" width="144" height="20" fill="#edf4ee" stroke="#25563b" stroke-width="1.1" />
+                <text x="306" y="104" font-family="monospace" font-size="11" font-weight="600" fill="#25563b">11 / 11</text>
+                <text x="150" y="124" font-family="sans-serif" font-size="11" fill="#62625c">miri, gdb, perf, samply, cargo-hack, fuzz, mutants, herd7, kani, perf_paranoid=0, kptr_restrict=0</text>
+
+                <!-- Row 3: M2-M5 (3/3) -->
+                <text x="16" y="154" font-family="monospace" font-size="11" fill="#141413">M2–M5 Deep/HIL</text>
+                <rect x="150" y="140" width="40" height="20" fill="#edf4ee" stroke="#25563b" stroke-width="1.1" />
+                <text x="202" y="154" font-family="monospace" font-size="11" font-weight="600" fill="#25563b">3 / 3</text>
+                <text x="256" y="154" font-family="sans-serif" font-size="11" fill="#62625c">cargo-vet (M2), cargo-llvm-cov (M3), z3 (M5)</text>
+
+                <line x1="16" y1="172" x2="664" y2="172" stroke="#e6e6e0" stroke-width="1" />
+              </svg>
+            </div>
+            <figcaption>
+              <strong>Figure 03</strong> Live breakdown of all 43 host probes in
+              <code>tools/xtask/src/doctor.rs</code> verified on the Soliton Arch Linux host
+              (2026-12-02).
+            </figcaption>
+          </figure>
+
+          <aside class="note" aria-label="Not verified yet and reversal conditions">
+            <p class="note-label">Honest Limits &amp; Reversal Conditions</p>
+            <p>
+              <strong>Not verified yet:</strong> <code>mold</code> link speedup and
+              <code>rustc_codegen_cranelift</code> gains are unmeasured on real Soliton kernel
+              crates (currently stubs); cold OVMF VVFAT boot time waits for M0.4; and Linux
+              <code>tools/bench</code> baselines wait for M0.2.
+            </p>
+            <p>
+              <strong>What would reverse these choices:</strong> stabilizing
+              <code>-Zbuild-std</code> and kernel sanitizers removes the isolated nightly role
+              (ADR-006); stabilizing <code>cargo -Zscript</code> would still not replace Python
+              inside GDB, so Python remains until GDB/QMP change (ADR-025).
+            </p>
+          </aside>
+
+          <p>
+            <strong>Next in this journal (Entry 02):</strong> how we built, audited, and hardened
+            Soliton's <code>.zcode/</code> AI-agent harness — 17 role agents, 13 skills, shell-free
+            process hooks, and deterministic dynamic workflows.
+          </p>
+        </section>
+
+        <!-- 07 · References -->
+        <section id="references">
+          <h2><span class="sec-num">07</span>References</h2>
+          <ol class="ref-list">
+            <li id="ref-1">
+              <span class="ref-id">[1]</span>
+              <span>
+                Soliton Research Dossier, <code>docs/README.md</code> &amp;
+                <code>docs/research/15-comparison.md</code> (~385 decision-relevant claims verified
+                across Studies 01–14; 22 primary studies total).
+                <a class="ref-back" href="#cite-1" aria-label="Return to citation 1">&hookleftarrow;</a>
+              </span>
+            </li>
+            <li id="ref-2">
+              <span class="ref-id">[2]</span>
+              <span>
+                Study 19, <code>docs/research/19-dev-scripting.md</code>, benchmark harness
+                <code>docs/research/19-bench/</code>, and <code>ADR-025</code> in
+                <code>docs/plan/18-decisions.md</code> (Python 3 + thin Rust, zero <code>.sh</code>).
+                <a class="ref-back" href="#cite-2" aria-label="Return to citation 2">&hookleftarrow;</a>
+              </span>
+            </li>
+            <li id="ref-3">
+              <span class="ref-id">[3]</span>
+              <span>
+                <code>ADR-006</code> (Toolchain Refinement, 2026-12-01) in
+                <code>docs/plan/18-decisions.md</code>, <code>rust-toolchain.toml</code>, and
+                <code>tools/toolchain-pins.toml</code>.
+                <a class="ref-back" href="#cite-3" aria-label="Return to citation 3">&hookleftarrow;</a>
+              </span>
+            </li>
+            <li id="ref-4">
+              <span class="ref-id">[4]</span>
+              <span>
+                Study 18 §1, <code>docs/research/18-dev-environment-and-testing.md</code> — direct
+                audit of <code>rust-lang/rust</code> commit <code>75a3786a</code>
+                (<code>x86_64_unknown_none.rs:25</code>, <code>rustc_session/src/options.rs:1392–1416</code>).
+                <a class="ref-back" href="#cite-4" aria-label="Return to citation 4">&hookleftarrow;</a>
+              </span>
+            </li>
+            <li id="ref-5">
+              <span class="ref-id">[5]</span>
+              <span>
+                <code>ADR-024</code> &amp; Operational Playbook
+                <code>docs/plan/22-dev-workflow.md</code> (2026 instrument stack, T0–T5 verification
+                tiers, and M0–M5 activation schedule).
+                <a class="ref-back" href="#cite-5" aria-label="Return to citation 5">&hookleftarrow;</a>
+              </span>
+            </li>
+            <li id="ref-6">
+              <span class="ref-id">[6]</span>
+              <span>
+                Host VM &amp; concurrency runners: <code>tools/scripts/vm.py</code>,
+                <code>tools/scripts/image.py</code>, and <code>tools/scripts/lock.py</code>
+                (commits <code>57cf827</code>, <code>cefbbea</code>).
+                <a class="ref-back" href="#cite-6" aria-label="Return to citation 6">&hookleftarrow;</a>
+              </span>
+            </li>
+            <li id="ref-7">
+              <span class="ref-id">[7]</span>
+              <span>
+                Arch Linux bootstrap &amp; tuning: <code>tools/scripts/setup_dev.py</code> and
+                <code>tools/xtask/src/setup.rs</code> (commits <code>8b7f951</code>,
+                <code>6a72774</code>, <code>ed94077</code>).
+                <a class="ref-back" href="#cite-7" aria-label="Return to citation 7">&hookleftarrow;</a>
+              </span>
+            </li>
+            <li id="ref-8">
+              <span class="ref-id">[8]</span>
+              <span>
+                Live verification drivers: <code>tools/xtask/src/doctor.rs</code> (43/43 ready),
+                <code>tools/xtask/src/lint.rs</code>, <code>tools/xtask/src/size.rs</code>, and
+                <code>tools/scripts/verify.py</code> (T2 PASS 19/19 in 1.66 s, 14
+                <code>no_skip.txt</code> entries).
+                <a class="ref-back" href="#cite-8" aria-label="Return to citation 8">&hookleftarrow;</a>
+              </span>
+            </li>
+          </ol>
+        </section>
+
+        <nav class="post-pager" aria-label="Entry navigation">
+          <a class="pager-link" href="../index.html">
+            <span class="pager-dir">&larr; Archive</span>
+            <span class="pager-title">All Journal Entries</span>
+          </a>
+          <a class="pager-link is-next" href="../milestones/index.html">
+            <span class="pager-dir">Progress &rarr;</span>
+            <span class="pager-title">Milestones &amp; Visual Timeline</span>
+          </a>
+        </nav>
+      </article>
+
+      <aside class="toc-rail" aria-label="Article contents">
+        <p class="toc-title">Contents</p>
+        <ol class="toc-list">
+          <li><a href="#why-first"><span class="toc-n">01</span><span>Why Build the Ruler First</span></a></li>
+          <li><a href="#rust-toolchain"><span class="toc-n">02</span><span>Stable + Isolated Nightly</span></a></li>
+          <li><a href="#two-languages"><span class="toc-n">03</span><span>Python + Thin Rust</span></a></li>
+          <li><a href="#compile-link-verify"><span class="toc-n">04</span><span>Tool Stack Rationale</span></a></li>
+          <li><a href="#vm-and-host"><span class="toc-n">05</span><span>VMs, Locks &amp; Tuning</span></a></li>
+          <li><a href="#what-we-built"><span class="toc-n">06</span><span>Live Snapshot &amp; Limits</span></a></li>
+          <li><a href="#references"><span class="toc-n">07</span><span>References</span></a></li>
+        </ol>
+        <div class="toc-foot">
+          <a href="#main">&uarr; Top of page</a>
+        </div>
+      </aside>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="shell footer-inner">
+      <span>Soliton OS · Entry 01</span>
+      <span><a href="../index.html">Index</a> · <a href="../workflow/index.html">Workflow</a> · <a href="../milestones/index.html">Milestones</a> · <a href="../phases/index.html">Phases</a></span>
+    </div>
+  </footer>
+</body>
+</html>

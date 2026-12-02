@@ -69,11 +69,11 @@ the plan and the decisions.
 
 ## ZCode harness (`.zcode/`)
 
-- **Roles:** `.zcode/agents/soliton-*.md` (16 roles: planner, architect, implementer, fixer,
+- **Roles:** `.zcode/agents/{soliton-*,agent-blogger}.md` (17 roles: planner, architect, implementer, fixer,
   reviewer, confirmer, tester, gatekeeper, researcher, memory-writer, skill-tester,
-  skill-evaluator, devops, committer, security-reviewer, documenter). Specialists are
+  skill-evaluator, devops, committer, security-reviewer, documenter, agent-blogger). Specialists are
   dispatched only for their focused task — never added to every run.
-- **Skills:** `.zcode/skills/soliton-{build-run,testing,decisions,adr,studio,memory,kernel-abi,devops,committer,security-review,documentation}/`.
+- **Skills:** `.zcode/skills/soliton-{build-run,testing,decisions,adr,studio,memory,kernel-abi,devops,committer,security-review,documentation,blog-plan,blog-write}/`.
 - **Workflows:** `.zcode/workflows/soliton-{gated-change,studio,bench}.dwf.ts`. Gated-change
   args: `specialist` (devops/documenter persona for focused infra/docs tasks) and
   `commit_handoff` (committer lands the verified pending unit once). Studio auto-routes

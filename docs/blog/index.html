@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="en" data-zcode-design>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Soliton Journal</title>
+  <link rel="stylesheet" href="css/style.css" />
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="site-header">
+    <div class="shell header-inner">
+      <a class="brand" href="index.html" aria-label="Soliton Journal home">
+        <svg class="brand-mark" viewBox="0 0 30 14" fill="none" aria-hidden="true">
+          <path d="M1 11.5 C7 11.5, 10 2.5, 15 2.5 C20 2.5, 23 11.5, 29 11.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="square" />
+        </svg>
+        <span class="brand-name">Soliton</span>
+        <span class="brand-sub">Development Journal</span>
+      </a>
+      <nav aria-label="Primary">
+        <ul class="site-nav">
+          <li><a href="index.html" aria-current="page">Index</a></li>
+          <li><a href="workflow/index.html">Workflow</a></li>
+          <li><a href="milestones/index.html">Milestones</a></li>
+          <li><a href="phases/index.html">Phases</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" class="shell home-main">
+    <section class="home-intro" aria-label="Journal introduction">
+      <p class="eyebrow">Soliton OS · Engineering Journal</p>
+      <h1>Building Soliton in the Open</h1>
+      <p>
+        Short, transparent engineering notes documenting a greenfield Rust desktop operating
+        system — why each architectural choice was made, the exact code behind it, and every
+        number measured honestly against Linux on the same hardware.
+      </p>
+    </section>
+
+    <div class="status-bar" aria-label="Current progress summary">
+      <span class="status-bar-left">
+        <span class="status-tag is-now">Now · M0 Foundations</span>
+        <span>22 studies &amp; 27 ADRs done · Host doctor 43/43 &amp; T2 19/19 green · Next: M0 baselines &amp; UEFI boot</span>
+      </span>
+      <a class="status-bar-link" href="milestones/index.html">Progress &amp; timeline &rarr;</a>
+    </div>
+
+    <svg class="wave-rule" viewBox="0 0 984 18" preserveAspectRatio="none" aria-hidden="true">
+      <line x1="0" y1="13" x2="430" y2="13" stroke="currentColor" stroke-width="1" />
+      <path d="M430 13 C456 13, 470 3, 492 3 C514 3, 528 13, 554 13" fill="none" stroke="#27536e" stroke-width="1.2" />
+      <line x1="554" y1="13" x2="984" y2="13" stroke="currentColor" stroke-width="1" />
+    </svg>
+
+    <section aria-label="Journal entries">
+      <ol class="entry-list">
+        <li class="entry-item">
+          <a class="entry-link" href="01/index.html">
+            <span class="entry-num">01</span>
+            <span>
+              <span class="entry-title">Building a Best-in-Class Rust OS Development Environment</span>
+              <span class="entry-summary">
+                Why Soliton pairs stable Rust with one isolated nightly, replaces shell scripts
+                with Python 3 + thin Rust, and enforces 43 host probes and T0–T3 gates before
+                writing kernel code.
+              </span>
+            </span>
+            <span class="entry-meta">
+              2026-12-02<br />
+              <span class="entry-tag">M0.1 · Tooling</span>
+            </span>
+          </a>
+        </li>
+
+        <li class="entry-item is-planned">
+          <div class="entry-planned-row">
+            <span class="entry-num">02</span>
+            <span>
+              <span class="entry-title">The .zcode/ Harness: Agents, Skills, Process Hooks &amp; Workflows</span>
+              <span class="entry-summary">
+                Next entry — how Soliton structures 17 role agents, 13 skills, fail-closed Python
+                PreToolUse/PostToolUse/Stop hooks, and repaired dynamic workflows for AI-assisted
+                OS development.
+              </span>
+            </span>
+            <span class="entry-meta">
+              Next Entry<br />
+              <span class="entry-tag">M0.6 · Harness</span>
+            </span>
+          </div>
+        </li>
+      </ol>
+    </section>
+
+    <section id="about" class="home-about">
+      <h2>About Soliton</h2>
+      <div>
+        <p>
+          A <em>solitary wave</em> keeps its shape and speed over long distances because dispersion
+          and non-linearity cancel exactly. Soliton applies the same discipline to a desktop
+          operating system in Rust: a small capability kernel, lockless SPSC rings on hot paths,
+          retained-scene rendering, and no claim published without a reproducible measurement.
+        </p>
+        <p>
+          Explore the current <a href="milestones/index.html">Milestones &amp; Timeline</a>,
+          the <a href="workflow/index.html">T0–T5 Workflow</a>, or the five
+          <a href="phases/index.html">Build Phases</a>.
+        </p>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="shell footer-inner">
+      <span>Soliton OS · MIT OR Apache-2.0</span>
+      <span><a href="workflow/index.html">Workflow</a> · <a href="milestones/index.html">Milestones</a> · <a href="phases/index.html">Phases</a></span>
+    </div>
+  </footer>
+</body>
+</html>
