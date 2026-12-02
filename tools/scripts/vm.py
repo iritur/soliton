@@ -7,6 +7,7 @@ reserved for the owner's personal human-detected interactive tests (never automa
 
 Usage:
   python3 -I tools/scripts/vm.py --selftest
+  python3 -I tools/scripts/vm.py --vvfat build/images/soliton-minimal-vvfat --expect "M0 ok"
   python3 -I tools/scripts/vm.py --image build/images/soliton-minimal.img --dry-run
 """
 
@@ -27,6 +28,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import lock as slot_lock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+
+# Must match `kernel/arch/src/lib.rs` (`QEMU_DEBUG_EXIT_*`).
+QEMU_DEBUG_EXIT_PORT = 0xF4
+QEMU_DEBUG_EXIT_SUCCESS = 0x10
+QEMU_DEBUG_EXIT_FAILURE = 0x11
+
 OVMF_CODE_CANDIDATES = (
     Path("/usr/share/edk2/x64/OVMF_CODE.4m.fd"),
     Path("/usr/share/edk2-ovmf/x64/OVMF_CODE.4m.fd"),
@@ -43,6 +50,15 @@ OVMF_VARS_CANDIDATES = (
     Path("/usr/share/ovmf/x64/OVMF_VARS.fd"),
     Path("/usr/share/edk2-ovmf/x64/OVMF_VARS.fd"),
 )
+
+
+def isa_debug_exit_code(guest_val: int) -> int:
+    """QEMU `isa-debug-exit` maps guest port write `val` to process exit `(val << 1) | 1`."""
+    return (guest_val << 1) | 1
+
+
+EXIT_DEBUG_SUCCESS = isa_debug_exit_code(QEMU_DEBUG_EXIT_SUCCESS)  # 33
+EXIT_DEBUG_FAILURE = isa_debug_exit_code(QEMU_DEBUG_EXIT_FAILURE)  # 35
 
 
 def find_ovmf() -> tuple[Path | None, Path | None]:
@@ -63,8 +79,12 @@ def build_qemu_args(
     kvm: bool,
     iommu: bool,
     gdb_port: int | None,
+    iso_path: Path | None = None,
 ) -> list[str]:
     machine = "q35,kernel-irqchip=split" if iommu else "q35"
+    # Note: omit `-no-shutdown` so `isa-debug-exit` exits QEMU cleanly with code 33
+    # instead of pausing the VM until timeout; `-display none` keeps OVMF's default
+    # standard VGA/GOP framebuffer active so Limine hands the kernel a real GOP FB.
     args = [
         "-machine",
         machine,
@@ -77,7 +97,6 @@ def build_qemu_args(
         "-serial",
         "stdio",
         "-no-reboot",
-        "-no-shutdown",
         "-net",
         "none",
         "-drive",
@@ -87,7 +106,7 @@ def build_qemu_args(
         "-qmp",
         f"unix:{qmp_sock},server=on,wait=off",
         "-device",
-        "isa-debug-exit,iobase=0xf4,iosize=0x04",
+        f"isa-debug-exit,iobase=0x{QEMU_DEBUG_EXIT_PORT:x},iosize=0x04",
     ]
     if kvm:
         args.extend(["-accel", "kvm", "-cpu", "host"])
@@ -96,9 +115,12 @@ def build_qemu_args(
     if iommu:
         args.extend(["-device", "intel-iommu,intremap=on"])
     if vvfat_dir is not None:
-        args.extend(["-drive", f"format=raw,file=fat:ro:{vvfat_dir}"])
+        # Use virtio-blk with readonly=on because q35 AHCI rejects read-only `fat:ro:` nodes.
+        args.extend(["-drive", f"if=virtio,format=raw,readonly=on,file=fat:ro:{vvfat_dir}"])
     elif image_path is not None:
-        args.extend(["-drive", f"format=raw,file={image_path}"])
+        args.extend(["-drive", f"format=raw,snapshot=on,file={image_path}"])
+    elif iso_path is not None:
+        args.extend(["-drive", f"media=cdrom,readonly=on,file={iso_path}"])
     if gdb_port is not None:
         args.extend(["-gdb", f"tcp:127.0.0.1:{gdb_port}", "-S"])
     return args
@@ -117,7 +139,17 @@ def qmp_command(sock_path: Path, execute: str) -> dict[str, object]:
         return json.loads(reply) if reply.startswith("{") else {"raw": reply}
 
 
+def _decode_stream(data: str | bytes | None) -> str:
+    if data is None:
+        return ""
+    if isinstance(data, bytes):
+        return data.decode("utf-8", errors="replace")
+    return data
+
+
 def run_selftest() -> int:
+    assert EXIT_DEBUG_SUCCESS == 33
+    assert EXIT_DEBUG_FAILURE == 35
     qargs = build_qemu_args(
         image_path=Path("/tmp/fake.img"),
         vvfat_dir=None,
@@ -133,38 +165,78 @@ def run_selftest() -> int:
     assert "-accel" in qargs and "kvm" in qargs
     assert "intel-iommu,intremap=on" in qargs
     assert "-net" in qargs and "none" in qargs
+    assert "-no-reboot" in qargs and "-no-shutdown" not in qargs
+    assert "format=raw,snapshot=on,file=/tmp/fake.img" in qargs
     assert any(a.startswith("unix:/tmp/qmp.sock") for a in qargs)
+
+    vv_args = build_qemu_args(
+        image_path=None,
+        vvfat_dir=Path("/tmp/fake-vvfat"),
+        ovmf_code=Path("/usr/share/edk2/x64/OVMF_CODE.4m.fd"),
+        ovmf_vars=Path("/tmp/vars.fd"),
+        qmp_sock=Path("/tmp/qmp.sock"),
+        cpus=1,
+        ram_mib=512,
+        kvm=False,
+        iommu=False,
+        gdb_port=None,
+    )
+    assert "if=virtio,format=raw,readonly=on,file=fat:ro:/tmp/fake-vvfat" in vv_args
+    assert "tcg" in vv_args
+
     with slot_lock.acquire_first_free("selftest-qemu", count=2, timeout_s=2.0) as (idx, _):
         assert idx == 0
-    print("vm selftest: OK (QEMU/KVM + OVMF + QMP + intel-iommu + flock slot)")
+    print("vm selftest: OK (QEMU/KVM + OVMF + VVFAT/GPT + QMP + intel-iommu + exit-33 + flock)")
     return 0
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Soliton QEMU/KVM automated boot runner (flock + QMP).")
-    parser.add_argument("--image", help="Raw UEFI .img disk path.")
+    parser.add_argument("--image", help="Canonical raw UEFI GPT .img disk path.")
     parser.add_argument("--vvfat", help="Fast UEFI VVFAT directory path.")
+    parser.add_argument("--iso", help="UEFI El Torito .iso path.")
     parser.add_argument("--cpus", type=int, default=4)
     parser.add_argument("--ram-mib", type=int, default=2048)
     parser.add_argument("--iommu", action="store_true", help="Attach intel-iommu,intremap=on.")
     parser.add_argument("--tcg", action="store_true", help="Force TCG fallback when /dev/kvm is unavailable.")
     parser.add_argument("--gdb", action="store_true", help="Pause for GDB on slot-derived localhost port.")
     parser.add_argument("--timeout", type=int, default=60, help="Hard boot timeout in seconds.")
-    parser.add_argument("--expect", default="", help="Substring required in serial output for exit 0.")
+    parser.add_argument(
+        "--expect",
+        action="append",
+        default=[],
+        help="Substring required in serial output for exit 0 (repeatable).",
+    )
+    parser.add_argument(
+        "--expect-not",
+        action="append",
+        default=[],
+        help="Substring forbidden in serial output (repeatable).",
+    )
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--selftest", action="store_true")
     args = parser.parse_args()
 
     if args.selftest:
         return run_selftest()
-    if not (args.image or args.vvfat):
-        parser.error("pass --image <path> or --vvfat <dir> (or --selftest)")
+    sources = [bool(args.image), bool(args.vvfat), bool(args.iso)]
+    if sum(sources) != 1:
+        parser.error("pass exactly one of --image <path>, --vvfat <dir>, or --iso <path> (or --selftest)")
 
     ovmf_code, ovmf_vars_src = find_ovmf()
+    qemu_bin = shutil.which("qemu-system-x86_64")
     if not args.dry_run and (ovmf_code is None or ovmf_vars_src is None):
         raise SystemExit("OVMF firmware not found — install `edk2-ovmf`/`ovmf` via tools/scripts/setup.py")
-    if not args.dry_run and not shutil.which("qemu-system-x86_64"):
+    if not args.dry_run and qemu_bin is None:
         raise SystemExit("qemu-system-x86_64 not found — install `qemu-system-x86` via tools/scripts/setup.py")
+
+    if not args.dry_run:
+        if args.vvfat and not Path(args.vvfat).is_dir():
+            raise SystemExit(f"VVFAT directory not found: {args.vvfat}")
+        if args.image and not Path(args.image).is_file():
+            raise SystemExit(f"disk image not found: {args.image}")
+        if args.iso and not Path(args.iso).is_file():
+            raise SystemExit(f"ISO image not found: {args.iso}")
 
     use_kvm = (not args.tcg) and os.access("/dev/kvm", os.R_OK | os.W_OK)
     with (
@@ -180,6 +252,7 @@ def main() -> int:
         qargs = build_qemu_args(
             image_path=Path(args.image).resolve() if args.image else None,
             vvfat_dir=Path(args.vvfat).resolve() if args.vvfat else None,
+            iso_path=Path(args.iso).resolve() if args.iso else None,
             ovmf_code=ovmf_code or Path("/usr/share/edk2/x64/OVMF_CODE.4m.fd"),
             ovmf_vars=ovmf_vars,
             qmp_sock=qmp_sock,
@@ -190,13 +263,17 @@ def main() -> int:
             gdb_port=gdb_port,
         )
         if args.dry_run:
-            print(f"vm.py (dry-run, slot={slot_idx}, kvm={use_kvm}): /usr/bin/qemu-system-x86_64 {' '.join(qargs)}")
+            print(
+                f"vm.py (dry-run, slot={slot_idx}, kvm={use_kvm}): "
+                f"{qemu_bin or '/usr/bin/qemu-system-x86_64'} {' '.join(qargs)}"
+            )
             return 0
 
+        assert qemu_bin is not None
         t0 = time.monotonic()
         try:
             res = subprocess.run(
-                ["/usr/bin/qemu-system-x86_64", *qargs],
+                [qemu_bin, *qargs],
                 shell=False,
                 capture_output=True,
                 text=True,
@@ -204,17 +281,43 @@ def main() -> int:
                 check=False,
             )
         except subprocess.TimeoutExpired as exc:
-            print(f"vm.py: timeout after {args.timeout}s (slot={slot_idx})", file=sys.stderr)
-            if exc.stdout:
-                print(exc.stdout, file=sys.stderr)
+            print(f"vm.py: timeout after {args.timeout}s (slot={slot_idx}, kvm={use_kvm})", file=sys.stderr)
+            out_tail = _decode_stream(exc.stdout)
+            err_tail = _decode_stream(exc.stderr)
+            if out_tail:
+                print(out_tail, file=sys.stderr)
+            if err_tail:
+                print(err_tail, file=sys.stderr)
             return 124
 
         elapsed = time.monotonic() - t0
         print(res.stdout)
-        if args.expect and args.expect not in res.stdout:
-            print(f"vm.py: expected marker {args.expect!r} not found ({elapsed:.2f}s)", file=sys.stderr)
-            return 1
-        return 0 if res.returncode in {0, 33} else res.returncode
+        if res.returncode not in {0, EXIT_DEBUG_SUCCESS}:
+            reason = (
+                "guest reported boot failure/panic via isa-debug-exit (0x11)"
+                if res.returncode == EXIT_DEBUG_FAILURE
+                else f"unexpected QEMU exit code {res.returncode}"
+            )
+            print(f"vm.py: {reason} ({elapsed:.2f}s, kvm={use_kvm})", file=sys.stderr)
+            if res.stderr:
+                print(res.stderr.strip(), file=sys.stderr)
+            return res.returncode or 1
+
+        for marker in args.expect:
+            if marker and marker not in res.stdout:
+                print(
+                    f"vm.py: expected marker {marker!r} not found ({elapsed:.2f}s, kvm={use_kvm})",
+                    file=sys.stderr,
+                )
+                return 1
+        for forbidden in args.expect_not:
+            if forbidden and forbidden in res.stdout:
+                print(
+                    f"vm.py: forbidden marker {forbidden!r} appeared in serial output ({elapsed:.2f}s, kvm={use_kvm})",
+                    file=sys.stderr,
+                )
+                return 1
+        return 0
 
 
 if __name__ == "__main__":
