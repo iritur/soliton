@@ -23,6 +23,16 @@ use crate::claim::{ClaimEntry, ClaimStatus, MetricDirection, MetricKind};
 use crate::stats::Distribution;
 
 const PAGE_SIZE: usize = 4096;
+/// Keep every anonymous allocation strictly below the 2 MiB PMD huge-page size
+/// (256 touched pages + 1 header page = 1028 KiB < 2048 KiB) so Linux cannot
+/// coalesce faults into 2 MiB THP even when `transparent_hugepage = always`.
+const MAX_NON_THP_CHUNK_PAGES: usize = 256;
+/// Exceed glibc's default 128 KiB `M_MMAP_THRESHOLD` so every chunk comes from
+/// fresh `mmap(MAP_ANONYMOUS)` demand-zero pages rather than recycled `brk` heap.
+const MIN_MMAP_ALLOC_PAGES: usize = 34;
+/// Require at least 90% of touched 4 KiB pages to incur real minor page faults
+/// inside the timed loop (2 MiB THP coalescing drops this to ~0.2%, 64 KiB mTHP to ~6%).
+const MIN_MINOR_FAULT_RATIO_PCT: u64 = 90;
 const COPY_CHUNK_SIZE: usize = 64 * 1024;
 const SHUTDOWN_SENTINEL: u64 = u64::MAX;
 
@@ -48,9 +58,9 @@ impl MicroConfig {
             samples: 100,
             syscall_batch: 512,
             ctx_round_trips_per_sample: 32,
-            // 512 x 4 KiB = 2 MiB per sample so every sample crosses an entire
-            // PMD range and triggers real faults even when THP=always is active.
-            pages_per_sample: 512,
+            // 256 x 4 KiB = 1 MiB per sample (< 2 MiB PMD THP size) so each
+            // allocation faults genuine 4 KiB pages even when THP=always is active.
+            pages_per_sample: MAX_NON_THP_CHUNK_PAGES,
             file_copy_bytes: 4 * 1024 * 1024,
             file_copy_samples: 20,
             scratch_dir,
@@ -64,7 +74,7 @@ impl MicroConfig {
             samples: 8,
             syscall_batch: 64,
             ctx_round_trips_per_sample: 8,
-            pages_per_sample: 512,
+            pages_per_sample: 64,
             file_copy_bytes: 256 * 1024,
             file_copy_samples: 4,
             scratch_dir,
@@ -412,44 +422,110 @@ fn read_self_minflt() -> Option<u64> {
         .ok()
 }
 
+fn parse_smaps_anon_huge_kib(smaps: &str) -> Option<u64> {
+    for line in smaps.lines() {
+        if let Some(rest) = line.strip_prefix("AnonHugePages:") {
+            return rest.split_whitespace().next()?.parse::<u64>().ok();
+        }
+    }
+    None
+}
+
+fn read_self_anon_huge_kib() -> Option<u64> {
+    let smaps = fs::read_to_string("/proc/self/smaps_rollup").ok()?;
+    parse_smaps_anon_huge_kib(&smaps)
+}
+
+fn validate_anon_page_fault_observation(
+    expected_pages: u64,
+    observed_minflts: Option<u64>,
+    anon_huge_before_kib: Option<u64>,
+    anon_huge_after_kib: Option<u64>,
+) -> Result<(), String> {
+    if let (Some(before), Some(after)) = (anon_huge_before_kib, anon_huge_after_kib)
+        && after > before
+    {
+        return Err(format!(
+            "anon_page_fault observed THP coalescing (AnonHugePages grew from {before} KiB to {after} KiB); refusing to report amortized huge-page faults as 4 KiB page-fault latency"
+        ));
+    }
+    if let Some(observed) = observed_minflts {
+        let min_required = expected_pages
+            .saturating_mul(MIN_MINOR_FAULT_RATIO_PCT)
+            .div_ceil(100)
+            .max(1);
+        if observed < min_required {
+            return Err(format!(
+                "anon_page_fault observed only {observed} minor faults across {expected_pages} touched 4 KiB pages (minimum required: {min_required}); pages were pre-faulted or coalesced into huge pages"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// 4. Anonymous demand-paged 4 KiB page-fault latency in microseconds per page.
 pub fn bench_anon_page_fault(
     samples: usize,
     pages_per_sample: usize,
 ) -> Result<ClaimEntry, String> {
-    // Cap to 64 x 2 MiB = 128 MiB max resident allocation per run.
+    // Cap to 64 samples to bound resident memory per run.
     let samples = samples.clamp(1, 64);
     let pages_per_sample = pages_per_sample.max(1);
-    let slice_bytes = pages_per_sample * PAGE_SIZE;
-    // Allocate >= 8 MiB in a single zeroed buffer so glibc uses mmap(MAP_ANONYMOUS)
-    // and the kernel services real demand-zero minor page faults on first write.
-    let total_bytes = (samples * slice_bytes).max(8 * 1024 * 1024);
+    let total_pages = (samples as u64).saturating_mul(pages_per_sample as u64);
+    let chunks_per_sample = pages_per_sample.div_ceil(MAX_NON_THP_CHUNK_PAGES);
 
-    let minflt_before = read_self_minflt();
-    let mut region = vec![0u8; total_bytes];
+    let anon_huge_before = read_self_anon_huge_kib();
+    // Hold all sample allocations until measurement completes so glibc never
+    // frees an mmap chunk mid-run and raises its dynamic M_MMAP_THRESHOLD.
+    let mut kept: Vec<Vec<u8>> = Vec::with_capacity(samples * chunks_per_sample);
     let mut vals = Vec::with_capacity(samples);
+    let mut observed_minflts: u64 = 0;
+    let mut minflt_available = true;
 
-    for s in 0..samples {
-        let start = s * slice_bytes;
-        let slice = &mut region[start..start + slice_bytes];
-        let t0 = Instant::now();
-        for p in 0..pages_per_sample {
-            slice[p * PAGE_SIZE] = (p as u8).wrapping_add(1);
+    for _ in 0..samples {
+        let mut sample_ns = 0.0f64;
+        let mut remaining_pages = pages_per_sample;
+        while remaining_pages > 0 {
+            let chunk_pages = remaining_pages.min(MAX_NON_THP_CHUNK_PAGES);
+            // Allocate +1 page so page 0 absorbs glibc's mmap chunk header fault,
+            // leaving pages 1..=chunk_pages 100% untouched demand-zero 4 KiB pages.
+            // Every chunk stays strictly < 2 MiB and is faulted before allocating
+            // the next chunk, so Linux populates 4 KiB PTEs and never coalesces THP.
+            let alloc_pages = (chunk_pages + 1).max(MIN_MMAP_ALLOC_PAGES);
+            let mut buf = vec![0u8; alloc_pages * PAGE_SIZE];
+
+            let minflt_before = read_self_minflt();
+            let t0 = Instant::now();
+            for p in 1..=chunk_pages {
+                buf[p * PAGE_SIZE] = (p as u8).wrapping_add(1);
+            }
+            black_box(&mut buf);
+            sample_ns += t0.elapsed().as_nanos() as f64;
+            let minflt_after = read_self_minflt();
+
+            match (minflt_before, minflt_after) {
+                (Some(before), Some(after)) => {
+                    observed_minflts =
+                        observed_minflts.saturating_add(after.saturating_sub(before));
+                }
+                _ => minflt_available = false,
+            }
+            kept.push(buf);
+            remaining_pages -= chunk_pages;
         }
-        black_box(slice[0]);
-        let us_per_page = (t0.elapsed().as_nanos() as f64 / 1_000.0) / (pages_per_sample as f64);
+        let us_per_page = (sample_ns / 1_000.0) / (pages_per_sample as f64);
         vals.push(us_per_page);
     }
-    black_box(&region);
-    let minflt_after = read_self_minflt();
+    black_box(&kept);
+    let anon_huge_after = read_self_anon_huge_kib();
+    drop(kept);
 
-    if let (Some(before), Some(after)) = (minflt_before, minflt_after)
-        && after <= before
-    {
-        return Err(format!(
-            "anon_page_fault observed zero minor faults (before={before}, after={after}); allocation was pre-faulted"
-        ));
-    }
+    validate_anon_page_fault_observation(
+        total_pages,
+        minflt_available.then_some(observed_minflts),
+        anon_huge_before,
+        anon_huge_after,
+    )?;
 
     let distribution = Distribution::from_samples(&vals, "us")?;
     Ok(ClaimEntry {
@@ -605,5 +681,49 @@ mod tests {
             assert!(claim.distribution.p95 <= claim.distribution.p99);
             assert!(claim.distribution.p99 <= claim.distribution.max);
         }
+    }
+
+    #[test]
+    fn anon_page_fault_validation_rejects_thp_coalescing_and_prefault() {
+        // Exact THP coalescing symptom: 577 faults across 32,768 pages with 129024 KiB AnonHugePages.
+        let thp_err =
+            validate_anon_page_fault_observation(32_768, Some(577), Some(0), Some(129_024))
+                .expect_err("THP AnonHugePages growth MUST be rejected");
+        assert!(
+            thp_err.contains("AnonHugePages"),
+            "unexpected err: {thp_err}"
+        );
+
+        // Even without smaps_rollup, 577 / 32768 minor faults MUST be rejected.
+        let low_flt_err = validate_anon_page_fault_observation(32_768, Some(577), None, None)
+            .expect_err("THP-coalesced minor fault count MUST be rejected");
+        assert!(
+            low_flt_err.contains("minor faults"),
+            "unexpected err: {low_flt_err}"
+        );
+
+        // Zero minor faults (pre-faulted allocation) MUST be rejected.
+        assert!(validate_anon_page_fault_observation(512, Some(0), Some(0), Some(0)).is_err());
+
+        // Genuine 4 KiB faulting (>= 90% minflt and 0 AnonHugePages growth) passes.
+        assert!(
+            validate_anon_page_fault_observation(16_384, Some(16_384), Some(0), Some(0)).is_ok()
+        );
+        assert!(
+            validate_anon_page_fault_observation(16_384, Some(15_000), Some(2048), Some(2048))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn parses_smaps_rollup_anon_huge_kib() {
+        let sample = "\
+Rss:               12345 kB
+Pss:               12000 kB
+AnonHugePages:    129024 kB
+ShmemPmdMapped:        0 kB
+";
+        assert_eq!(parse_smaps_anon_huge_kib(sample), Some(129_024));
+        assert_eq!(parse_smaps_anon_huge_kib("Rss: 100 kB\n"), None);
     }
 }
