@@ -6,6 +6,11 @@ license.workspace = true
 publish.workspace = true
 description = "x86-64 architecture layer: boot, paging, interrupts, SMP, timers, IOMMU."
 
+[[bin]]
+name = "soliton-kernel"
+path = "src/main.rs"
+required-features = ["kernel-bin"]
+
 [features]
 default = []
 # Profile features matching `kernel/profiles/{minimal,desktop,debug}.toml`

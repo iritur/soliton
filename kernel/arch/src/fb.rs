@@ -243,9 +243,22 @@ impl<'a> FramebufferConsole<'a> {
     /// Fills the entire visible framebuffer area (`0..width` × `0..height`)
     /// with the background color while leaving inter-scanline pitch padding untouched.
     pub fn clear(&mut self) {
-        for y in 0..self.info.height {
-            for x in 0..self.info.width {
-                let _ = self.put_pixel(x, y, self.bg);
+        if let Some(bpp_bytes) = self.info.format.bytes_per_pixel()
+            && let Some(row_bytes) = self.info.width.checked_mul(bpp_bytes)
+        {
+            let packed = self.info.format.pack(self.bg).to_le_bytes();
+            let px = &packed[..bpp_bytes];
+            for y in 0..self.info.height {
+                let Some(row_start) = y.checked_mul(self.info.pitch) else {
+                    break;
+                };
+                if row_start >= self.buf.len() {
+                    break;
+                }
+                let row_end = row_start.saturating_add(row_bytes).min(self.buf.len());
+                for chunk in self.buf[row_start..row_end].chunks_exact_mut(bpp_bytes) {
+                    chunk.copy_from_slice(px);
+                }
             }
         }
         self.cursor_col = 0;
