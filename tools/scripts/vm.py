@@ -67,6 +67,17 @@ def find_ovmf() -> tuple[Path | None, Path | None]:
     return code, vars_f
 
 
+def _validate_qemu_path(label: str, path: Path, *, forbid_colon: bool = False) -> str:
+    raw = str(path)
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in raw):
+        raise ValueError(f"QEMU {label} path contains control character: {raw!r}")
+    if "," in raw:
+        raise ValueError(f"QEMU {label} path contains forbidden ',': {raw!r}")
+    if forbid_colon and ":" in raw:
+        raise ValueError(f"QEMU {label} path contains forbidden ':': {raw!r}")
+    return raw
+
+
 def build_qemu_args(
     *,
     image_path: Path | None,
@@ -81,6 +92,13 @@ def build_qemu_args(
     gdb_port: int | None,
     iso_path: Path | None = None,
 ) -> list[str]:
+    ovmf_code_s = _validate_qemu_path("ovmf_code", ovmf_code)
+    ovmf_vars_s = _validate_qemu_path("ovmf_vars", ovmf_vars)
+    qmp_sock_s = _validate_qemu_path("qmp_sock", qmp_sock)
+    vvfat_s = _validate_qemu_path("vvfat_dir", vvfat_dir, forbid_colon=True) if vvfat_dir is not None else None
+    image_s = _validate_qemu_path("image_path", image_path) if image_path is not None else None
+    iso_s = _validate_qemu_path("iso_path", iso_path) if iso_path is not None else None
+
     machine = "q35,kernel-irqchip=split" if iommu else "q35"
     # Note: omit `-no-shutdown` so `isa-debug-exit` exits QEMU cleanly with code 33
     # instead of pausing the VM until timeout; `-display none` keeps OVMF's default
@@ -100,11 +118,11 @@ def build_qemu_args(
         "-net",
         "none",
         "-drive",
-        f"if=pflash,format=raw,readonly=on,file={ovmf_code}",
+        f"if=pflash,format=raw,readonly=on,file={ovmf_code_s}",
         "-drive",
-        f"if=pflash,format=raw,file={ovmf_vars}",
+        f"if=pflash,format=raw,file={ovmf_vars_s}",
         "-qmp",
-        f"unix:{qmp_sock},server=on,wait=off",
+        f"unix:{qmp_sock_s},server=on,wait=off",
         "-device",
         f"isa-debug-exit,iobase=0x{QEMU_DEBUG_EXIT_PORT:x},iosize=0x04",
     ]
@@ -114,13 +132,13 @@ def build_qemu_args(
         args.extend(["-accel", "tcg", "-cpu", "qemu64,+avx2,+bmi1,+bmi2,+fma"])
     if iommu:
         args.extend(["-device", "intel-iommu,intremap=on"])
-    if vvfat_dir is not None:
+    if vvfat_s is not None:
         # Use virtio-blk with readonly=on because q35 AHCI rejects read-only `fat:ro:` nodes.
-        args.extend(["-drive", f"if=virtio,format=raw,readonly=on,file=fat:ro:{vvfat_dir}"])
-    elif image_path is not None:
-        args.extend(["-drive", f"format=raw,snapshot=on,file={image_path}"])
-    elif iso_path is not None:
-        args.extend(["-drive", f"media=cdrom,readonly=on,file={iso_path}"])
+        args.extend(["-drive", f"if=virtio,format=raw,readonly=on,file=fat:ro:{vvfat_s}"])
+    elif image_s is not None:
+        args.extend(["-drive", f"format=raw,snapshot=on,file={image_s}"])
+    elif iso_s is not None:
+        args.extend(["-drive", f"media=cdrom,readonly=on,file={iso_s}"])
     if gdb_port is not None:
         args.extend(["-gdb", f"tcp:127.0.0.1:{gdb_port}", "-S"])
     return args
@@ -183,6 +201,30 @@ def run_selftest() -> int:
     )
     assert "if=virtio,format=raw,readonly=on,file=fat:ro:/tmp/fake-vvfat" in vv_args
     assert "tcg" in vv_args
+
+    bad_cases: list[tuple[Path | None, Path | None]] = [
+        (Path("/tmp/evil,snapshot=off.img"), None),
+        (None, Path("/tmp/evil,readonly=off")),
+        (None, Path("/tmp/evil:rw")),
+        (Path("/tmp/evil\n.img"), None),
+    ]
+    for bad_img, bad_vv in bad_cases:
+        try:
+            build_qemu_args(
+                image_path=bad_img,
+                vvfat_dir=bad_vv,
+                ovmf_code=Path("/usr/share/edk2/x64/OVMF_CODE.4m.fd"),
+                ovmf_vars=Path("/tmp/vars.fd"),
+                qmp_sock=Path("/tmp/qmp.sock"),
+                cpus=1,
+                ram_mib=512,
+                kvm=False,
+                iommu=False,
+                gdb_port=None,
+            )
+            raise AssertionError(f"build_qemu_args accepted unsafe path: {(bad_img, bad_vv)}")
+        except ValueError:
+            pass
 
     with slot_lock.acquire_first_free("selftest-qemu", count=2, timeout_s=2.0) as (idx, _):
         assert idx == 0

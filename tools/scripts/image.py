@@ -17,6 +17,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import re
 import shutil
 import subprocess
 import tempfile
@@ -26,6 +27,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 MIN_GPT_ESP_MIB = 36
 GPT_ESP_START_SECTOR = 2048
 SECTOR_BYTES = 512
+VALID_PROFILES = frozenset({"minimal", "desktop", "debug"})
+KERNEL_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 LIMINE_EFI_CANDIDATES = (
     Path("/usr/share/limine/BOOTX64.EFI"),
@@ -90,6 +93,13 @@ def build_images(
     *,
     dry_run: bool,
 ) -> list[Path]:
+    if profile not in VALID_PROFILES:
+        raise ValueError(f"invalid profile {profile!r}; expected one of {sorted(VALID_PROFILES)}")
+    if not KERNEL_NAME_RE.fullmatch(kernel_path.name):
+        raise ValueError(f"unsafe kernel filename {kernel_path.name!r}")
+    if not dry_run and not kernel_path.is_file():
+        raise FileNotFoundError(f"kernel ELF not found: {kernel_path}")
+
     vvfat_dir = out_dir / f"soliton-{profile}-vvfat"
     raw_img = out_dir / f"soliton-{profile}.img"
     vmdk_img = out_dir / f"soliton-{profile}.vmdk"
@@ -115,7 +125,7 @@ def build_images(
     if need_vvfat:
         plan.append(("stage UEFI VVFAT dir", ["stage", str(vvfat_dir), "EFI/BOOT/BOOTX64.EFI", "boot/limine/limine.conf", f"boot/{kernel_path.name}"]))
     if need_img:
-        plan.append(("create GPT + ESP partition", ["sgdisk", "-Z", "-n", f"1:{GPT_ESP_START_SECTOR}:-{GPT_ESP_START_SECTOR}", "-t", "1:ef00", "-c", "1:EFI System", str(raw_img)]))
+        plan.append(("create GPT + ESP partition", ["sgdisk", "-Z", "-n", f"1:{GPT_ESP_START_SECTOR}:+{esp_sectors}", "-t", "1:ef00", "-c", "1:EFI System", str(raw_img)]))
         plan.append(("format FAT32 ESP", ["mformat", "-i", esp_spec, "-F", "-T", str(esp_sectors), "::"]))
         plan.append(("create ESP dirs", ["mmd", "-i", esp_spec, "::/EFI", "::/EFI/BOOT", "::/boot", "::/boot/limine"]))
         plan.append(("copy kernel", ["mcopy", "-i", esp_spec, str(kernel_path), f"::/boot/{kernel_path.name}"]))
@@ -202,7 +212,7 @@ def build_images(
                     sgdisk_bin,
                     "-Z",
                     "-n",
-                    f"1:{GPT_ESP_START_SECTOR}:-{GPT_ESP_START_SECTOR}",
+                    f"1:{GPT_ESP_START_SECTOR}:+{esp_sectors}",
                     "-t",
                     "1:ef00",
                     "-c",
@@ -286,7 +296,6 @@ def build_images(
                 ],
                 shell=False,
                 stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
                 check=True,
             )
             produced.append(iso_img)
@@ -314,6 +323,16 @@ def run_selftest() -> int:
         try:
             resolve_under("/etc/passwd", (td_p,), must_exist=False)
             raise AssertionError("resolve_under accepted path outside allowed roots")
+        except ValueError:
+            pass
+        try:
+            build_images(fake_k, td_p / "bad-prof", "vvfat", "bogus", 64, dry_run=True)
+            raise AssertionError("build_images accepted invalid profile")
+        except ValueError:
+            pass
+        try:
+            build_images(td_p / "bad kernel\n.elf", td_p / "bad-name", "vvfat", "minimal", 64, dry_run=True)
+            raise AssertionError("build_images accepted unsafe kernel filename")
         except ValueError:
             pass
     print("image selftest: OK (limine.conf + VVFAT + GPT/ESP .img + VMware .vmdk/.iso plan)")
