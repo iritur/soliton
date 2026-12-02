@@ -22,9 +22,10 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@1.100.1
-        with:
-          components: rustfmt, clippy, rust-src
+      - name: Install pinned Rust toolchain (matches rust-toolchain.toml)
+        run: >-
+          rustup toolchain install 1.100.1 --profile minimal
+          --component rustfmt --component clippy --component rust-src
       - name: Run T2 verification
         run: python3 -I tools/scripts/verify.py --tier 2 --base origin/main
 
@@ -36,9 +37,10 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@1.100.1
-        with:
-          components: rustfmt, clippy, rust-src
+      - name: Install pinned Rust toolchain (matches rust-toolchain.toml)
+        run: >-
+          rustup toolchain install 1.100.1 --profile minimal
+          --component rustfmt --component clippy --component rust-src
       - name: Run T3 verification on merged tree
         run: python3 -I tools/scripts/verify.py --tier 3 --base HEAD~1
 
@@ -48,9 +50,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.100.1
-        with:
-          components: rustfmt, clippy, rust-src
+      - name: Install pinned Rust toolchain (matches rust-toolchain.toml)
+        run: >-
+          rustup toolchain install 1.100.1 --profile minimal
+          --component rustfmt --component clippy --component rust-src
       - name: Run T3/T4 baseline checks
         run: python3 -I tools/scripts/verify.py --tier 3 --base HEAD
 
