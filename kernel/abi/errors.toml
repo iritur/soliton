@@ -1,0 +1,135 @@
+# SPDX-License-Identifier: Apache-2.0 OR MIT
+# Soliton ABI structured error catalogue (ADR-022, ADR-026).
+#
+# Single source of truth for `kernel/abi/src/error_gen.rs` via `cargo xtask gen-errors`.
+# Closed domain set: INTERNAL (0, kernel-only, never crosses the wire) plus the six
+# wire domains (1..=6). Cancellation and partial completion are completion flags,
+# never error codes (ADR-026).
+
+[domains]
+internal = 0
+authority = 1
+admission = 2
+resource = 3
+peer = 4
+argument = 5
+device = 6
+
+# --- INTERNAL (0): kernel-only invariant failures, never valid on the wire ---
+
+[internal.invariant_violated]
+code = 1
+doc = "Kernel-internal invariant check failed; must never cross the wire."
+detail = "Kernel site tag identifying the broken invariant."
+
+[internal.unimplemented]
+code = 2
+doc = "Internal kernel path is not yet implemented for this configuration."
+detail = "Internal feature or operation identifier."
+
+[internal.corrupt_state]
+code = 3
+doc = "Internal kernel data structure observed in an inconsistent state."
+detail = "Low 32 bits of the offending internal state word or object identifier."
+
+# --- AUTHORITY (1): capability missing, revoked, or lacking a required right ---
+
+[authority.missing_capability]
+code = 1
+doc = "Caller does not hold a live handle at the named capability slot."
+detail = "Offending capability slot index."
+
+[authority.missing_right]
+code = 2
+doc = "Held capability does not grant the method right required by the operation."
+detail = "Bitmask of required method rights missing from the handle."
+
+[authority.revoked]
+code = 3
+doc = "Capability was revoked before or during the operation."
+detail = "Offending capability slot index."
+
+# --- ADMISSION (2): well-formed request refused by reservation or policy contract ---
+
+[admission.not_held]
+code = 1
+doc = "Requested scheduling class or privilege ceiling exceeds what was admitted to this component."
+detail = "Requested class or ceiling value as written by the caller."
+
+[admission.no_state_tree]
+code = 2
+doc = "Component spawn refused because its manifest declares no published state tree."
+detail = "Component manifest record index, or zero when absent at the root."
+
+[admission.budget_refused]
+code = 3
+doc = "Reservation request exceeds available capacity on the target core or account."
+detail = "Largest budget unit that could have been granted."
+
+# --- RESOURCE (3): quota, memory, or ring capacity exhausted ---
+
+[resource.quota_exhausted]
+code = 1
+doc = "Caller's account or component quota has been reached."
+detail = "The quota limit that was hit."
+
+[resource.out_of_memory]
+code = 2
+doc = "No physical frames or backing pages remain available for the allocation."
+detail = "Requested allocation size in pages, saturated to u32::MAX."
+
+[resource.ring_full]
+code = 3
+doc = "Target submission or completion ring has no free slots."
+detail = "Ring capacity in entries."
+
+# --- PEER (4): peer closed, restarted, or protocol-incompatible ---
+
+[peer.closed]
+code = 1
+doc = "Peer endpoint is closed and no longer accepts messages or ring submissions."
+detail = "Last observed peer epoch."
+
+[peer.restarted]
+code = 2
+doc = "Place occupant restarted under a newer epoch than the caller's handle expects."
+detail = "New occupant epoch."
+
+[peer.version_unsupported]
+code = 3
+doc = "Peer does not speak the protocol version requested by the caller."
+detail = "Highest protocol version the refusing side speaks."
+
+# --- ARGUMENT (5): malformed field, unrecognized opcode, or invalid alignment ---
+
+[argument.invalid_field]
+code = 1
+doc = "Request contains a malformed, reserved, or out-of-range field value."
+detail = "Zero-based field ordinal or byte offset of the offending field."
+
+[argument.unknown_opcode]
+code = 2
+doc = "Syscall number or ring entry opcode is not recognized by the target interface."
+detail = "The unrecognized opcode value."
+
+[argument.misaligned]
+code = 3
+doc = "Address, offset, or length does not satisfy the operation's alignment requirement."
+detail = "Required alignment in bytes."
+
+# --- DEVICE (6): hardware fault, DMA/IOMMU refusal, or device timeout ---
+
+[device.hardware_fault]
+code = 1
+doc = "Underlying device reported an unrecoverable hardware error status."
+detail = "Device-specific raw status register value."
+
+[device.dma_fault]
+code = 2
+doc = "DMA transfer or IOMMU translation failed for a registered buffer."
+detail = "Device or IOMMU fault status word."
+
+[device.timeout]
+code = 3
+doc = "Device did not complete the command before its hardware deadline expired."
+detail = "Queue or command slot identifier that timed out."

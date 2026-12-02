@@ -15,6 +15,7 @@
 //! `docs/plan/22-dev-workflow.md`).
 
 mod doctor;
+mod gen_errors;
 mod lint;
 mod profile;
 mod setup;
@@ -24,7 +25,7 @@ mod toolchain;
 
 use std::path::{Path, PathBuf};
 
-fn repo_root() -> PathBuf {
+pub(crate) fn repo_root() -> PathBuf {
     // CARGO_MANIFEST_DIR = <repo>/tools/xtask
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -74,6 +75,7 @@ COMMANDS:
     toolchain               show the pinned stable/nightly toolchain contract (ADR-006)
     lint [--selftest]       run policy lints (unsafe, zero-#![feature], layer graph, per-CPU, ADRs)
     profile check [NAME]    validate kernel profiles, print their Cargo features (R-MOD-1)
+    gen-errors [--check]    generate kernel/abi/src/error_gen.rs from kernel/abi/errors.toml (ADR-026)
     size [ELF]              ELF64 PT_LOAD footprint vs the `minimal` ≤ 2 MiB budget (R-EFF-5)
     setup-cargo [--dry-run] enable the fast host linker in .cargo/config.toml (mold/wild)
     doctor [--json|-v]      audit this host against the ADR-024 development environment
@@ -100,6 +102,8 @@ fn cmd_selftest(root: &Path) -> Result<(), String> {
     }
     println!("selftest: policy lints (7 negative fixtures + live tree)");
     lint::run_selftest(root)?;
+    println!("selftest: gen-errors (drift check + negative fixtures)");
+    gen_errors::run_selftest(root)?;
     println!("selftest: size (synthetic ELF64)");
     size::run_selftest()?;
     println!("selftest: doctor probes (pure fs/PATH, non-failing on fresh host)");
@@ -180,6 +184,7 @@ fn run(root: &Path, args: &[String]) -> Result<(), String> {
                 "unknown profile subcommand `{other}` (expected `check [NAME]`)"
             )),
         },
+        "gen-errors" => gen_errors::run(root, &args[1..]),
         "size" => {
             let pins = toolchain::load(root)?;
             match args.get(1) {
