@@ -1,5 +1,5 @@
 /* zcode-workflow
-description: "Multi-task Soliton development studio workflow: plans a disjoint task DAG with explicit dependencies, reviews the plan with fresh eyes, executes tasks wave-by-wave in isolated worktrees (../soliton-wt/<id>) with full verify.py T2 gates + review + per-finding confirmation + bounded fixes, integrates onto a fresh non-colliding merge worktree and re-gates the merged tree, records durable memories when lessons emerge, and publishes a primary report."
+description: "Multi-task Soliton development studio workflow: plans a disjoint task DAG with explicit dependencies, reviews the plan with fresh eyes, executes tasks wave-by-wave in isolated worktrees (../soliton-wt/<id>) with full verify.py T2 gates + review + per-finding confirmation + bounded fixes (docs-only tasks go to the documenter, infra-only tasks to DevOps, security-boundary diffs get the security reviewer), integrates onto a fresh non-colliding merge worktree and re-gates the merged tree, records durable memories when lessons emerge, and publishes a primary report."
 whenToUse: "Non-trivial or multi-task Soliton feature/milestone delivery where parallel isolated worktrees, dependency waves, and a merged-tree re-gate are required. For one bounded task use soliton-gated-change."
 args:
   request:
@@ -146,6 +146,50 @@ function withinWriteScope(changedFiles: string[], scopes: string[]): string[] {
   return outOfScope;
 }
 
+function fileInScope(f: string, scopes: string[]): boolean {
+  return scopes.some((s) => {
+    const norm = s.replace(/\/+$/, "");
+    return f === norm || f.startsWith(`${norm}/`);
+  });
+}
+
+const SECURITY_BOUNDARIES = [
+  "kernel/abi/", "kernel/arch/", "kernel/core/", "kernel/mem/",
+  "system/runtime/", "system/component/", "system/drivers/",
+  "system/services/boot/", "system/services/pkg/", "system/services/policy/",
+  "system/services/storage/", "system/services/net/",
+  ".github/workflows/", ".zcode/hooks/", ".zcode/workflows/", ".cargo/",
+];
+const SECURITY_POLICY_FILES = [
+  "Cargo.lock", "rust-toolchain.toml", "tools/deny.toml", "tools/toolchain-pins.toml",
+  ".zcode/config.json", "tools/scripts/setup_dev.py", "tools/scripts/image.py",
+];
+
+function needsSecurity(paths: string[]): boolean {
+  return paths.some(
+    (p) =>
+      SECURITY_POLICY_FILES.includes(p) ||
+      p === "Cargo.toml" ||
+      p.endsWith("/Cargo.toml") ||
+      p.endsWith("/manifest.toml") ||
+      SECURITY_BOUNDARIES.some((b) => p.startsWith(b)),
+  );
+}
+
+// Pick the implementation persona from the planned write scope: docs-only tasks go to the
+// documenter, infrastructure-only tasks to DevOps, everything else to the implementer.
+// Mixed scopes stay with the implementer so no task ever runs two implementers.
+function implPersonaFor(t: TaskSpec): { name: string; file: string; extra: string } {
+  const infraPrefixes = [".github/", "tools/scripts/", "tools/xtask/", ".cargo/", "tools/toolchain-pins.toml", "tools/deny.toml", "tools/no_skip.txt"];
+  if (t.writeScope.length > 0 && t.writeScope.every((s) => s.replace(/\/+$/, "") === "docs" || s.replace(/\/+$/, "").startsWith("docs/") || s.endsWith(".md"))) {
+    return { name: `Documenter-${t.id}`, file: "soliton-documenter.md", extra: " Label unverified behavior as planned and keep edits to the assigned docs scope." };
+  }
+  if (t.writeScope.length > 0 && t.writeScope.every((s) => infraPrefixes.some((i) => fileInScope(s, [i])))) {
+    return { name: `DevOps-${t.id}`, file: "soliton-devops.md", extra: " Reuse the workflow's verification evidence and keep VM automation in QEMU/KVM." };
+  }
+  return { name: `Implementer-${t.id}`, file: "soliton-implementer.md", extra: "" };
+}
+
 phase("Plan disjoint task DAG and review with fresh eyes");
 const planner = agent("Planner", {
   system:
@@ -230,10 +274,12 @@ for (const wave of waves) {
         }
       }
 
-      const implAgent = agent(`Implementer-${t.id}`, {
+      const persona = implPersonaFor(t);
+      const implAgent = agent(persona.name, {
         system:
-          "Follow .zcode/agents/soliton-implementer.md strictly. Edit ONLY assigned writeScope inside your " +
-          "worktree, run T0/T1, commit every tested logical unit, never push. Escalate plainly if blocked.",
+          `Follow .zcode/agents/${persona.file} strictly. Edit ONLY assigned writeScope inside your ` +
+          "worktree, run T0/T1, commit every tested logical unit, never push. Escalate plainly if blocked." +
+          persona.extra,
       });
       await implAgent.ask(
         `Worktree: ${wt} (branch ${branch}).\nTask: ${t.title}\nWrite scope: ${t.writeScope.join(", ")}\n` +
@@ -270,11 +316,19 @@ for (const wave of waves) {
       const outOfScope = withinWriteScope(touched, t.writeScope);
 
       report({ id: t.id, title: t.title, status: "reviewing", detail: `T2=${t2Green ? "pass" : "fail"}` }, "tasks");
-      const rev = agent(`Reviewer-${t.id}`, {
-        system: "Follow .zcode/agents/soliton-reviewer.md strictly. Read-only: do not edit files.",
+      // Route the single review slot to the security persona only when this task's OWN scope
+      // touches a trust boundary, so predecessor-merged files never trigger a second dispatch.
+      const ownFiles = touched.filter((f) => fileInScope(f, t.writeScope));
+      const securityNeeded = needsSecurity(ownFiles);
+      const rev = agent(securityNeeded ? `Security reviewer-${t.id}` : `Reviewer-${t.id}`, {
+        system: securityNeeded
+          ? "Follow .zcode/agents/soliton-security-reviewer.md strictly. Read-only: do not edit files. " +
+            "Cover the normal review criteria AND the changed trust boundary, reusing the green T2 evidence."
+          : "Follow .zcode/agents/soliton-reviewer.md strictly. Read-only: do not edit files.",
       });
       const revOut = await rev.ask<TaskReview>(
-        `Review ${wt} against ${baseRef}. T2 green=${t2Green}. Out-of-scope files=${JSON.stringify(outOfScope)}.`,
+        `Review ${wt} against ${baseRef}. T2 green=${t2Green}. Out-of-scope files=${JSON.stringify(outOfScope)}.` +
+          `${securityNeeded ? " Security focus: capability checks, unsafe invariants, input validation, dependency/release trust." : ""}`,
       );
 
       const confirmedOpen: Finding[] = [];

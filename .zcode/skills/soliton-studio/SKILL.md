@@ -11,9 +11,15 @@ when_to_use: Load when coordinating multi-step Soliton changes, launching or ame
 |---------|-----|
 | Small fix, research, doc edit, single lookup | Direct `Agent` dispatch (`.zcode/agents/soliton-*.md`) or do directly |
 | One bounded feature/fix needing full review + gate | `CreateWorkflow` with `saved: { name: "soliton-gated-change", args: { ... } }` |
-| Multi-task feature / milestone work package | `CreateWorkflow` with `saved: { name: "soliton-studio", args: { ... } }` |
+| Focused CI/toolchain/VM-tooling task | Direct `soliton-devops`, or gated-change with `specialist: "devops"` |
+| Focused docs task / contract write-up | Direct `soliton-documenter`, or gated-change with `specialist: "documenter"` |
+| Land an already-verified staged unit | gated-change with `commit_handoff: true` (committer commits once on green evidence) |
+| Multi-task feature / milestone work package | `CreateWorkflow` with `saved: { name: "soliton-studio", args: { ... } }` (personas auto-route from `writeScope`; trust-boundary diffs get the security reviewer) |
 | Performance / efficiency A/B vs Linux baseline | `CreateWorkflow` with `saved: { name: "soliton-bench", args: { ... } }` |
 | Skill prompt edit verification | `soliton-skill-tester` + `soliton-skill-evaluator` (`.zcode/evals/README.md`) |
+
+Specialists are conditional, never automatic: an ordinary change runs the same agents as
+before, and each specialist joins only when the task or diff selects it.
 
 ## Binding execution rules
 1. **Worktree per task (owner #8):** every AI task runs in `../soliton-wt/<task-id>` on branch `zcode/task/<task-id>`. Parallel tasks never share a working tree; main checkout stays clean on `main`.

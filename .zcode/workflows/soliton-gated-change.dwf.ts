@@ -1,5 +1,5 @@
 /* zcode-workflow
-description: "Gated single-task workflow for Soliton: validates task_id, creates an isolated git worktree under ../soliton-wt/<task_id>, verifies the baseline inside the worktree, implements with logical commits, runs deterministic verify.py T2 gates in a bounded fix loop, performs read-only review with per-finding independent confirmation (re-running full T2 after any review fix), verifies read-only diff integrity, and delivers a strict gate verdict + primary markdown report."
+description: "Gated single-task workflow for Soliton: validates task_id, creates an isolated git worktree under ../soliton-wt/<task_id>, verifies the baseline inside the worktree, implements with logical commits (focused infra/docs tasks may take the DevOps or Documenter persona via `specialist`), runs deterministic verify.py T2 gates in a bounded fix loop, routes trust-boundary diffs to the security reviewer, performs read-only review with per-finding independent confirmation (re-running full T2 after any review fix), optionally hands the final pending unit to the committer (`commit_handoff`), verifies read-only diff integrity, and delivers a strict gate verdict + primary markdown report."
 whenToUse: "One bounded Soliton feature, bug fix, or optimization that needs isolated worktree execution, independent review/confirmation, and a strict gate verdict. Use soliton-studio for multi-task delivery."
 args:
   task_id:
@@ -14,6 +14,14 @@ args:
     type: string
     description: "Base git ref to branch the worktree from"
     default: main
+  specialist:
+    type: string
+    description: "Implementation persona for focused infrastructure or docs tasks: none (default implementer), devops, or documenter"
+    default: none
+  commit_handoff:
+    type: boolean
+    description: "Hand the final pending staged unit to soliton-committer once verification is green"
+    default: false
 */
 // Scope: current-project — Soliton gated single-task workflow (ADR-020, ADR-024, ADR-025).
 
@@ -126,11 +134,30 @@ if (!baseCheck.ok) {
 }
 
 phase("Implement task in isolated worktree");
-const implementer = agent("Implementer", {
+const specialistPersona = String(args.specialist ?? "none").trim().toLowerCase();
+if (!["none", "devops", "documenter"].includes(specialistPersona)) {
+  throw new Error(`Invalid specialist "${specialistPersona}": use none, devops, or documenter`);
+}
+const implPersona =
+  specialistPersona === "devops"
+    ? {
+        name: "DevOps engineer",
+        file: "soliton-devops.md",
+        extra: " Follow .zcode/skills/soliton-devops/SKILL.md: reuse the workflow's verification evidence, one focused check for the change, QEMU/KVM only.",
+      }
+    : specialistPersona === "documenter"
+      ? {
+          name: "Documenter",
+          file: "soliton-documenter.md",
+          extra: " Follow .zcode/skills/soliton-documentation/SKILL.md: label unverified behavior as planned and keep edits to the assigned docs scope.",
+        }
+      : { name: "Implementer", file: "soliton-implementer.md", extra: "" };
+const implementer = agent(implPersona.name, {
   system:
-    "Follow .zcode/agents/soliton-implementer.md strictly. Work ONLY inside the assigned worktree, " +
+    `Follow .zcode/agents/${implPersona.file} strictly. Work ONLY inside the assigned worktree, ` +
     "commit every tested logically complete unit, never push, and use QEMU/KVM (never VMware) for automated tests. " +
-    "If a check is impossible to pass or instructions contradict, escalate plainly rather than faking.",
+    "If a check is impossible to pass or instructions contradict, escalate plainly rather than faking." +
+    implPersona.extra,
 });
 const impl = await implementer.ask<ImplSummary>(
   `Worktree: ${wtPath} (branch ${branch}, base ${baseRef}).\n` +
@@ -177,14 +204,33 @@ report(
 
 phase("Review changes and confirm each finding");
 const beforeReviewStatus = await world.run("git", ["-C", wtPath, "status", "--porcelain"]);
-const reviewer = agent("Code reviewer", {
-  system:
-    "Follow .zcode/agents/soliton-reviewer.md strictly. Read-only: do not edit any file. " +
-    "Ask what breaks, violates ADRs/layering/unsafe rules, or misses tests. Escalate plainly if blocked.",
+// Route the single review slot to the security persona when the actual diff touches a trust
+// boundary; the classifier (verify.py --classify) decides — no extra agent, no extra checks.
+const classifyRes = await world.run(
+  "python3",
+  ["-I", `${wtPath}/tools/scripts/verify.py`, "--classify", "--json", "--worktree", wtPath, "--base", baseRef],
+  { timeoutMs: 60_000, output: { tail: 8_192 } },
+);
+let securityNeeded = false;
+try {
+  securityNeeded = JSON.parse(classifyRes.stdout).security_review === true;
+} catch {
+  securityNeeded = false; // a failed classification must not silently add or drop review focus
+}
+const reviewFocusSecurity =
+  "Also review the changed trust boundary: capability checks, unsafe invariants, input validation, " +
+  "and dependency or release trust. Reuse the green T2 evidence; do not rerun the suite.";
+const reviewer = agent(securityNeeded ? "Security reviewer" : "Code reviewer", {
+  system: securityNeeded
+    ? "Follow .zcode/agents/soliton-security-reviewer.md strictly. Read-only: do not edit any file. " +
+      "Cover the normal review criteria (ADRs, layering, unsafe rules, missing tests) AND the security boundary. " +
+      "Escalate plainly if blocked."
+    : "Follow .zcode/agents/soliton-reviewer.md strictly. Read-only: do not edit any file. " +
+      "Ask what breaks, violates ADRs/layering/unsafe rules, or misses tests. Escalate plainly if blocked.",
 });
 const review = await reviewer.ask<ReviewResult>(
   `Review worktree ${wtPath} against ${baseRef} (changed files: ${impl.changedFiles.join(", ")}). ` +
-    `Focus: ${impl.reviewFocus}. Do not edit any file.`,
+    `Focus: ${impl.reviewFocus}. ${securityNeeded ? reviewFocusSecurity : ""} Do not edit any file.`,
 );
 
 const confirmed: ConfirmedFinding[] = await Promise.all(
@@ -259,6 +305,39 @@ if (!gatesGreen) {
   lastGateErr = afterHole.output;
 }
 
+// Optional single committer handoff: only when requested, only on a green gate, and only
+// for the pending unit verified above. Ordinary implementer/fixer commits stay as they are.
+let commitHandoffOk = true;
+if (Boolean(args.commit_handoff ?? false)) {
+  const preStatus = await world.run("git", ["-C", wtPath, "status", "--porcelain"]);
+  if (preStatus.stdout.trim().length === 0) {
+    log("Commit handoff requested but the worktree is already clean; existing commits stand.");
+  } else if (!gatesGreen) {
+    commitHandoffOk = false;
+    log("Skipping committer handoff: verification is red.");
+  } else {
+    const committer = agent("Committer", {
+      system:
+        "Follow .zcode/agents/soliton-committer.md strictly. Commit exactly the handed-off unit once " +
+        "in this worktree; never stage unrelated paths, amend, or push.",
+    });
+    const handoff = await committer.ask<{ committed: boolean; sha: string; note: string }>(
+      `Worktree: ${wtPath} (branch ${branch}).\n` +
+        `The full T2 suite (verify.py --tier 2) passed on this exact tree content.\n` +
+        `Pending unit:\n${preStatus.stdout}\n` +
+        `Stage exactly these paths, commit as type(scope): summary + why + the T2 evidence reference, ` +
+        `and return the SHA.`,
+    );
+    const postStatus = await world.run("git", ["-C", wtPath, "status", "--short"]);
+    const postLog = await world.run("git", ["-C", wtPath, "log", `${baseRef}..HEAD`, "--oneline"]);
+    commitHandoffOk =
+      handoff.committed && postStatus.stdout.trim().length === 0 && postLog.stdout.trim().length > 0;
+    if (!commitHandoffOk) {
+      log(`Committer handoff did not land cleanly: ${handoff.note.slice(0, 200)}`);
+    }
+  }
+}
+
 phase("Final gate verdict and report");
 const gitStatus = await world.run("git", ["-C", wtPath, "status", "--short"]);
 const gitLog = await world.run("git", ["-C", wtPath, "log", `${baseRef}..HEAD`, "--oneline"]);
@@ -274,13 +353,17 @@ const gate = await gatekeeper.ask<GateVerdict>(
     `Deterministic T2 green: ${gatesGreen}\n` +
     `Clean working tree: ${isClean}\n` +
     `Has commits: ${hasCommits}\n` +
+    `Commit handoff satisfied: ${commitHandoffOk}\n` +
+    `Security-routed review: ${securityNeeded}\n` +
     `Commits:\n${gitLog.stdout}\n` +
     `Confirmed findings:\n${JSON.stringify(confirmed)}`,
 );
 
-// Enforce deterministic gate floor programmatically: Gatekeeper cannot override a red T2 or dirty tree.
+// Enforce deterministic gate floor programmatically: Gatekeeper cannot override a red T2,
+// a dirty tree, or an unmet commit handoff.
 const finalVerdict: GateVerdict["verdict"] =
-  gate.verdict === "READY" && (!gatesGreen || !isClean || !hasCommits || openActionable.length > 0)
+  gate.verdict === "READY" &&
+  (!gatesGreen || !isClean || !hasCommits || openActionable.length > 0 || !commitHandoffOk)
     ? "NOT_READY"
     : gate.verdict;
 report({ stage: "gate", status: finalVerdict, detail: gate.conclusion }, "stages");
