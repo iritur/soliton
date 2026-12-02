@@ -6,7 +6,7 @@ scripts (`*.sh`, `*.bash`, `*.zsh`)** are permitted anywhere in this repository.
 
 | Script | Owns | Milestone |
 |--------|------|-----------|
-| `setup_dev.py` | Arch Linux dev/test environment bootstrapper with interactive `curses` dialogs (M0/M1/Full presets, checkbox selector, plan preview, `--check`/`--dry-run`/`--selftest`), sharing `tools/toolchain-pins.toml` with `cargo xtask` | M0 (live) |
+| `setup.py` | Cross-platform source-build (`--profile build`) & Arch Linux / Ubuntu dev environment bootstrapper with interactive `curses`/ANSI dialogs (`build`/`dev`/`m0`/`m1`/`full`/custom, plan preview, `--check`/`--dry-run`/`--kvm`/`--tune-sysctl`/`--selftest`), sharing `tools/toolchain-pins.toml` and `tools/setup-platforms.toml` | M0 (live) |
 | `lint_no_shell.py` | enforces ADR-025: forbids `*.sh`/shell shebangs repo-wide and `shell=True`/`os.system` in Python scripts, with `--selftest` negative fixtures | M0 (live) |
 | `verify.py` | T0–T3 verification driver with diff blast-radius classifier & `tools/no_skip.txt` enforcement (`docs/plan/22-dev-workflow.md`) | M0 (live) |
 | `lock.py` | POSIX `flock` concurrency lock manager for QEMU slots, merges, and memory commits | M0 (live) |

@@ -1,16 +1,17 @@
 ---
 name: soliton-build-run
-description: Build, configure, boot, and debug Soliton on Arch Linux — toolchains, worktrees, QEMU/KVM (automated) vs VMware (human).
-when_to_use: Load before any Soliton build, setup_dev/xtask invocation, VM boot, or disk-image task.
+description: Build, configure, boot, and debug Soliton — cross-platform source builds, Arch/Ubuntu dev toolchains, worktrees, QEMU/KVM (automated) vs VMware (human).
+when_to_use: Load before any Soliton build, setup.py/xtask invocation, VM boot, or disk-image task.
 ---
 
 # Soliton build, boot & VM targets
 
-## Host bootstrap (Arch Linux)
-- Audit: `python3 -I tools/scripts/setup_dev.py --check` or `cargo xtask doctor`
-- Interactive TUI setup: `python3 -I tools/scripts/setup_dev.py`
-- Perf/KVM sysctl: `python3 -I tools/scripts/setup_dev.py --tune-sysctl --perf-paranoid 0`
-- Pins live in one file: `tools/toolchain-pins.toml` (shared with `tools/xtask`).
+## Host bootstrap (cross-platform build; Arch Linux & Ubuntu dev)
+- Source-build only (any OS): `python3 -I tools/scripts/setup.py --profile build`
+- Audit: `python3 -I tools/scripts/setup.py --check` (add `--profile build` for minimal build audit) or `cargo xtask doctor`
+- Interactive TUI setup: `python3 -I tools/scripts/setup.py`
+- Perf/KVM sysctl (Linux): `python3 -I tools/scripts/setup.py --tune-sysctl --perf-paranoid 0`
+- Pins live in `tools/toolchain-pins.toml` (shared with `tools/xtask`), with cross-OS/Ubuntu catalogs in `tools/setup-platforms.toml`.
 
 ## Toolchains (ADR-006)
 - **Source contract:** pinned stable `1.100.1` (`rust-toolchain.toml`), **zero `#![feature(...)]`** in source. Never split compiler versions per subsystem.

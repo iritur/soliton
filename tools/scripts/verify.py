@@ -76,7 +76,7 @@ def needs_security_review(paths: list[str]) -> bool:
         ".github/workflows/", ".zcode/hooks/", ".zcode/workflows/", ".cargo/",
     )
     policy = {"Cargo.lock", "rust-toolchain.toml", "tools/deny.toml", "tools/toolchain-pins.toml",
-              ".zcode/config.json", "tools/scripts/setup_dev.py", "tools/scripts/image.py"}
+              "tools/setup-platforms.toml", ".zcode/config.json", "tools/scripts/setup.py", "tools/scripts/image.py"}
     return any(p in policy or p.startswith(boundaries) or
                (p == "Cargo.toml" or p.endswith(("/Cargo.toml", "/manifest.toml"))) for p in paths)
 
@@ -226,7 +226,8 @@ def run_tier(wt: Path, tier: int, base: str, crate_filter: str | None) -> tuple[
             ("image_selftest", "tools/scripts/image.py", ["--selftest"], None),
         ]
         if tier >= 2:
-            policy_scripts.append(("setup_dev", "tools/scripts/setup_dev.py", ["--selftest"], "policy:setup_dev_selftest"))
+            # Preserve the `policy:setup_dev_selftest` ID to stay aligned with hook-protected `tools/no_skip.txt`.
+            policy_scripts.append(("setup", "tools/scripts/setup.py", ["--selftest"], "policy:setup_dev_selftest"))
             policy_scripts.append(("ci_yaml", "__ci_yaml__", [], "policy:ci_yaml_plain_scalars"))
         for label, rel, extra, pid in policy_scripts:
             t0 = time.monotonic()

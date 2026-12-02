@@ -99,7 +99,7 @@ def build_images(
         if fmt in {"img", "vmdk", "all"}:
             for req in ("mformat", "mmd", "mcopy"):
                 if not shutil.which(req):
-                    raise SystemExit(f"missing `{req}` (install `mtools` via setup_dev.py)")
+                    raise SystemExit(f"missing `{req}` (install `mtools` via tools/scripts/setup.py)")
             with raw_img.open("wb") as fh:
                 fh.truncate(size_mib * 1024 * 1024)
             subprocess.run(["/usr/bin/mformat", "-i", str(raw_img), "-F", "::"], shell=False, check=True)
@@ -112,7 +112,7 @@ def build_images(
 
         if fmt in {"vmdk", "all"}:
             if not shutil.which("qemu-img"):
-                raise SystemExit("missing `qemu-img` (install `qemu-system-x86` via setup_dev.py)")
+                raise SystemExit("missing `qemu-img` (install `qemu-system-x86`/`qemu-utils` via tools/scripts/setup.py)")
             subprocess.run(
                 ["/usr/bin/qemu-img", "convert", "-f", "raw", "-O", "vmdk", str(raw_img), str(vmdk_img)],
                 shell=False,
@@ -122,7 +122,7 @@ def build_images(
 
         if fmt in {"iso", "all"}:
             if not shutil.which("xorriso"):
-                raise SystemExit("missing `xorriso` (install `libisoburn` via setup_dev.py)")
+                raise SystemExit("missing `xorriso` (install `libisoburn`/`xorriso` via tools/scripts/setup.py)")
             stage = td_path / "iso"
             (stage / "EFI" / "BOOT").mkdir(parents=True)
             (stage / "boot").mkdir(parents=True)

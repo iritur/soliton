@@ -1,0 +1,132 @@
+# Soliton OS — cross-platform source-build & Ubuntu development setup catalog (ADR-022, ADR-024, ADR-025).
+# Companion to `tools/toolchain-pins.toml`:
+#   - All pinned Rust toolchain versions, components, targets, sysctl defaults, and Arch Linux
+#     dev package groups remain single-sourced in `tools/toolchain-pins.toml`.
+#   - This file supplies:
+#       1. The minimal stable-only `build` profile across Linux, macOS, Windows, FreeBSD, and generic hosts.
+#       2. Ubuntu (`apt` + `cargo` + `pipx`/`uv`) development group mappings mirroring Arch Linux.
+
+[profiles]
+# Minimal stable-only source build (cross-platform: Linux, macOS, Windows, FreeBSD, generic).
+# Installs only host C/linker prerequisites, git, rustup, and the pinned stable Rust toolchain
+# matching `rust-toolchain.toml` (no nightly, miri, QEMU/KVM, sysctl, or dev/testing tools).
+build = ["build_host_cc", "build_rust_stable", "build_verify"]
+
+# ---------------------------------------------------------------------------
+# Cross-platform minimal source-build groups (`--profile build`)
+# ---------------------------------------------------------------------------
+
+[build_groups.build_host_cc]
+title = "Host C/linker toolchain & git (minimal source build)"
+milestone = "Build"
+tiers = "Build"
+description = "Minimum host compiler/linker driver and git required to compile Soliton workspace crates from source on this OS."
+actions = ["host_cc_check"]
+
+[build_groups.build_host_cc.packages]
+arch = ["base-devel", "git"]
+ubuntu = ["build-essential", "pkg-config", "git", "ca-certificates"]
+debian = ["build-essential", "pkg-config", "git", "ca-certificates"]
+fedora = ["gcc", "gcc-c++", "make", "pkgconf-pkg-config", "git"]
+opensuse = ["gcc", "gcc-c++", "make", "pkg-config", "git"]
+alpine = ["build-base", "pkgconf", "git"]
+freebsd = ["git", "pkgconf"]
+macos = []
+windows = ["Git.Git"]
+generic = []
+
+[build_groups.build_rust_stable]
+title = "Pinned stable Rust toolchain (build-only, no nightly)"
+milestone = "Build"
+tiers = "Build"
+description = "Ensures rustup and installs the pinned stable Rust toolchain + bare-metal targets matching rust-toolchain.toml (skips isolated nightly and Miri)."
+actions = ["rustup_ensure", "rustup_stable_only"]
+
+[build_groups.build_rust_stable.packages]
+arch = ["rustup"]
+ubuntu = []
+debian = []
+fedora = ["rustup"]
+opensuse = ["rustup"]
+alpine = ["rustup"]
+freebsd = ["rustup-init"]
+macos = ["rustup"]
+windows = ["Rustlang.Rustup"]
+generic = []
+
+[build_groups.build_verify]
+title = "Source-build readiness check (toolchain + workspace metadata)"
+milestone = "Build"
+tiers = "Build"
+description = "Verifies pinned toolchain sync (`cargo xtask toolchain`) and workspace resolution (`cargo metadata --no-deps`) without requiring dev/test tools."
+actions = ["build_verify_workspace"]
+
+[build_groups.build_verify.packages]
+arch = []
+ubuntu = []
+debian = []
+fedora = []
+opensuse = []
+alpine = []
+freebsd = []
+macos = []
+windows = []
+generic = []
+
+# ---------------------------------------------------------------------------
+# Ubuntu development group mappings (`--profile dev | m0 | m1 | full`)
+# Mirrors every group ID declared in `tools/toolchain-pins.toml`.
+# ---------------------------------------------------------------------------
+
+[ubuntu.groups.rust_toolchains]
+apt = ["curl", "ca-certificates"]
+actions = ["rustup_ensure", "rustup_sync"]
+
+[ubuntu.groups.build_accel]
+apt = ["build-essential", "clang", "lld", "llvm", "mold", "pkg-config", "cmake", "ninja-build", "ripgrep", "fd-find", "jq", "git"]
+cargo = ["sccache", "taplo-cli"]
+
+[ubuntu.groups.python_dev]
+apt = ["python3", "python3-venv", "python3-pip", "pipx", "python3-pytest", "python3-elftools", "python3-serial", "mypy"]
+actions = ["pipx_uv", "uv_python_tools"]
+
+[ubuntu.groups.vm_boot]
+apt = ["qemu-system-x86", "qemu-utils", "ovmf", "mtools", "dosfstools", "gdisk", "xorriso"]
+
+[ubuntu.groups.cargo_core]
+apt = ["hyperfine"]
+cargo = ["cargo-binstall", "cargo-nextest", "cargo-deny", "cargo-machete", "cargo-audit", "cargo-binutils", "cargo-hakari@0.9.39"]
+
+[ubuntu.groups.bench_linux]
+apt = ["valgrind", "linux-tools-common", "linux-tools-generic", "fio", "iperf3", "sysbench"]
+cargo = ["samply", "inferno", "flamegraph", "gungraun-runner@0.20.1"]
+
+[ubuntu.groups.debug_diag]
+apt = ["gdb", "lldb", "strace"]
+cargo = ["cargo-bloat", "cargo-llvm-lines@0.4.48"]
+
+[ubuntu.groups.verify_m1]
+apt = ["opam"]
+cargo = ["cargo-hack", "cargo-fuzz", "cargo-mutants@27.1.0", "kani-verifier@0.68.0"]
+actions = ["kani_setup", "opam_herd7"]
+
+[ubuntu.groups.verify_deep]
+apt = ["z3"]
+cargo = ["cargo-llvm-cov", "cargo-vet@0.10.3"]
+
+[ubuntu.groups.host_tuning]
+actions = ["kvm_toggle", "sysctl_perf"]
+
+[ubuntu.groups.hil]
+actions = ["pipx_uv", "uv_labgrid"]
+
+[ubuntu.groups.workspace_config]
+actions = ["xtask_setup_cargo", "xtask_verify_env"]
+
+[ubuntu.optional_manual]
+limine = "Upstream Limine binary release (codeberg.org/Limine/Limine) — not in Ubuntu apt; install binary on PATH and BOOTX64.EFI under /usr/share/limine/"
+wild = "Upstream Wild linker release (davidlattimore/wild) — optional alternative to mold on Ubuntu"
+rr = "Ubuntu apt (`sudo apt install rr`) or upstream rr release — host time-travel debugging for `tools/sim` and UI crates"
+schbench = "Upstream `git.kernel.org/pub/scm/linux/kernel/git/mason/schbench.git` — M0/M1 Linux scheduler-tail baseline"
+netperf = "Ubuntu multiverse (`netperf`) or upstream HewlettPackard/netperf — optional Linux network baseline"
+verus = "Upstream Verus release tarball (`verus-lang/verus`, M5.4) — verified on `no_std` by `vostd`"
