@@ -158,10 +158,11 @@ def _writes_target(seg: str, tokens: list[str], target_pred: object) -> bool:
         for tok in tokens[1:]:
             if target_pred(tok.strip("'\"()")):  # type: ignore[operator]
                 return True
-    if exe.startswith("python") and ("open(" in seg or "write_text(" in seg or "write_bytes(" in seg):
-        if target_pred(seg):  # type: ignore[operator]
-            return True
-    return False
+    return bool(
+        exe.startswith("python")
+        and ("open(" in seg or "write_text(" in seg or "write_bytes(" in seg)
+        and target_pred(seg)
+    )
 
 
 def evaluate(payload: dict[str, object], env: dict[str, str]) -> str | None:

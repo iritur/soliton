@@ -703,18 +703,17 @@ def build_plan(
         )
 
     # 4. Special verification / HIL / sysctl actions.
-    if "kani_setup" in chosen_actions:
-        if not (Path.home() / ".kani").is_dir():
-            steps.append(
-                PlanStep(
-                    phase="Formal & verification",
-                    label="Bootstrap Kani toolchain & CBMC backend (`cargo kani setup`)",
-                    needs_sudo=False,
-                    kind="kani_setup",
-                    args=(),
-                    preview="cargo kani setup",
-                )
+    if "kani_setup" in chosen_actions and not (Path.home() / ".kani").is_dir():
+        steps.append(
+            PlanStep(
+                phase="Formal & verification",
+                label="Bootstrap Kani toolchain & CBMC backend (`cargo kani setup`)",
+                needs_sudo=False,
+                kind="kani_setup",
+                args=(),
+                preview="cargo kani setup",
             )
+        )
     if "opam_herd7" in chosen_actions and not find_bin("herd7"):
         steps.append(
             PlanStep(
@@ -984,7 +983,7 @@ def run_steps_with_progress(steps: list[PlanStep], *, dry_run: bool) -> int:
             if step.kind in {"pacman_remove", "pacman_install"}:
                 print(c(RED, "Aborting remaining steps because package installation failed."))
                 break
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 — a step's arbitrary failure must not abort the run summary
             print(c(RED, f"✗ Step {idx}/{total} error: {exc}"))
             failed.append((step, str(exc)))
 
@@ -1067,7 +1066,7 @@ def _tui_welcome_dialog(stdscr: Any, snap: HostSnapshot) -> str:
     while True:
         stdscr.erase()
         h, w = stdscr.getmaxyx()
-        _safe_addnstr(stdscr, 0, 0, f" Soliton OS — Arch Linux Dev Environment Setup ".ljust(w - 1), w, curses.color_pair(6) | curses.A_BOLD)
+        _safe_addnstr(stdscr, 0, 0, " Soliton OS — Arch Linux Dev Environment Setup ".ljust(w - 1), w, curses.color_pair(6) | curses.A_BOLD)
         info = f"Host: {snap.os_name} · Python {snap.python_version} · KVM={'rw' if snap.kvm_rw else 'no'} · perf_paranoid={snap.perf_paranoid} · {score}"
         _safe_addnstr(stdscr, 1, 1, info, w - 2, curses.color_pair(1))
 

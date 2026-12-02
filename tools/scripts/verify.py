@@ -21,7 +21,6 @@ import json
 import re
 import shutil
 import subprocess
-import sys
 import tempfile
 import time
 from dataclasses import dataclass
@@ -53,31 +52,33 @@ def resolve_worktree(raw: str | None) -> Path:
 
 
 def git_changed_paths(wt: Path, base: str) -> list[str]:
-    paths: set[str] = set()
-    r1 = subprocess.run(
-        ["/usr/bin/git", "-C", str(wt), "diff", "--name-only", base],
-        shell=False,
-        capture_output=True,
-        text=True,
-        check=False,
+    revision = subprocess.run(
+        ["/usr/bin/git", "rev-parse", "--verify", "--end-of-options", f"{base}^{{commit}}"],
+        cwd=wt, shell=False, capture_output=True, text=True, check=True,
+    ).stdout.strip()
+    tracked = subprocess.run(
+        ["/usr/bin/git", "diff", "--name-only", "--no-renames", "-z", revision, "--"],
+        cwd=wt, shell=False, capture_output=True, text=True, check=True,
+    ).stdout
+    untracked = subprocess.run(
+        ["/usr/bin/git", "ls-files", "--others", "--exclude-standard", "-z"],
+        cwd=wt, shell=False, capture_output=True, text=True, check=True,
+    ).stdout
+    return sorted({p for p in (tracked + untracked).split("\0") if p})
+
+
+def needs_security_review(paths: list[str]) -> bool:
+    boundaries = (
+        "kernel/abi/", "kernel/arch/", "kernel/core/", "kernel/mem/",
+        "system/runtime/", "system/component/", "system/drivers/",
+        "system/services/boot/", "system/services/pkg/", "system/services/policy/",
+        "system/services/storage/", "system/services/net/",
+        ".github/workflows/", ".zcode/hooks/", ".zcode/workflows/", ".cargo/",
     )
-    if r1.returncode == 0:
-        paths.update(p.strip() for p in r1.stdout.splitlines() if p.strip())
-    r2 = subprocess.run(
-        ["/usr/bin/git", "-C", str(wt), "status", "--porcelain"],
-        shell=False,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if r2.returncode == 0:
-        for line in r2.stdout.splitlines():
-            if len(line) >= 4:
-                rel = line[3:].strip().strip('"')
-                if " -> " in rel:
-                    rel = rel.split(" -> ", 1)[1]
-                paths.add(rel)
-    return sorted(paths)
+    policy = {"Cargo.lock", "rust-toolchain.toml", "tools/deny.toml", "tools/toolchain-pins.toml",
+              ".zcode/config.json", "tools/scripts/setup_dev.py", "tools/scripts/image.py"}
+    return any(p in policy or p.startswith(boundaries) or
+               (p == "Cargo.toml" or p.endswith(("/Cargo.toml", "/manifest.toml"))) for p in paths)
 
 
 def classify_diff(paths: list[str]) -> dict[str, object]:
@@ -125,6 +126,7 @@ def classify_diff(paths: list[str]) -> dict[str, object]:
         "needs_rust": needs_rust,
         "needs_python": bool(classes & {"python-tooling", "policy-workspace"}) or not docs_only,
         "needs_kvm": needs_kvm,
+        "security_review": needs_security_review(paths),
         "min_tier": min_tier,
     }
 
@@ -292,7 +294,7 @@ def run_tier(wt: Path, tier: int, base: str, crate_filter: str | None) -> tuple[
 
         if tier >= 2 and shutil.which("cargo-deny") and (wt / "tools" / "deny.toml").is_file():
             t0 = time.monotonic()
-            r = _run_cargo(wt, ["deny", "-c", "tools/deny.toml", "check", "bans", "licenses", "sources"])
+            r = _run_cargo(wt, ["deny", "--config", "tools/deny.toml", "check", "bans", "licenses", "sources"])
             if not record("cargo deny", r, t0):
                 return False, results, []
 
@@ -326,6 +328,11 @@ def run_selftest() -> int:
     c_pol = classify_diff([".zcode/config.json"])
     assert "policy-workspace" in c_pol["classes"] and c_pol["needs_kvm"] is True
     assert len(load_no_skip(REPO_ROOT)) >= 10, "expected M0 entries in tools/no_skip.txt"
+    # Security-routing regression: boundaries and policy files flag; docs do not.
+    assert needs_security_review(["kernel/core/src/ring.rs", "docs/notes.md"]) is True
+    assert needs_security_review(["docs/plan/18-decisions.md", "README.md"]) is False
+    assert needs_security_review([".github/workflows/ci.yml"]) is True
+    assert needs_security_review(["system/drivers/nvme/Cargo.toml"]) is True
     # Regression: a plain-scalar `run:` containing `: ` must be flagged.
     with tempfile.TemporaryDirectory(prefix="soliton-verify-ci-") as td:
         td_p = Path(td)
@@ -340,7 +347,9 @@ def run_selftest() -> int:
         problems = check_ci_yaml_plain_scalars(td_p)
         assert any("bad.yml" in p for p in problems), f"expected bad.yml flagged, got {problems}"
         assert not any("good.yml" in p for p in problems), f"good.yml wrongly flagged: {problems}"
-    print("verify selftest: OK (4 blast-radius classes + no_skip.txt loader + ci_yaml plain-scalar guard)")
+    print(
+        "verify selftest: OK (4 blast-radius classes + no_skip.txt loader + ci_yaml guard + security routing)"
+    )
     return 0
 
 

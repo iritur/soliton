@@ -104,8 +104,7 @@ def scan_tree(root: Path) -> list[str]:
                 except (OSError, UnicodeDecodeError) as exc:
                     violations.append(f"{rel}: unreadable Python file: {exc}")
                     continue
-                for err in check_python_ast(rel, source):
-                    violations.append(err)
+                violations.extend(check_python_ast(rel, source))
 
     return violations
 

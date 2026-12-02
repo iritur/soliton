@@ -14,7 +14,6 @@ import contextlib
 import fcntl
 import os
 import re
-import sys
 import tempfile
 import time
 from collections.abc import Iterator

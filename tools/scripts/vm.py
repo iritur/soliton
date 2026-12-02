@@ -24,7 +24,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import lock as slot_lock  # noqa: E402
+import lock as slot_lock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 OVMF_CODE_CANDIDATES = (
@@ -163,52 +163,54 @@ def main() -> int:
         raise SystemExit("qemu-system-x86_64 not found — install `qemu-system-x86` via setup_dev.py")
 
     use_kvm = (not args.tcg) and os.access("/dev/kvm", os.R_OK | os.W_OK)
-    with slot_lock.acquire_first_free("qemu", count=4, timeout_s=120.0) as (slot_idx, _):
-        with tempfile.TemporaryDirectory(prefix=f"soliton-vm-{slot_idx}-") as td:
-            td_p = Path(td)
-            qmp_sock = td_p / "qmp.sock"
-            ovmf_vars = td_p / "OVMF_VARS.fd"
-            if ovmf_vars_src is not None and ovmf_vars_src.is_file():
-                shutil.copy2(ovmf_vars_src, ovmf_vars)
-            gdb_port = (12340 + slot_idx) if args.gdb else None
-            qargs = build_qemu_args(
-                image_path=Path(args.image).resolve() if args.image else None,
-                vvfat_dir=Path(args.vvfat).resolve() if args.vvfat else None,
-                ovmf_code=ovmf_code or Path("/usr/share/edk2/x64/OVMF_CODE.4m.fd"),
-                ovmf_vars=ovmf_vars,
-                qmp_sock=qmp_sock,
-                cpus=args.cpus,
-                ram_mib=args.ram_mib,
-                kvm=use_kvm,
-                iommu=args.iommu,
-                gdb_port=gdb_port,
+    with (
+        slot_lock.acquire_first_free("qemu", count=4, timeout_s=120.0) as (slot_idx, _),
+        tempfile.TemporaryDirectory(prefix=f"soliton-vm-{slot_idx}-") as td,
+    ):
+        td_p = Path(td)
+        qmp_sock = td_p / "qmp.sock"
+        ovmf_vars = td_p / "OVMF_VARS.fd"
+        if ovmf_vars_src is not None and ovmf_vars_src.is_file():
+            shutil.copy2(ovmf_vars_src, ovmf_vars)
+        gdb_port = (12340 + slot_idx) if args.gdb else None
+        qargs = build_qemu_args(
+            image_path=Path(args.image).resolve() if args.image else None,
+            vvfat_dir=Path(args.vvfat).resolve() if args.vvfat else None,
+            ovmf_code=ovmf_code or Path("/usr/share/edk2/x64/OVMF_CODE.4m.fd"),
+            ovmf_vars=ovmf_vars,
+            qmp_sock=qmp_sock,
+            cpus=args.cpus,
+            ram_mib=args.ram_mib,
+            kvm=use_kvm,
+            iommu=args.iommu,
+            gdb_port=gdb_port,
+        )
+        if args.dry_run:
+            print(f"vm.py (dry-run, slot={slot_idx}, kvm={use_kvm}): /usr/bin/qemu-system-x86_64 {' '.join(qargs)}")
+            return 0
+
+        t0 = time.monotonic()
+        try:
+            res = subprocess.run(
+                ["/usr/bin/qemu-system-x86_64", *qargs],
+                shell=False,
+                capture_output=True,
+                text=True,
+                timeout=args.timeout,
+                check=False,
             )
-            if args.dry_run:
-                print(f"vm.py (dry-run, slot={slot_idx}, kvm={use_kvm}): /usr/bin/qemu-system-x86_64 {' '.join(qargs)}")
-                return 0
+        except subprocess.TimeoutExpired as exc:
+            print(f"vm.py: timeout after {args.timeout}s (slot={slot_idx})", file=sys.stderr)
+            if exc.stdout:
+                print(exc.stdout, file=sys.stderr)
+            return 124
 
-            t0 = time.monotonic()
-            try:
-                res = subprocess.run(
-                    ["/usr/bin/qemu-system-x86_64", *qargs],
-                    shell=False,
-                    capture_output=True,
-                    text=True,
-                    timeout=args.timeout,
-                    check=False,
-                )
-            except subprocess.TimeoutExpired as exc:
-                print(f"vm.py: timeout after {args.timeout}s (slot={slot_idx})", file=sys.stderr)
-                if exc.stdout:
-                    print(exc.stdout, file=sys.stderr)
-                return 124
-
-            elapsed = time.monotonic() - t0
-            print(res.stdout)
-            if args.expect and args.expect not in res.stdout:
-                print(f"vm.py: expected marker {args.expect!r} not found ({elapsed:.2f}s)", file=sys.stderr)
-                return 1
-            return 0 if res.returncode in {0, 33} else res.returncode
+        elapsed = time.monotonic() - t0
+        print(res.stdout)
+        if args.expect and args.expect not in res.stdout:
+            print(f"vm.py: expected marker {args.expect!r} not found ({elapsed:.2f}s)", file=sys.stderr)
+            return 1
+        return 0 if res.returncode in {0, 33} else res.returncode
 
 
 if __name__ == "__main__":

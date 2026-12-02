@@ -69,10 +69,16 @@ the plan and the decisions.
 
 ## ZCode harness (`.zcode/`)
 
-- **Roles:** `.zcode/agents/soliton-*.md` (12 roles: planner, architect, implementer, fixer,
-  reviewer, confirmer, tester, gatekeeper, researcher, memory-writer, skill-tester, skill-evaluator).
-- **Skills:** `.zcode/skills/soliton-{build-run,testing,decisions,adr,studio,memory,kernel-abi}/`.
-- **Workflows:** `.zcode/workflows/soliton-{gated-change,studio,bench}.dwf.ts`.
+- **Roles:** `.zcode/agents/soliton-*.md` (16 roles: planner, architect, implementer, fixer,
+  reviewer, confirmer, tester, gatekeeper, researcher, memory-writer, skill-tester,
+  skill-evaluator, devops, committer, security-reviewer, documenter). Specialists are
+  dispatched only for their focused task — never added to every run.
+- **Skills:** `.zcode/skills/soliton-{build-run,testing,decisions,adr,studio,memory,kernel-abi,devops,committer,security-review,documentation}/`.
+- **Workflows:** `.zcode/workflows/soliton-{gated-change,studio,bench}.dwf.ts`. Gated-change
+  args: `specialist` (devops/documenter persona for focused infra/docs tasks) and
+  `commit_handoff` (committer lands the verified pending unit once). Studio auto-routes
+  docs-only tasks to the documenter and infra-only tasks to DevOps from `writeScope`, and
+  routes trust-boundary diffs to the security reviewer — same agent count, better persona.
 - **Hooks:** `.zcode/config.json` runs shell-free `"type": "process"` Python hooks
   (`guard_{edits,bash,post_bash,stop}.py`) — zero `.sh`, tests-hold, policy/harness pins, worktree & release-gate.
 - **Memories & evals:** grep `.zcode/memories/INDEX.md` before changing a subsystem; run
