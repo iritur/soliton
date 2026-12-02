@@ -186,16 +186,28 @@ pub fn parse(input: &str) -> Result<Doc, String> {
         }
         if line.starts_with('[') && line.ends_with(']') {
             section = line[1..line.len() - 1].trim().to_string();
-            doc.entry(section.clone()).or_default();
+            if doc.contains_key(&section) {
+                return Err(format!(
+                    "line {}: duplicate section [{section}]",
+                    lineno + 1
+                ));
+            }
+            doc.insert(section.clone(), BTreeMap::new());
             continue;
         }
         let (k, v) = line
             .split_once('=')
             .ok_or_else(|| format!("line {}: expected key = value", lineno + 1))?;
+        let key = k.trim().to_string();
         let val = parse_val(v).map_err(|e| format!("line {}: {e}", lineno + 1))?;
-        doc.entry(section.clone())
-            .or_default()
-            .insert(k.trim().to_string(), val);
+        let table = doc.entry(section.clone()).or_default();
+        if table.contains_key(&key) {
+            return Err(format!(
+                "line {}: duplicate key `{key}` in [{section}]",
+                lineno + 1
+            ));
+        }
+        table.insert(key, val);
     }
     Ok(doc)
 }
@@ -226,5 +238,14 @@ pager = true
         let smp = doc["profile"]["smp"].as_inline_table().unwrap();
         assert_eq!(smp["max_cpus"].as_int(), Some(256));
         assert_eq!(doc["features"]["pager"].as_bool(), Some(true));
+    }
+
+    #[test]
+    fn rejects_duplicate_sections_and_keys() {
+        let dup_sec = "[a]\nx = 1\n[a]\ny = 2\n";
+        assert!(parse(dup_sec).unwrap_err().contains("duplicate section"));
+
+        let dup_key = "[a]\nx = 1\nx = 2\n";
+        assert!(parse(dup_key).unwrap_err().contains("duplicate key"));
     }
 }
