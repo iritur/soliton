@@ -1,7 +1,7 @@
 # Soliton benchmark claims file (ADR-019, ADR-022)
 schema_version = 1
-captured_utc = "2026-12-02T19:17:48Z"
-git_commit = "8d66c1e8779c"
+captured_utc = "2026-12-02T20:38:59Z"
+git_commit = "77b64779a159"
 profile = "linux-feature-matched"
 reproduce = "python3 -I tools/scripts/bench.py --baseline linux --config feature-matched"
 
@@ -38,14 +38,14 @@ metric_kind = "wall_time"
 direction = "lower"
 status = "ok"
 reason = ""
-reproduce = "cargo run --release -p soliton-bench -- run-micro --json"
+reproduce = "taskset -c 0-1 cargo run --release -p soliton-bench -- run-micro --profile linux-feature-matched --samples 64 --scratch-dir target/bench-tmp"
 samples = 64
-min = 419.9765625
-p50 = 420.3720703125
-p95 = 471.4919921875
-p99 = 500.90156249999984
-max = 546.03515625
-mean = 433.9263916015625
+min = 420.1796875
+p50 = 420.4873046875
+p95 = 474.8107421875
+p99 = 482.57972656249996
+max = 493.267578125
+mean = 432.67169189453125
 unit = "ns"
 
 [[claims]]
@@ -56,14 +56,14 @@ metric_kind = "wall_time"
 direction = "lower"
 status = "ok"
 reason = ""
-reproduce = "cargo run --release -p soliton-bench -- run-micro --json"
+reproduce = "taskset -c 0-1 cargo run --release -p soliton-bench -- run-micro --profile linux-feature-matched --samples 64 --scratch-dir target/bench-tmp"
 samples = 64
-min = 6.434
-p50 = 6.5425
-p95 = 7.780399999999999
-p99 = 12.255279999999992
-max = 14.362
-mean = 6.886781249999999
+min = 5.54
+p50 = 5.831
+p95 = 6.7043
+p99 = 13.39365
+max = 13.737
+mean = 6.072437499999999
 unit = "us"
 
 [[claims]]
@@ -74,32 +74,32 @@ metric_kind = "wall_time"
 direction = "lower"
 status = "ok"
 reason = ""
-reproduce = "cargo run --release -p soliton-bench -- run-micro --json"
+reproduce = "taskset -c 0-1 cargo run --release -p soliton-bench -- run-micro --profile linux-feature-matched --samples 64 --scratch-dir target/bench-tmp"
 samples = 64
-min = 2.187515625
-p50 = 2.5329609375000004
-p95 = 2.88521640625
-p99 = 2.9685920312499996
-max = 3.0315625
-mean = 2.5695830078125006
+min = 2.322640625
+p50 = 2.5331406249999997
+p95 = 2.6610992187499996
+p99 = 2.712423125
+max = 2.729
+mean = 2.5435429687500015
 unit = "us"
 
 [[claims]]
 id = "anon_page_fault"
-workload = "Anonymous demand-zero 4 KiB page-fault touch (512 pages/sample)"
+workload = "Anonymous demand-zero 4 KiB page-fault touch (256 pages/sample)"
 budget_ref = "page_fault"
 metric_kind = "wall_time"
 direction = "lower"
 status = "ok"
 reason = ""
-reproduce = "cargo run --release -p soliton-bench -- run-micro --json"
+reproduce = "taskset -c 0-1 cargo run --release -p soliton-bench -- run-micro --profile linux-feature-matched --samples 64 --scratch-dir target/bench-tmp"
 samples = 64
-min = 0.27491796875
-p50 = 0.27970410156250003
-p95 = 0.3280130859375
-p99 = 0.335790859375
-max = 0.34233203125
-mean = 0.2864959716796876
+min = 1.48230859375
+p50 = 1.558408203125
+p95 = 1.8594505859375
+p99 = 2.0962751171874996
+max = 2.13574609375
+mean = 1.6009017944335944
 unit = "us"
 
 [[claims]]
@@ -110,14 +110,14 @@ metric_kind = "wall_time"
 direction = "lower"
 status = "ok"
 reason = ""
-reproduce = "cargo run --release -p soliton-bench -- run-micro --json"
+reproduce = "taskset -c 0-1 cargo run --release -p soliton-bench -- run-micro --profile linux-feature-matched --samples 64 --scratch-dir target/bench-tmp"
 samples = 16
-min = 1.154129
-p50 = 1.179325
-p95 = 1.25214825
-p99 = 1.36963605
-max = 1.399008
-mean = 1.189732
+min = 1.142739
+p50 = 1.168925
+p95 = 1.26340075
+p99 = 1.37835055
+max = 1.407088
+mean = 1.1849862500000001
 unit = "ms"
 
 [[claims]]
@@ -128,14 +128,14 @@ metric_kind = "wall_time"
 direction = "lower"
 status = "ok"
 reason = ""
-reproduce = "cargo run --release -p soliton-bench -- run-micro --json"
+reproduce = "taskset -c 0-1 cargo run --release -p soliton-bench -- run-micro --profile linux-feature-matched --samples 64 --scratch-dir target/bench-tmp"
 samples = 16
-min = 9.118976
-p50 = 14.8021805
-p95 = 20.400875
-p99 = 21.236231
-max = 21.44507
-mean = 15.49870425
+min = 7.376392
+p50 = 13.5209685
+p95 = 16.8888195
+p99 = 18.5962863
+max = 19.023153
+mean = 13.592300562500002
 unit = "ms"
 
 [[claims]]
@@ -147,31 +147,31 @@ direction = "lower"
 status = "ok"
 reason = ""
 reproduce = "python3 -I tools/scripts/bench.py --baseline linux --config feature-matched"
-samples = 55570
-min = 29.176
-p50 = 34.048
+samples = 55431
+min = 29.596
+p50 = 34.56
 p95 = 36.096
 p99 = 40.704
-max = 16860.765
-mean = 34.826384686
+max = 8215.311
+mean = 34.974333748
 unit = "us"
 
 [[claims]]
 id = "fio_4k_seqwrite_lat"
-workload = "fio 4 KiB sequential write completion latency (direct=1, fsync=1)"
+workload = "fio 4 KiB sequential write completion latency (direct=1, sync=1)"
 budget_ref = "block_io"
 metric_kind = "wall_time"
 direction = "lower"
 status = "ok"
 reason = ""
 reproduce = "python3 -I tools/scripts/bench.py --baseline linux --config feature-matched"
-samples = 218
-min = 73.698
-p50 = 171.008
-p95 = 232.448
-p99 = 296.96
-max = 369.063
-mean = 170.519711009
+samples = 116
+min = 8038.462
+p50 = 15400.96
+p95 = 27131.904
+p99 = 32636.928
+max = 36630.149
+mean = 17288.519818966
 unit = "us"
 
 [[claims]]
@@ -184,12 +184,12 @@ status = "ok"
 reason = ""
 reproduce = "python3 -I tools/scripts/bench.py --baseline linux --config feature-matched"
 samples = 8
-min = 26152.610242228333
-p50 = 37274.17839871403
-p95 = 37919.23314390795
-p99 = 37934.434477267736
-max = 37938.23481060768
-mean = 35302.4056560196
+min = 24527.8007707389
+p50 = 34644.85924291783
+p95 = 37201.14723198431
+p99 = 37451.09688674406
+max = 37513.584300434
+mean = 32791.22502048209
 unit = "Mbps"
 
 [[claims]]
@@ -202,10 +202,10 @@ status = "ok"
 reason = ""
 reproduce = "python3 -I tools/scripts/bench.py --baseline linux --config feature-matched"
 samples = 15
-min = 0.894263
-p50 = 0.9814300000000001
-p95 = 1.1057698
-p99 = 1.12577076
-max = 1.130771
-mean = 0.9917105333333335
+min = 0.836779
+p50 = 0.867441
+p95 = 0.9476475
+p99 = 0.9535751
+max = 0.955057
+mean = 0.8775864666666667
 unit = "ms"

@@ -9,7 +9,7 @@ This directory holds reproducible host Linux baseline claim suites captured per
   I/O, default loopback TCP, plus full read-only snapshot of kernel sysctls and
   hardware identity).
 - `linux-feature-matched.toml` — non-root reproducible parity profile on the same
-  host (`os.sched_setaffinity` pinned to `0-1`, `fsync` + `O_DIRECT` I/O probes,
+  host (`os.sched_setaffinity` pinned to `0-1`, `fsync`/`O_SYNC` + `O_DIRECT` I/O probes,
   single-flow `TCP_NODELAY` loopback `iperf3`, and explicit read-only recording of
   unchangeable root-only kernel parameters such as CPU governor, mitigations, and
   transparent huge pages).
