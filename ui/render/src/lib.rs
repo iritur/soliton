@@ -12,14 +12,18 @@
 //! leak into a caller (`R-UI-1`).
 
 pub mod command;
+pub mod font;
 pub mod geometry;
 pub mod profiler;
 pub mod scratch;
+pub mod software;
+pub mod workloads;
 
 pub use command::{
     CommandBackend, CommandStream, DrawCommand, ReplayReport, RetainedCommandStream,
     ValidatedStream, ValidationError, ValidationLimits,
 };
+pub use font::{ASCII_FIRST, ASCII_LAST, FONT_8X8, GLYPH_COUNT, GlyphAtlas, shape_line_run};
 pub use geometry::{
     PremulRgba8, RectI32, ScaleFactor, coalesce_damage_into, div255_round, exact_union_area,
 };
@@ -27,6 +31,13 @@ pub use profiler::{ActiveFrame, FrameProfiler, FrameSample, Phase, PhaseSummary,
 pub use scratch::{
     AllocStats, CapacitySnapshot, CollectionCapacity, FrameScratch, GlyphRun, LayoutNode,
     LayoutRole, SteadyStateAllocError, TRACKED_COLLECTION_COUNT, TrackedVec,
+};
+pub use software::{
+    ImageData, ImageStore, OverlaySpec, RasterResources, SoftwareBackend, composite_damage,
+    present_damage,
+};
+pub use workloads::{
+    FrameDriver, GeometryDryRun, RedrawMode, Resolution, WorkloadConfig, WorkloadKind,
 };
 
 /// Declared architectural or measurement gap recorded as a code constant (ADR-020).
