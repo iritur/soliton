@@ -43,7 +43,9 @@ impl RtRequest {
     /// Utilization in basis points of one CPU.
     #[must_use]
     pub const fn utilization_bp(&self) -> u32 {
-        (self.budget * TOTAL_BP as u64 / self.period) as u32
+        // Widen to u128 so budgets above u64::MAX / TOTAL_BP cannot wrap and
+        // bypass admission; `budget <= period` guarantees the quotient <= TOTAL_BP.
+        ((self.budget as u128 * TOTAL_BP as u128) / self.period as u128) as u32
     }
 }
 
@@ -103,15 +105,21 @@ impl RtAdmission {
     /// with [`SchedTask::real_time`] and the returned absolute deadline
     /// (`now + period` — EDF's first job is due one period out).
     ///
-    /// Refusal (the refusing class): the utilization does not fit under the
-    /// capacity → `ADMISSION_BUDGET_REFUSED` with the remaining basis points,
-    /// so the caller's next question — "what would fit?" — is answered in the
-    /// error itself.
+    /// Refusals (the refusing class):
+    /// - `now + period` overflows `u64` → `ARGUMENT_INVALID_FIELD` (detail:
+    ///   truncated period);
+    /// - the utilization does not fit under the capacity →
+    ///   `ADMISSION_BUDGET_REFUSED` with the remaining basis points, so the
+    ///   caller's next question — "what would fit?" — is answered in the
+    ///   error itself.
     pub const fn admit(
         &mut self,
         request: RtRequest,
         now: u64,
     ) -> Result<(RtGrant, u64), SolError> {
+        let Some(deadline) = now.checked_add(request.period) else {
+            return Err(ARGUMENT_INVALID_FIELD.with_detail(request.period as u32));
+        };
         let utilization = request.utilization_bp();
         if utilization > self.remaining_bp() {
             return Err(ADMISSION_BUDGET_REFUSED.with_detail(self.remaining_bp()));
@@ -121,7 +129,7 @@ impl RtAdmission {
             RtGrant {
                 token: utilization as u64,
             },
-            now + request.period,
+            deadline,
         ))
     }
 
@@ -192,6 +200,33 @@ mod tests {
         assert_eq!(RtRequest::new(1000, 1000).unwrap().utilization_bp(), 10_000);
         assert_eq!(RtRequest::new(1000, 250).unwrap().utilization_bp(), 2_500);
         assert_eq!(RtRequest::new(4, 1).unwrap().utilization_bp(), 2_500);
+    }
+
+    #[test]
+    fn large_budget_and_near_max_clock_do_not_overflow_or_bypass_admission() {
+        // Budgets above u64::MAX / 10_000 (~1.84e15) previously overflowed u64
+        // multiplication and could wrap to a tiny utilization in release builds.
+        let huge_full = RtRequest::new(4_000_000_000_000_000, 4_000_000_000_000_000).unwrap();
+        assert_eq!(huge_full.utilization_bp(), 10_000);
+        assert_eq!(
+            RtRequest::new(u64::MAX, u64::MAX).unwrap().utilization_bp(),
+            10_000
+        );
+        let mut admission = RtAdmission::new();
+        assert_eq!(
+            admission.admit(huge_full, 0).err(),
+            Some(ADMISSION_BUDGET_REFUSED.with_detail(9_500)),
+            "a 100% huge-tick reservation must be refused under the 95% ceiling"
+        );
+        assert_eq!(admission.used_bp(), 0);
+
+        // `now + period` overflow is refused without charging capacity.
+        let req = RtRequest::new(100, 10).unwrap();
+        assert_eq!(
+            admission.admit(req, u64::MAX - 50).err(),
+            Some(ARGUMENT_INVALID_FIELD.with_detail(100))
+        );
+        assert_eq!(admission.used_bp(), 0);
     }
 
     #[test]
