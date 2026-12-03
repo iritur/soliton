@@ -22,6 +22,7 @@ pub mod gdt;
 pub mod idt;
 pub mod limine;
 pub mod paging;
+pub mod percpu;
 pub mod serial;
 pub mod tsc;
 
