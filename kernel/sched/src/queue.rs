@@ -77,6 +77,15 @@ impl<const CAP: usize> RunQueue<CAP> {
         self.len == 0
     }
 
+    /// Whether the queue holds `CAP` runnable tasks (queued plus current).
+    /// Reserving one slot for the running task guarantees slice expiry and
+    /// preemption can always requeue it without overflowing `entries`.
+    #[must_use]
+    pub const fn is_full(&self) -> bool {
+        let running = if self.current.is_some() { 1 } else { 0 };
+        self.len + running >= CAP
+    }
+
     /// The task holding the CPU, if any.
     #[must_use]
     pub const fn current_id(&self) -> Option<TaskId> {
@@ -137,7 +146,9 @@ impl<const CAP: usize> RunQueue<CAP> {
 
     /// Enqueue a task.
     ///
-    /// Refusals: a full queue → `RESOURCE_RING_FULL` (detail: the capacity);
+    /// Refusals: a full queue (queued plus current reaches `CAP`, so the
+    /// running task always has a slot to requeue into on slice expiry or
+    /// preemption) → `RESOURCE_RING_FULL` (detail: the capacity);
     /// a real-time task without an admission grant → `ADMISSION_NOT_HELD`
     /// (detail: the task id) — the run queue is the boundary that keeps
     /// un-admitted RT out, because `RtGrant` cannot be forged outside the
@@ -146,7 +157,7 @@ impl<const CAP: usize> RunQueue<CAP> {
     /// (`v = max(v, avg - slice*W/w)`), the Linux `place_entity` rule, so a
     /// long sleeper cannot demand unbounded service.
     pub fn insert(&mut self, task: SchedTask) -> Result<(), SolError> {
-        if self.len == CAP {
+        if self.is_full() {
             return Err(RESOURCE_RING_FULL.with_detail(CAP as u32));
         }
         if matches!(task.class(), Class::RealTime) && !task.is_admitted_rt() {
@@ -603,6 +614,34 @@ mod tests {
             q.insert(SchedTask::default_class(C, 10)).err(),
             Some(RESOURCE_RING_FULL.with_detail(2))
         );
+    }
+
+    #[test]
+    fn capacity_counts_running_task_so_requeue_and_avg_never_overflow() {
+        let mut q = RunQueue::<2>::new();
+        q.insert(SchedTask::default_class(A, 10)).unwrap();
+        q.insert(SchedTask::default_class(B, 10)).unwrap();
+        // Pick A: len drops to 1, but A is still runnable as `current` (total == CAP == 2).
+        assert_eq!(q.pick(&env(0)), Some(A));
+        assert_eq!(q.len(), 1);
+        assert!(q.is_full());
+        // Inserting a third task must be refused rather than exceeding CAP.
+        assert_eq!(
+            q.insert(SchedTask::default_class(C, 10)).err(),
+            Some(RESOURCE_RING_FULL.with_detail(2))
+        );
+        // avg_vruntime, preempt, and slice-expiry requeue all stay within CAP.
+        assert_eq!(q.avg_vruntime(), 0);
+        assert_eq!(q.preempt(&env(4)).unwrap(), Some(A));
+        assert_eq!(q.len(), 2);
+        assert_eq!(q.current_id(), None);
+        let picked = q.pick(&env(4)).unwrap();
+        assert_eq!(
+            q.advance(&env(14)).unwrap(),
+            AdvanceOutcome::SliceExpired { task: picked }
+        );
+        assert_eq!(q.len(), 2);
+        assert_eq!(q.current_id(), None);
     }
 
     #[test]
