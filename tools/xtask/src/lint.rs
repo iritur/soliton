@@ -5,6 +5,7 @@
 //!   3. `percpu-and-determinism`: no bare `static mut` in `kernel/`; no ambient clock/RNG in `kernel/` or `tools/sim/`
 //!   4. `adr-reversal`: every `## ADR-NNN` in `docs/plan/18-decisions.md` has `**What would reverse this.**`
 //!   5. `dir-hygiene`: root files <= 10, top-level dirs <= 10 (ADR-021)
+//!   6. `crate-naming`: `sol-*` for library crates, `soliton-*` (`soliton-driver-*` for drivers) for all binaries and manifests (ADR-021)
 
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -91,6 +92,146 @@ fn extract_path_deps(crate_toml: &str) -> Vec<String> {
         }
     }
     deps
+}
+
+fn extract_toml_str_field(line: &str, key: &str) -> Option<String> {
+    let (lhs, rhs) = line.split_once('=')?;
+    if lhs.trim() != key {
+        return None;
+    }
+    let val = rhs.trim();
+    if let Some(rest) = val.strip_prefix('"') {
+        let end = rest.find('"')?;
+        Some(rest[..end].to_string())
+    } else if let Some(rest) = val.strip_prefix('\'') {
+        let end = rest.find('\'')?;
+        Some(rest[..end].to_string())
+    } else {
+        None
+    }
+}
+
+fn extract_package_and_bins(cargo_toml: &str) -> (Option<String>, Vec<String>) {
+    #[derive(Copy, Clone, Eq, PartialEq)]
+    enum Section {
+        Other,
+        Package,
+        Bin,
+    }
+    let mut section = Section::Other;
+    let mut pkg_name = None;
+    let mut bins = Vec::new();
+    for raw in cargo_toml.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.starts_with('[') && line.ends_with(']') {
+            section = match line {
+                "[package]" => Section::Package,
+                "[[bin]]" => Section::Bin,
+                _ => Section::Other,
+            };
+            continue;
+        }
+        match section {
+            Section::Package if pkg_name.is_none() => {
+                pkg_name = extract_toml_str_field(line, "name");
+            }
+            Section::Bin => {
+                if let Some(bin) = extract_toml_str_field(line, "name") {
+                    bins.push(bin);
+                }
+            }
+            _ => {}
+        }
+    }
+    (pkg_name, bins)
+}
+
+fn expected_package_prefix(member: &str) -> Result<&'static str, String> {
+    if member.starts_with("kernel/") {
+        Ok("sol-")
+    } else if member.starts_with("system/drivers/") {
+        Ok("soliton-driver-")
+    } else if member.starts_with("system/services/") {
+        Ok("soliton-")
+    } else if member.starts_with("system/") {
+        Ok("sol-")
+    } else if member == "ui/shell" {
+        Ok("soliton-")
+    } else if member.starts_with("ui/") {
+        Ok("sol-")
+    } else if member.starts_with("apps/") || member.starts_with("tools/") {
+        Ok("soliton-")
+    } else {
+        Err(format!(
+            "member `{member}` has no crate naming rule (ADR-021)"
+        ))
+    }
+}
+
+pub fn check_crate_naming(member: &str, cargo_toml: &str) -> Vec<String> {
+    let mut errs = Vec::new();
+    let (pkg_name, bins) = extract_package_and_bins(cargo_toml);
+    match (expected_package_prefix(member), pkg_name) {
+        (Err(e), _) => errs.push(e),
+        (Ok(_), None) => errs.push(format!(
+            "{member}/Cargo.toml: missing `[package] name` (ADR-021)"
+        )),
+        (Ok(prefix), Some(name)) => {
+            if !name.starts_with(prefix) {
+                errs.push(format!(
+                    "{member}/Cargo.toml: package `{name}` must start with `{prefix}` (ADR-021)"
+                ));
+            }
+        }
+    }
+    for bin in bins {
+        if !bin.starts_with("soliton-") {
+            errs.push(format!(
+                "{member}/Cargo.toml: [[bin]] `{bin}` must start with `soliton-` (ADR-021)"
+            ));
+        }
+    }
+    errs
+}
+
+pub fn check_component_manifest(
+    member: &str,
+    cargo_toml: &str,
+    manifest_toml: &str,
+) -> Vec<String> {
+    let mut errs = Vec::new();
+    let mut in_component = false;
+    let mut program = None;
+    for raw in manifest_toml.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.starts_with('[') && line.ends_with(']') {
+            in_component = line == "[component]";
+            continue;
+        }
+        if in_component && program.is_none() {
+            program = extract_toml_str_field(line, "program");
+        }
+    }
+    let Some(program) = program else {
+        return errs;
+    };
+    if !program.starts_with("soliton-") {
+        errs.push(format!(
+            "{member}/manifest.toml: [component] program `{program}` must start with `soliton-` (ADR-021)"
+        ));
+    }
+    let (pkg_name, bins) = extract_package_and_bins(cargo_toml);
+    let expected_bins: Vec<String> = if !bins.is_empty() {
+        bins
+    } else {
+        pkg_name.into_iter().collect()
+    };
+    if !expected_bins.iter().any(|b| b == &program) {
+        errs.push(format!(
+            "{member}/manifest.toml: [component] program `{program}` does not match crate binary {expected_bins:?} (ADR-021)"
+        ));
+    }
+    errs
 }
 
 pub fn check_crate_manifest(member: &str, cargo_toml: &str) -> Vec<String> {
@@ -245,6 +386,14 @@ pub fn check_repo(repo_root: &Path) -> Result<(), String> {
         let cargo_raw = fs::read_to_string(&cargo_path)
             .map_err(|e| format!("read {}: {e}", cargo_path.display()))?;
         errs.extend(check_crate_manifest(member, &cargo_raw));
+        errs.extend(check_crate_naming(member, &cargo_raw));
+
+        let manifest_path = repo_root.join(member).join("manifest.toml");
+        if manifest_path.is_file() {
+            let manifest_raw = fs::read_to_string(&manifest_path)
+                .map_err(|e| format!("read {}: {e}", manifest_path.display()))?;
+            errs.extend(check_component_manifest(member, &cargo_raw, &manifest_raw));
+        }
 
         let mut rs_files = Vec::new();
         collect_rs_files(&repo_root.join(member).join("src"), &mut rs_files);
@@ -302,7 +451,7 @@ pub fn check_repo(repo_root: &Path) -> Result<(), String> {
         ));
     }
     println!(
-        "lint: OK ({} crates checked: unsafe-allowlist, zero-#![feature], layer-graph, percpu/determinism, ADR reversals, root={root_dirs} dirs/{root_files} files)",
+        "lint: OK ({} crates checked: unsafe-allowlist, zero-#![feature], layer-graph, crate-naming, percpu/determinism, ADR reversals, root={root_dirs} dirs/{root_files} files)",
         members.len()
     );
     Ok(())
@@ -358,7 +507,38 @@ pub fn run_selftest(repo_root: &Path) -> Result<(), String> {
     if bad_adr.is_empty() {
         return Err("selftest: missing ADR reversal fixture did not fail".into());
     }
-    println!("lint selftest: 7 negative fixtures refused cleanly");
+    let bad_lib_name = check_crate_naming("ui/render", "[package]\nname = \"soliton-render\"\n");
+    if bad_lib_name.is_empty() {
+        return Err("selftest: library crate naming fixture did not fail".into());
+    }
+    let bad_driver_name = check_crate_naming(
+        "system/drivers/nvme",
+        "[package]\nname = \"sol-driver-nvme\"\n",
+    );
+    if bad_driver_name.is_empty() {
+        return Err("selftest: driver crate naming fixture did not fail".into());
+    }
+    let bad_service_name =
+        check_crate_naming("system/services/pkg", "[package]\nname = \"sol-pkg\"\n");
+    if bad_service_name.is_empty() {
+        return Err("selftest: service crate naming fixture did not fail".into());
+    }
+    let bad_bin_name = check_crate_naming(
+        "ui/compositor",
+        "[package]\nname = \"sol-compositor\"\n[[bin]]\nname = \"sol-graphics\"\n",
+    );
+    if bad_bin_name.is_empty() {
+        return Err("selftest: [[bin]] naming fixture did not fail".into());
+    }
+    let bad_manifest_prog = check_component_manifest(
+        "system/drivers/virtio",
+        "[package]\nname = \"soliton-driver-virtio\"\n",
+        "[component]\nname = \"driver-virtio\"\nprogram = \"sol-driver-virtio\"\n",
+    );
+    if bad_manifest_prog.is_empty() {
+        return Err("selftest: manifest program naming fixture did not fail".into());
+    }
+    println!("lint selftest: 12 negative fixtures refused cleanly");
     check_repo(repo_root)
 }
 
@@ -397,5 +577,34 @@ mod tests {
             .is_empty()
         );
         assert!(!check_adrs("## ADR-099 — Missing\nNo reversal here.\n").is_empty());
+        assert!(
+            !check_crate_naming("ui/render", "[package]\nname = \"soliton-render\"\n").is_empty()
+        );
+        assert!(
+            !check_crate_naming(
+                "system/drivers/nvme",
+                "[package]\nname = \"sol-driver-nvme\"\n"
+            )
+            .is_empty()
+        );
+        assert!(
+            !check_crate_naming("system/services/pkg", "[package]\nname = \"sol-pkg\"\n")
+                .is_empty()
+        );
+        assert!(
+            !check_crate_naming(
+                "ui/compositor",
+                "[package]\nname = \"sol-compositor\"\n[[bin]]\nname = \"sol-graphics\"\n"
+            )
+            .is_empty()
+        );
+        assert!(
+            !check_component_manifest(
+                "system/drivers/virtio",
+                "[package]\nname = \"soliton-driver-virtio\"\n",
+                "[component]\nprogram = \"sol-driver-virtio\"\n"
+            )
+            .is_empty()
+        );
     }
 }
