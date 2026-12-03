@@ -202,12 +202,7 @@ mod kernel_entry {
         if t1 < t0 {
             return Err("TSC not monotonic");
         }
-        if let Some((denom, numer, crystal)) = features.tsc_ratio()
-            && crystal > 0
-            && denom > 0
-        {
-            let _ = tsc::tsc_freq_from_ratio(numer, denom, crystal);
-        }
+        let _ = tsc::tsc_freq_from_features(&features);
 
         Ok(lapic_id)
     }

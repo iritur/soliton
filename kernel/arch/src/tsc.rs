@@ -68,6 +68,16 @@ pub fn tsc_freq_from_ratio(crystal_hz: u32, numerator: u32, denominator: u32) ->
     u64::try_from(hz).ok()
 }
 
+/// TSC frequency derived from CPUID leaf 0x15 on `features`.
+///
+/// Unpacks [`crate::cpuid::FeatureSet::tsc_ratio`]'s `(denominator, numerator,
+/// crystal_hz)` register order into [`tsc_freq_from_ratio`] so callers cannot
+/// swap the positional `u32` arguments.
+pub fn tsc_freq_from_features(features: &crate::cpuid::FeatureSet) -> Option<u64> {
+    let (denom, numer, crystal) = features.tsc_ratio()?;
+    tsc_freq_from_ratio(crystal, numer, denom)
+}
+
 /// Source of TSC readings, mirroring the `CpuIdReader`/`PortIo` seams.
 pub trait TscSource {
     /// Returns the current 64-bit TSC value.
@@ -188,6 +198,86 @@ mod tests {
         assert_eq!(tsc_freq_from_ratio(24_000_000, 168, 0), None);
         // Zero numerator is a legitimate (if odd) zero frequency.
         assert_eq!(tsc_freq_from_ratio(24_000_000, 0, 1), Some(0));
+    }
+
+    #[test]
+    fn tsc_freq_from_features_unpacks_leaf_0x15_register_order() {
+        use crate::cpuid::{
+            CPUID_TSC_RATIO_LEAF, CPUID_VENDOR_LEAF, CpuIdReader, CpuIdResult, detect_features,
+        };
+
+        struct Leaf15Cpu {
+            max_basic: u32,
+            leaf15: CpuIdResult,
+        }
+
+        impl CpuIdReader for Leaf15Cpu {
+            fn read(&mut self, leaf: u32, _subleaf: u32) -> CpuIdResult {
+                match leaf {
+                    CPUID_VENDOR_LEAF => CpuIdResult {
+                        eax: self.max_basic,
+                        ..CpuIdResult::default()
+                    },
+                    CPUID_TSC_RATIO_LEAF => self.leaf15,
+                    _ => CpuIdResult::default(),
+                }
+            }
+        }
+
+        // EAX = denominator (2), EBX = numerator (168), ECX = crystal Hz (24 MHz).
+        // Swapping into (numer, denom, crystal) would silently yield 0 Hz instead of 2.016 GHz.
+        let mut intel = Leaf15Cpu {
+            max_basic: CPUID_TSC_RATIO_LEAF,
+            leaf15: CpuIdResult {
+                eax: 2,
+                ebx: 168,
+                ecx: 24_000_000,
+                edx: 0,
+            },
+        };
+        let features = detect_features(&mut intel);
+        assert_eq!(tsc_freq_from_features(&features), Some(2_016_000_000));
+
+        // Unenumerated crystal (ECX == 0) or denominator (EAX == 0) -> None.
+        let mut no_crystal = Leaf15Cpu {
+            max_basic: CPUID_TSC_RATIO_LEAF,
+            leaf15: CpuIdResult {
+                eax: 2,
+                ebx: 168,
+                ecx: 0,
+                edx: 0,
+            },
+        };
+        assert_eq!(
+            tsc_freq_from_features(&detect_features(&mut no_crystal)),
+            None
+        );
+
+        let mut no_denom = Leaf15Cpu {
+            max_basic: CPUID_TSC_RATIO_LEAF,
+            leaf15: CpuIdResult {
+                eax: 0,
+                ebx: 168,
+                ecx: 24_000_000,
+                edx: 0,
+            },
+        };
+        assert_eq!(
+            tsc_freq_from_features(&detect_features(&mut no_denom)),
+            None
+        );
+
+        // Leaf 0x15 absent below max basic leaf -> None.
+        let mut no_leaf = Leaf15Cpu {
+            max_basic: 1,
+            leaf15: CpuIdResult {
+                eax: 2,
+                ebx: 168,
+                ecx: 24_000_000,
+                edx: 0,
+            },
+        };
+        assert_eq!(tsc_freq_from_features(&detect_features(&mut no_leaf)), None);
     }
 
     #[test]
