@@ -279,15 +279,13 @@ impl NodeBuddy {
         if off % block != 0 || off + block > padded_frames {
             return Err(INTERNAL_CORRUPT_STATE.with_detail(detail));
         }
-        if self.is_reserved(frame) {
-            return Err(INTERNAL_CORRUPT_STATE.with_detail(detail));
-        }
-        // Every frame of the block must currently be allocated: a partial free
-        // (double free of one frame inside the block, or freeing a larger block
-        // around an already-freed fragment) is rejected before any state moves.
+        // Every frame of the block must currently be allocated and unreserved:
+        // a partial free (double free of one frame inside the block, or freeing
+        // a larger block around an already-freed fragment or an interior
+        // reserve/padding range) is rejected before any state moves.
         let mut f = frame;
         while f < frame + block {
-            if !self.used_bit(f) {
+            if !self.used_bit(f) || self.is_reserved(f) {
                 return Err(INTERNAL_CORRUPT_STATE.with_detail(detail));
             }
             f += 1;
@@ -862,6 +860,37 @@ mod tests {
             Err(INTERNAL_CORRUPT_STATE.with_detail(0))
         );
         b.assert_invariants();
+    }
+
+    #[test]
+    fn oversized_free_covering_an_interior_reserve_or_padding_is_refused() {
+        // Interior explicit reserve: frames 0..4 allocated, frames 4..8 reserved;
+        // freeing the order-3 block [0, 8) has an unreserved base (frame 0) and
+        // every frame marked used, yet must refuse because [4, 8) is reserved.
+        let mut b = buddy(0, 16);
+        let allocated = b.alloc_order(2).unwrap();
+        assert_eq!(allocated, 0);
+        b.reserve_contiguous(span(4, 4)).unwrap();
+        let free_before = b.free_frames();
+        assert_eq!(
+            b.free_order(0, 3),
+            Err(INTERNAL_CORRUPT_STATE.with_detail(0))
+        );
+        assert_eq!(b.free_frames(), free_before);
+        assert!(!b.is_free_range(span(4, 4)));
+        b.assert_invariants();
+
+        // Interior padding reserve: 6 real frames padded to 8; allocating all 6
+        // leaves [6, 8) as padding (used + reserved), so freeing [0, 8) must refuse.
+        let mut padded = buddy(0, 6);
+        while padded.alloc_order(0).is_ok() {}
+        assert_eq!(padded.free_frames(), 0);
+        assert_eq!(
+            padded.free_order(0, 3),
+            Err(INTERNAL_CORRUPT_STATE.with_detail(0))
+        );
+        assert_eq!(padded.free_frames(), 0);
+        padded.assert_invariants();
     }
 
     #[test]
