@@ -1,0 +1,211 @@
+# Soliton benchmark claims file (ADR-019, ADR-022)
+schema_version = 1
+captured_utc = "2026-12-02T20:38:59Z"
+git_commit = "77b64779a159"
+profile = "linux-feature-matched"
+reproduce = "python3 -I tools/scripts/bench.py --baseline linux --config feature-matched"
+
+[machine]
+hostname = "iritur"
+cpu_model = "Intel(R) Core(TM) i7-5500U CPU @ 2.40GHz"
+logical_cores = 4
+physical_cores = 2
+ram_mib = 15899
+kernel = "Linux 7.3.6-arch1-1"
+os = "linux"
+arch = "x86_64"
+
+[tuning]
+cpu_affinity = "0-1"
+process_priority = "nice=0"
+io_mode = "fsync+direct-io"
+net_mode = "single-flow-loopback,tcp-nodelay"
+perf_event_paranoid = "0"
+cpu_governor = "schedutil"
+mitigations = "mitigated=8, not_affected=10, vulnerable=0, other=1"
+transparent_hugepage = "always"
+
+[tuning.extra_sysctls]
+"kernel.randomize_va_space" = "2"
+"kernel.sched_autogroup_enabled" = "1"
+"sys.cpu.smt_active" = "1"
+
+[[claims]]
+id = "null_syscall"
+workload = "Linux getpid null syscall (512 calls/sample)"
+budget_ref = "kernel_handle_op"
+metric_kind = "wall_time"
+direction = "lower"
+status = "ok"
+reason = ""
+reproduce = "taskset -c 0-1 cargo run --release -p soliton-bench -- run-micro --profile linux-feature-matched --samples 64 --scratch-dir target/bench-tmp"
+samples = 64
+min = 420.1796875
+p50 = 420.4873046875
+p95 = 474.8107421875
+p99 = 482.57972656249996
+max = 493.267578125
+mean = 432.67169189453125
+unit = "ns"
+
+[[claims]]
+id = "pipe_ipc_rtt"
+workload = "8-byte IPC round-trip (cross-process pipe)"
+budget_ref = "ipc_rtt"
+metric_kind = "wall_time"
+direction = "lower"
+status = "ok"
+reason = ""
+reproduce = "taskset -c 0-1 cargo run --release -p soliton-bench -- run-micro --profile linux-feature-matched --samples 64 --scratch-dir target/bench-tmp"
+samples = 64
+min = 5.54
+p50 = 5.831
+p95 = 6.7043
+p99 = 13.39365
+max = 13.737
+mean = 6.072437499999999
+unit = "us"
+
+[[claims]]
+id = "thread_ctx_switch"
+workload = "Same-process OS thread park/unpark ping-pong (32 round-trips/sample)"
+budget_ref = "thread_ctx_switch"
+metric_kind = "wall_time"
+direction = "lower"
+status = "ok"
+reason = ""
+reproduce = "taskset -c 0-1 cargo run --release -p soliton-bench -- run-micro --profile linux-feature-matched --samples 64 --scratch-dir target/bench-tmp"
+samples = 64
+min = 2.322640625
+p50 = 2.5331406249999997
+p95 = 2.6610992187499996
+p99 = 2.712423125
+max = 2.729
+mean = 2.5435429687500015
+unit = "us"
+
+[[claims]]
+id = "anon_page_fault"
+workload = "Anonymous demand-zero 4 KiB page-fault touch (256 pages/sample)"
+budget_ref = "page_fault"
+metric_kind = "wall_time"
+direction = "lower"
+status = "ok"
+reason = ""
+reproduce = "taskset -c 0-1 cargo run --release -p soliton-bench -- run-micro --profile linux-feature-matched --samples 64 --scratch-dir target/bench-tmp"
+samples = 64
+min = 1.48230859375
+p50 = 1.558408203125
+p95 = 1.8594505859375
+p99 = 2.0962751171874996
+max = 2.13574609375
+mean = 1.6009017944335944
+unit = "us"
+
+[[claims]]
+id = "file_copy_buffered"
+workload = "Buffered file copy (4.00 MiB, 64 KiB chunks, page cache)"
+budget_ref = "file_copy"
+metric_kind = "wall_time"
+direction = "lower"
+status = "ok"
+reason = ""
+reproduce = "taskset -c 0-1 cargo run --release -p soliton-bench -- run-micro --profile linux-feature-matched --samples 64 --scratch-dir target/bench-tmp"
+samples = 16
+min = 1.142739
+p50 = 1.168925
+p95 = 1.26340075
+p99 = 1.37835055
+max = 1.407088
+mean = 1.1849862500000001
+unit = "ms"
+
+[[claims]]
+id = "file_copy_fsync"
+workload = "Durable file copy (4.00 MiB, 64 KiB chunks + sync_all)"
+budget_ref = "file_copy"
+metric_kind = "wall_time"
+direction = "lower"
+status = "ok"
+reason = ""
+reproduce = "taskset -c 0-1 cargo run --release -p soliton-bench -- run-micro --profile linux-feature-matched --samples 64 --scratch-dir target/bench-tmp"
+samples = 16
+min = 7.376392
+p50 = 13.5209685
+p95 = 16.8888195
+p99 = 18.5962863
+max = 19.023153
+mean = 13.592300562500002
+unit = "ms"
+
+[[claims]]
+id = "fio_4k_randread_lat"
+workload = "fio 4 KiB random read completion latency (direct=1)"
+budget_ref = "block_io"
+metric_kind = "wall_time"
+direction = "lower"
+status = "ok"
+reason = ""
+reproduce = "python3 -I tools/scripts/bench.py --baseline linux --config feature-matched"
+samples = 55431
+min = 29.596
+p50 = 34.56
+p95 = 36.096
+p99 = 40.704
+max = 8215.311
+mean = 34.974333748
+unit = "us"
+
+[[claims]]
+id = "fio_4k_seqwrite_lat"
+workload = "fio 4 KiB sequential write completion latency (direct=1, sync=1)"
+budget_ref = "block_io"
+metric_kind = "wall_time"
+direction = "lower"
+status = "ok"
+reason = ""
+reproduce = "python3 -I tools/scripts/bench.py --baseline linux --config feature-matched"
+samples = 116
+min = 8038.462
+p50 = 15400.96
+p95 = 27131.904
+p99 = 32636.928
+max = 36630.149
+mean = 17288.519818966
+unit = "us"
+
+[[claims]]
+id = "tcp_loopback_throughput"
+workload = "Loopback TCP throughput (single-flow, TCP_NODELAY)"
+budget_ref = "net_tcp"
+metric_kind = "wall_time"
+direction = "higher"
+status = "ok"
+reason = ""
+reproduce = "python3 -I tools/scripts/bench.py --baseline linux --config feature-matched"
+samples = 8
+min = 24527.8007707389
+p50 = 34644.85924291783
+p95 = 37201.14723198431
+p99 = 37451.09688674406
+max = 37513.584300434
+mean = 32791.22502048209
+unit = "Mbps"
+
+[[claims]]
+id = "proc_launch_det_workload"
+workload = "Process launch + det-workload (4096 iters) via hyperfine"
+budget_ref = "app_launch"
+metric_kind = "wall_time"
+direction = "lower"
+status = "ok"
+reason = ""
+reproduce = "python3 -I tools/scripts/bench.py --baseline linux --config feature-matched"
+samples = 15
+min = 0.836779
+p50 = 0.867441
+p95 = 0.9476475
+p99 = 0.9535751
+max = 0.955057
+mean = 0.8775864666666667
+unit = "ms"

@@ -14,6 +14,7 @@
 //! Status: first real commands — M0 (`docs/plan/21-roadmap.md` 0.1,
 //! `docs/plan/22-dev-workflow.md`).
 
+mod build;
 mod doctor;
 mod gen_errors;
 mod lint;
@@ -75,6 +76,7 @@ COMMANDS:
     toolchain               show the pinned stable/nightly toolchain contract (ADR-006)
     lint [--selftest]       run policy lints (unsafe, zero-#![feature], layer graph, per-CPU, ADRs)
     profile check [NAME]    validate kernel profiles, print their Cargo features (R-MOD-1)
+    build --profile <NAME>  compile soliton-kernel ELF64 for x86_64-unknown-none ([--qemu-exit] [--release] [--out PATH])
     gen-errors [--check]    generate kernel/abi/src/error_gen.rs from kernel/abi/errors.toml (ADR-026)
     size [ELF]              ELF64 PT_LOAD footprint vs the `minimal` ≤ 2 MiB budget (R-EFF-5)
     setup-cargo [--dry-run] enable the fast host linker in .cargo/config.toml (mold/wild)
@@ -106,6 +108,8 @@ fn cmd_selftest(root: &Path) -> Result<(), String> {
     gen_errors::run_selftest(root)?;
     println!("selftest: size (synthetic ELF64)");
     size::run_selftest()?;
+    println!("selftest: build (kernel profile build plans)");
+    build::run_selftest(root)?;
     println!("selftest: doctor probes (pure fs/PATH, non-failing on fresh host)");
     let outcomes = doctor::collect(root);
     if outcomes.is_empty() {
@@ -184,6 +188,7 @@ fn run(root: &Path, args: &[String]) -> Result<(), String> {
                 "unknown profile subcommand `{other}` (expected `check [NAME]`)"
             )),
         },
+        "build" => build::run(root, &args[1..]),
         "gen-errors" => gen_errors::run(root, &args[1..]),
         "size" => {
             let pins = toolchain::load(root)?;
