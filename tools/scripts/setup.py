@@ -39,12 +39,14 @@ import hashlib
 import json
 import os
 import platform
+import re
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
 import tomllib
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -104,6 +106,59 @@ PKG_MANAGER_LABELS: dict[str, str] = {
 }
 
 RUSTUP_DIST_BASE = "https://static.rust-lang.org/rustup/dist"
+RUSTUP_DOWNLOAD_HOST = "static.rust-lang.org"
+# SSRF boundary (CWE-918): rustup-init URLs are pinned scheme+host plus a validated triple
+# segment. _fetch_rustup_url re-validates the URL and the final (post-redirect) URL per
+# request and refuses any resolved address that is not global unicast, so no interpolated
+# component, redirect, or DNS rebinding can point a fetch at intranet, metadata, loopback,
+# or link-local services.
+RUSTUP_URL_RE = re.compile(
+    r"^https://static\.rust-lang\.org/rustup/dist/[A-Za-z0-9_.-]+/(rustup-init|rustup-init\.exe)(\.sha256)?$"
+)
+
+
+def _assert_global_unicast(host: str) -> None:
+    """Refuse hosts whose DNS resolution contains any non-global-unicast address."""
+    import ipaddress
+    import socket
+
+    infos = socket.getaddrinfo(host, 443, proto=socket.IPPROTO_TCP)
+    for info in infos:
+        addr = ipaddress.ip_address(info[4][0])
+        if not addr.is_global or addr.is_loopback or addr.is_link_local or addr.is_multicast:
+            raise RuntimeError(
+                f"rustup download host resolved to a forbidden address ({addr}); refusing fetch"
+            )
+
+
+def _fetch_rustup_url(url: str, *, timeout: float) -> bytes:
+    """Fetch bytes from a rustup dist URL inside the pinned SSRF boundary."""
+
+    class _PinnedRedirectHandler(urllib.request.HTTPRedirectHandler):
+        """Re-validate every redirect hop against the pinned scheme/host/URL boundary."""
+
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            new_parsed = urllib.parse.urlsplit(str(newurl))
+            if (
+                new_parsed.scheme != "https"
+                or new_parsed.hostname != RUSTUP_DOWNLOAD_HOST
+                or not RUSTUP_URL_RE.fullmatch(str(newurl))
+            ):
+                raise RuntimeError(f"rustup download redirected outside pinned boundary: {newurl!r}")
+            return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+    if not RUSTUP_URL_RE.fullmatch(url):
+        raise RuntimeError(f"rustup download URL failed allow-list validation: {url!r}")
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme != "https" or parsed.hostname != RUSTUP_DOWNLOAD_HOST:
+        raise RuntimeError(f"rustup download host outside pinned allow-list: {url!r}")
+    _assert_global_unicast(parsed.hostname)
+    opener = urllib.request.build_opener(_PinnedRedirectHandler())
+    with opener.open(url, timeout=timeout) as resp:
+        final = urllib.parse.urlsplit(resp.geturl())
+        if final.scheme != "https" or final.hostname != RUSTUP_DOWNLOAD_HOST:
+            raise RuntimeError(f"rustup download final URL outside pinned host: {resp.geturl!r}")
+        return resp.read()
 
 
 def render_kvm_load_conf(vendor_mod: str) -> str:
@@ -501,14 +556,12 @@ def _install_rustup_verified(triple: str) -> None:
 
     with tempfile.TemporaryDirectory(prefix="soliton-rustup-") as td:
         bin_path = Path(td) / exe_name
-        with urllib.request.urlopen(sha_url, timeout=30) as resp:
-            sha_text = resp.read().decode("utf-8").strip()
+        sha_text = _fetch_rustup_url(sha_url, timeout=30.0).decode("utf-8").strip()
         expected_sha = sha_text.split()[0].lower()
         if len(expected_sha) != 64 or any(ch not in "0123456789abcdef" for ch in expected_sha):
             raise RuntimeError(f"unexpected SHA-256 format from {sha_url}: {sha_text!r}")
 
-        with urllib.request.urlopen(bin_url, timeout=120) as resp:
-            data = resp.read()
+        data = _fetch_rustup_url(bin_url, timeout=120.0)
         actual_sha = hashlib.sha256(data).hexdigest().lower()
         if actual_sha != expected_sha:
             raise RuntimeError(f"rustup-init SHA-256 mismatch: expected {expected_sha}, got {actual_sha}")
@@ -2539,6 +2592,24 @@ def run_selftest() -> int:
         assert f"kernel.perf_event_paranoid = {lvl}" in render_sysctl_conf(lvl, 0)
     assert "kvm_intel" in render_kvm_load_conf("kvm_intel")
     assert "blacklist kvm" in render_kvm_disable_conf()
+
+    # SSRF boundary (CWE-918): the rustup URL allow-list accepts every official dist URL and
+    # rejects scheme/host/path/query tricks, including lookalike hosts and traversal.
+    for good_url in (
+        f"{RUSTUP_DIST_BASE}/x86_64-unknown-linux-gnu/rustup-init",
+        f"{RUSTUP_DIST_BASE}/x86_64-pc-windows-msvc/rustup-init.exe",
+        f"{RUSTUP_DIST_BASE}/aarch64-apple-darwin/rustup-init.sha256",
+    ):
+        assert RUSTUP_URL_RE.fullmatch(good_url), good_url
+    for bad_url in (
+        "http://static.rust-lang.org/rustup/dist/x86_64-unknown-linux-gnu/rustup-init",
+        f"{RUSTUP_DIST_BASE}/../../evil/rustup-init",
+        "https://169.254.169.254/rustup/dist/x/rustup-init",
+        f"{RUSTUP_DIST_BASE}/x/rustup-init?x=1",
+        "https://static.rust-lang.org.evil.com/rustup/dist/x/rustup-init",
+        f"{RUSTUP_DIST_BASE}/x%2F..%2Frustup-init",
+    ):
+        assert not RUSTUP_URL_RE.fullmatch(bad_url), bad_url
 
     # 1. Arch Linux full dev plan (including rust->rustup conflict + KVM + sysctl + xtask)
     arch_snap = _synthetic_snap(
