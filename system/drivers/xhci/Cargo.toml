@@ -1,5 +1,5 @@
 [package]
-name = "sol-driver-xhci"
+name = "soliton-driver-xhci"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

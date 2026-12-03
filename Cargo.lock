@@ -43,46 +43,6 @@ name = "sol-core"
 version = "0.0.0"
 
 [[package]]
-name = "sol-driver-bus-pci"
-version = "0.0.0"
-dependencies = [
- "sol-component",
- "sol-runtime",
-]
-
-[[package]]
-name = "sol-driver-display-intel"
-version = "0.0.0"
-dependencies = [
- "sol-component",
- "sol-runtime",
-]
-
-[[package]]
-name = "sol-driver-nvme"
-version = "0.0.0"
-dependencies = [
- "sol-component",
- "sol-runtime",
-]
-
-[[package]]
-name = "sol-driver-virtio"
-version = "0.0.0"
-dependencies = [
- "sol-component",
- "sol-runtime",
-]
-
-[[package]]
-name = "sol-driver-xhci"
-version = "0.0.0"
-dependencies = [
- "sol-component",
- "sol-runtime",
-]
-
-[[package]]
 name = "sol-heap"
 version = "0.0.0"
 
@@ -142,6 +102,46 @@ dependencies = [
 
 [[package]]
 name = "soliton-devmgr"
+version = "0.0.0"
+dependencies = [
+ "sol-component",
+ "sol-runtime",
+]
+
+[[package]]
+name = "soliton-driver-bus-pci"
+version = "0.0.0"
+dependencies = [
+ "sol-component",
+ "sol-runtime",
+]
+
+[[package]]
+name = "soliton-driver-display-intel"
+version = "0.0.0"
+dependencies = [
+ "sol-component",
+ "sol-runtime",
+]
+
+[[package]]
+name = "soliton-driver-nvme"
+version = "0.0.0"
+dependencies = [
+ "sol-component",
+ "sol-runtime",
+]
+
+[[package]]
+name = "soliton-driver-virtio"
+version = "0.0.0"
+dependencies = [
+ "sol-component",
+ "sol-runtime",
+]
+
+[[package]]
+name = "soliton-driver-xhci"
 version = "0.0.0"
 dependencies = [
  "sol-component",

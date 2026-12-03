@@ -6,7 +6,7 @@
 [component]
 name = "driver-virtio"
 version = "0.0.0"
-program = "sol-driver-virtio"
+program = "soliton-driver-virtio"
 isolation = "isolated"            # frame | fused | isolated | sandboxed — declared, never inferred
 
 [bind]                            # the devices this driver declares it binds
