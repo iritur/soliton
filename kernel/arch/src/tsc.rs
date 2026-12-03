@@ -56,6 +56,18 @@ pub fn lapic_initial_count(input_hz: u64, period_ns: u64) -> Option<u32> {
     Some(ticks as u32)
 }
 
+/// TSC frequency from CPUID leaf 0x15: crystal Hz × numerator / denominator.
+///
+/// Returns `None` for a zero crystal or denominator (leaf present but not
+/// enumerated) and on u64 overflow.
+pub fn tsc_freq_from_ratio(crystal_hz: u32, numerator: u32, denominator: u32) -> Option<u64> {
+    if crystal_hz == 0 || denominator == 0 {
+        return None;
+    }
+    let hz = u128::from(crystal_hz) * u128::from(numerator) / u128::from(denominator);
+    u64::try_from(hz).ok()
+}
+
 /// Source of TSC readings, mirroring the `CpuIdReader`/`PortIo` seams.
 pub trait TscSource {
     /// Returns the current 64-bit TSC value.
@@ -165,6 +177,17 @@ mod tests {
         // Too short: zero ticks carries no deadline.
         assert_eq!(lapic_initial_count(1_000, 100), None);
         assert_eq!(lapic_initial_count(0, 1_000_000), None);
+    }
+
+    #[test]
+    fn tsc_freq_from_ratio_matches_cpuid_leaf_0x15_semantics() {
+        // 24 MHz crystal × 168/2 = 2.016 GHz (a real Intel client ratio).
+        assert_eq!(tsc_freq_from_ratio(24_000_000, 168, 2), Some(2_016_000_000));
+        // Zero crystal or denominator means "not enumerated", not zero.
+        assert_eq!(tsc_freq_from_ratio(0, 168, 2), None);
+        assert_eq!(tsc_freq_from_ratio(24_000_000, 168, 0), None);
+        // Zero numerator is a legitimate (if odd) zero frequency.
+        assert_eq!(tsc_freq_from_ratio(24_000_000, 0, 1), Some(0));
     }
 
     #[test]

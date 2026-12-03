@@ -194,15 +194,36 @@ pub struct IsrFrame {
 /// Shared fatal path for every exception entry point: report the vector on
 /// COM1 and exit via QEMU's isa-debug-exit port (35) — or halt on hardware.
 fn fatal_exception(vector: u8, error_code: Option<u64>) -> ! {
+    // #PF's CR2 still names the faulting address at handler entry; read it
+    // first so the print can point at the exact access that died.
+    let cr2: u64 = if vector == 14 {
+        let value: u64;
+        // SAFETY: `mov cr2, rax` is ring-0-only, needs no memory operands and
+        // cannot fault; CR2 is stable until the next fault.
+        unsafe {
+            core::arch::asm!("mov {v}, cr2", v = out(reg) value, options(nomem, nostack));
+        }
+        value
+    } else {
+        0
+    };
     // SAFETY: Ring-0 fatal path: the faulting context never resumes (we exit),
     // so claiming COM1 (0x3f8..=0x3fd) exclusively for diagnostics cannot
     // alias a live caller, exactly like the kernel panic handler.
     if let Some(io) = unsafe { X86PortRange::new(COM1_PORT, UART_PORT_LEN) }
         && let Some(mut serial) = Uart16550::new(COM1_PORT, io)
     {
-        let _ = match error_code {
-            Some(code) => writeln!(serial, "Soliton exception #{} err={code:#x}", vector),
-            None => writeln!(serial, "Soliton exception #{}", vector),
+        let _ = if vector == 14 {
+            writeln!(
+                serial,
+                "Soliton exception #{vector} err={:?} cr2={cr2:#x}",
+                error_code
+            )
+        } else {
+            match error_code {
+                Some(code) => writeln!(serial, "Soliton exception #{vector} err={code:#x}"),
+                None => writeln!(serial, "Soliton exception #{vector}"),
+            }
         };
     }
     // SAFETY: Exclusive ownership of QEMU's isa-debug-exit port 0xf4 on the

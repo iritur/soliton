@@ -8,6 +8,9 @@
 //! sequence, EOI and timer-mask logic is unit-tested on the host with a
 //! register-log mock — never touching hardware in tests.
 
+use crate::limine::SyncCell;
+use crate::paging::PAGE_SIZE_1G;
+use crate::paging::PAGE_SIZE_2M;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicPtr, Ordering};
 
@@ -224,20 +227,253 @@ pub fn ack_timer_stub() {
     }
 }
 
+/// 4 KiB page-directory used to split the HHDM 1 GiB leaf covering the LAPIC
+/// MMIO window (Limine maps RAM regions only; the LAPIC page at 0xfee00000
+/// sits in the reserved MMIO hole and faults until we install this table).
+#[repr(C, align(4096))]
+struct LapicSplitPageDirectory {
+    entries: [u64; crate::paging::ENTRIES_PER_TABLE],
+}
+
+static LAPIC_SPLIT_PD: SyncCell<LapicSplitPageDirectory> = SyncCell::new(LapicSplitPageDirectory {
+    entries: [0; crate::paging::ENTRIES_PER_TABLE],
+});
+
+/// Reads the current CR3 value (ring 0).
+fn read_cr3() -> u64 {
+    let value: u64;
+    // SAFETY: `mov rax, cr3` is ring-0-only, needs no memory operands and
+    // cannot fault.
+    unsafe {
+        core::arch::asm!("mov {v}, cr3", v = out(reg) value, options(nomem, nostack));
+    }
+    value
+}
+
+/// Reads a 64-bit page-table entry through the HHDM map.
+///
+/// # Safety
+///
+/// `phys` must name a real page-table frame (present in CR3's hierarchy).
+unsafe fn read_pte_via_hhdm(hhdm_offset: u64, phys: u64, index: usize) -> u64 {
+    let slot = ((hhdm_offset + phys) as usize) as *const u64;
+    // SAFETY: page-table frames are RAM, mapped linearly by the HHDM; the
+    // index is caller-bounded to 0..512 (one table). Single op: offset first,
+    // then one volatile read through the computed slot.
+    let entry = unsafe { slot.add(index) };
+    // SAFETY: in-frame slot computed above; one volatile read.
+    unsafe { entry.read_volatile() }
+}
+
+/// Writes a 64-bit page-table entry through the HHDM map.
+///
+/// # Safety
+///
+/// `phys` must name a writable page-table frame in CR3's hierarchy, and
+/// `index` must be below 512.
+unsafe fn write_pte_via_hhdm(hhdm_offset: u64, phys: u64, index: usize, value: u64) {
+    let slot = ((hhdm_offset + phys) as usize) as *mut u64;
+    // SAFETY: same mapping argument as `read_pte_via_hhdm`; boot holds
+    // exclusive access to the bootloader page tables pre-SMP. Single op per
+    // block: offset, then one volatile write.
+    let entry = unsafe { slot.add(index) };
+    // SAFETY: in-frame slot computed above; one volatile write.
+    unsafe { entry.write_volatile(value) }
+}
+
+/// Translates a kernel-image virtual address through CR3's hierarchy,
+/// returning its physical frame base plus in-page offset.
+///
+/// Kernel addresses are NOT HHDM offsets (the image is linked at
+/// 0xffffffff80000000 with a bootloader-chosen load base), so the only sound
+/// conversion is the page-table walk itself.
+///
+/// # Safety
+///
+///  must be a mapped kernel address (its hierarchy present in CR3).
+unsafe fn phys_of_kernel_virt(hhdm_offset: u64, kvirt: u64) -> Option<u64> {
+    use crate::paging::{Pte, VaddrParts};
+
+    const FRAME_MASK_4K: u64 = 0x000f_ffff_ffff_f000;
+    const FRAME_MASK_2M: u64 = 0x000f_ffff_ffe0_0000;
+    const FRAME_MASK_1G: u64 = 0x000f_ffff_c000_0000;
+
+    let parts = VaddrParts::split_4k(kvirt)?;
+    let pml4_phys = read_cr3() & FRAME_MASK_4K;
+    // SAFETY: each level names a live frame of CR3's own hierarchy.
+    let e_pml4 = unsafe { read_pte_via_hhdm(hhdm_offset, pml4_phys, parts.pml4 as usize) };
+    if e_pml4 & Pte::PRESENT == 0 {
+        return None;
+    }
+    let pdpt_phys = e_pml4 & FRAME_MASK_4K;
+    // SAFETY: PDPT frame from a present PML4E.
+    let e_pdpt = unsafe { read_pte_via_hhdm(hhdm_offset, pdpt_phys, parts.pdpt as usize) };
+    if e_pdpt & Pte::PRESENT == 0 {
+        return None;
+    }
+    if e_pdpt & Pte::HUGE != 0 {
+        return Some((e_pdpt & FRAME_MASK_1G) + (kvirt & (PAGE_SIZE_1G - 1)));
+    }
+    let pd_phys = e_pdpt & FRAME_MASK_4K;
+    // SAFETY: PD frame from a present PDPTE.
+    let e_pd = unsafe { read_pte_via_hhdm(hhdm_offset, pd_phys, parts.pd as usize) };
+    if e_pd & Pte::PRESENT == 0 {
+        return None;
+    }
+    if e_pd & Pte::HUGE != 0 {
+        return Some((e_pd & FRAME_MASK_2M) + (kvirt & (PAGE_SIZE_2M - 1)));
+    }
+    let pt_phys = e_pd & FRAME_MASK_4K;
+    // SAFETY: PT frame from a present PDE.
+    let e_pt = unsafe { read_pte_via_hhdm(hhdm_offset, pt_phys, parts.pt as usize) };
+    if e_pt & Pte::PRESENT == 0 {
+        return None;
+    }
+    Some((e_pt & FRAME_MASK_4K) + (kvirt & 0xfff))
+}
+
+/// Invalidates one virtual page's TLB entry (ring 0).
+fn invlpg(vaddr: u64) {
+    // SAFETY: `invlpg` is ring-0-only, touches only the TLB; the operand is
+    // the address whose translation is dropped.
+    unsafe {
+        core::arch::asm!("invlpg [{addr}]", addr = in(reg) vaddr, options(nomem, nostack));
+    }
+}
+
+/// Ensures the LAPIC MMIO window is mapped at `hhdm_offset + 0xfee00000`.
+///
+/// Limine's base-revision-3 HHDM covers memory-map RAM but leaves the MMIO
+/// hole unmapped, so a fresh boot faults on the first LAPIC read. This walks
+/// CR3's hierarchy (pure `paging::Pte` bit math, hardware frames addressed
+/// through the HHDM itself) and patches exactly the covering level:
+///
+/// - PDPT entry is a 1 GiB leaf → split it into 512 identical 2 MiB leaves
+///   in [`LAPIC_SPLIT_PD`], then point the LAPIC window's PD entry at the
+///   2 MiB physical frame as a present/RW/uncached leaf.
+/// - PD entry already a 2 MiB leaf → only normalize its flags (should not
+///   occur; kept so the walk is total).
+/// - PD entry a PT → write the single 4 KiB leaf.
+///
+/// # Safety
+///
+/// Ring 0, bootstrap processor, before any SMP or user mapping exists: the
+/// bootloader tables have exactly one owner, and reconstructed translations
+/// are bit-identical to the leaves they replace (stale TLB entries for the
+/// already-cached 1 GiB leaf keep translating correctly).
+pub unsafe fn ensure_lapic_window_mapped(hhdm_offset: u64) -> Result<(), &'static str> {
+    use crate::paging::{Pte, VaddrParts};
+
+    let virt = LAPIC_MMIO_PHYS_BASE
+        .checked_add(hhdm_offset)
+        .ok_or("HHDM + LAPIC base overflow")?;
+    let parts = VaddrParts::split_2m(virt).ok_or("LAPIC HHDM address non-canonical")?;
+    let lapic_frame = LAPIC_MMIO_PHYS_BASE & !0x1f_ffff; // 2 MiB aligned base
+
+    let pml4_phys = read_cr3() & 0x000f_ffff_ffff_f000;
+    // The split PD lives in the kernel image: translate its address through
+    // CR3 (kernel virtual addresses are not HHDM offsets).
+    // SAFETY: the static is inside the mapped kernel image.
+    let own_pd_phys =
+        unsafe { phys_of_kernel_virt(hhdm_offset, &raw const LAPIC_SPLIT_PD as usize as u64) }
+            .ok_or("cannot translate split-PD address")?;
+    // SAFETY: the PML4 named by CR3 is a live page-table frame.
+    let e_pml4 = unsafe { read_pte_via_hhdm(hhdm_offset, pml4_phys, parts.pml4 as usize) };
+    if e_pml4 & Pte::PRESENT == 0 {
+        return Err("HHDM PML4 entry absent");
+    }
+    let pdpt_phys = e_pml4 & 0x000f_ffff_ffff_f000;
+    // SAFETY: PDPT frame referenced by a present PML4E.
+    let e_pdpt = unsafe { read_pte_via_hhdm(hhdm_offset, pdpt_phys, parts.pdpt as usize) };
+
+    if e_pdpt & Pte::PRESENT == 0 {
+        // The whole 1 GiB HHDM window is unmapped (no RAM in it per Limine's
+        // memory map — QEMU's 512 MiB guest leaves the 4th GiB untouched).
+        // Install our PD as the window's directory; it carries only the LAPIC
+        // 2 MiB leaf, which is all this window must serve.
+        // SAFETY: exclusive boot write to the bootloader PDPT, pre-SMP.
+        unsafe {
+            write_pte_via_hhdm(
+                hhdm_offset,
+                pdpt_phys,
+                parts.pdpt as usize,
+                own_pd_phys | Pte::PRESENT | Pte::WRITABLE,
+            );
+        }
+        invlpg(virt);
+    } else if e_pdpt & Pte::HUGE != 0 {
+        // 1 GiB leaf: split into 512 bit-identical 2 MiB leaves.
+        let one_gib_frame = e_pdpt & 0x000f_ffff_c000_0000;
+        // Keep bits 0..29 (P/RW/US/PWT/PCD/A/D + PS) and 52..63 (NX & co.);
+        // strip only the 1 GiB frame field so no physical bits leak into the
+        // reconstructed 2 MiB leaves.
+        let leaf_flags = e_pdpt & !one_gib_frame;
+        let pd_virt = LAPIC_SPLIT_PD.as_mut_ptr();
+        // SAFETY: exclusive boot write to our own static table.
+        unsafe {
+            let pd = &mut (*pd_virt).entries;
+            let mut i = 0;
+            while i < pd.len() {
+                pd[i] = (one_gib_frame + (i as u64) * PAGE_SIZE_2M) | leaf_flags;
+                i += 1;
+            }
+        }
+        // SAFETY: PDPT frame named by a present PML4E; boot holds exclusive
+        // ownership of the bootloader hierarchy pre-SMP.
+        unsafe {
+            write_pte_via_hhdm(
+                hhdm_offset,
+                pdpt_phys,
+                parts.pdpt as usize,
+                own_pd_phys | (leaf_flags & !Pte::HUGE),
+            );
+        }
+        invlpg(virt);
+    }
+
+    // SAFETY: PD frame named by the (possibly re-pointed) PDPTE.
+    let e_pdpt_now = unsafe { read_pte_via_hhdm(hhdm_offset, pdpt_phys, parts.pdpt as usize) };
+    if e_pdpt_now & Pte::PRESENT == 0 || e_pdpt_now & Pte::HUGE != 0 {
+        return Err("HHDM PDPT entry did not become a table");
+    }
+    let pd_phys = e_pdpt_now & 0x000f_ffff_ffff_f000;
+    // SAFETY: PD frame referenced by a present PDPTE.
+    let e_pd = unsafe { read_pte_via_hhdm(hhdm_offset, pd_phys, parts.pd as usize) };
+    if e_pd & Pte::PRESENT != 0 && e_pd & Pte::HUGE != 0 {
+        // Already a 2 MiB leaf: mapping exists.
+        return Ok(());
+    }
+    // Install the LAPIC 2 MiB leaf: present, writable, uncacheable, NX clear.
+    let lapic_leaf = lapic_frame | Pte::PRESENT | Pte::WRITABLE | Pte::HUGE | Pte::CACHE_DISABLE;
+    // SAFETY: exclusive boot write to the bootloader PD, documented above.
+    unsafe {
+        write_pte_via_hhdm(hhdm_offset, pd_phys, parts.pd as usize, lapic_leaf);
+    }
+    invlpg(virt);
+    Ok(())
+}
+
 /// Brings up the BSP LAPIC: maps the physical page through the HHDM offset,
 /// validates the window, enables the LAPIC and arms the EOI path.
 ///
-/// Returns the LAPIC xAPIC id for boot diagnostics.
-pub fn bring_up(hhdm_offset: u64) -> Option<u32> {
-    let virt = LAPIC_MMIO_PHYS_BASE.checked_add(hhdm_offset)?;
-    if virt > usize::MAX as u64 {
-        return None;
-    }
+/// Returns the LAPIC xAPIC id for boot diagnostics, or the failing reason.
+pub fn bring_up(hhdm_offset: u64) -> Result<u32, &'static str> {
+    // SAFETY: ring 0 BSP boot, single owner of the bootloader hierarchy.
+    unsafe { ensure_lapic_window_mapped(hhdm_offset) }?;
+    let virt = LAPIC_MMIO_PHYS_BASE
+        .checked_add(hhdm_offset)
+        .ok_or("HHDM + LAPIC base overflow")?;
     let base = (virt as usize) as *mut u8;
-    // SAFETY: Limine's HHDM maps *all* physical memory at `hhdm_offset`, the
-    // LAPIC page at physical 0xfee00000 is present and writable there (ACPI
-    // defines it), and early single-CPU boot holds exclusive MMIO access.
-    let window = unsafe { MmioWindow::new(base, LAPIC_MMIO_BYTES) }?;
+    // SAFETY: `ensure_lapic_window_mapped` just installed a present, RW,
+    // uncacheable mapping for `[virt, virt + 2 MiB)` through CR3's own
+    // hierarchy; the LAPIC page is device MMIO (ACPI-defined at 0xfee00000),
+    // and early single-CPU boot holds exclusive MMIO access.
+    // SAFETY: `ensure_lapic_window_mapped` just installed a present, RW,
+    // uncacheable mapping for `[virt, virt + 2 MiB)` through CR3's own
+    // hierarchy; the LAPIC page is device MMIO (ACPI-defined at 0xfee00000),
+    // and early single-CPU boot holds exclusive MMIO access.
+    let window = unsafe { MmioWindow::new(base, LAPIC_MMIO_BYTES) }
+        .ok_or("LAPIC MMIO window validation failed")?;
     // SAFETY: `window` wraps exactly the LAPIC MMIO page mapped by the
     // bootloader, exclusively accessed by this boot CPU in ring 0.
     let mut mmio = VolatileLapicMmio::new(window);
@@ -249,7 +485,7 @@ pub fn bring_up(hhdm_offset: u64) -> Option<u32> {
     // the failure signal we screen for).
     let reg_base = (virt as usize) as *mut u32;
     BSP_LAPIC_MMIO.store(reg_base, Ordering::Release);
-    Some(id)
+    Ok(id)
 }
 
 #[cfg(test)]
