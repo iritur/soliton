@@ -7,6 +7,11 @@
 //! Must not: contain policy. Scheduling is `sol-sched`, memory is `sol-mem`, and
 //! hardware is `sol-arch`. Kernel state here is per-CPU; a word shared between
 //! cores names its ordering at the access.
-//! Status: stub — M1 (`docs/plan/21-roadmap.md`).
+//! Status: M1 1.3 in progress — the generation-carrying handle table with
+//! narrowed derivation and iterative revoke (`docs/plan/21-roadmap.md`).
 
 #![no_std]
+
+pub mod handle;
+
+pub use handle::{Handle, HandleTable};

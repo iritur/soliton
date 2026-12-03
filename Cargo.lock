@@ -41,6 +41,9 @@ dependencies = [
 [[package]]
 name = "sol-core"
 version = "0.0.0"
+dependencies = [
+ "sol-abi",
+]
 
 [[package]]
 name = "sol-heap"
