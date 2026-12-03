@@ -130,11 +130,11 @@ pub fn validate_toml(raw: &str) -> Result<ValidatedProfile, String> {
 }
 
 /// Profile names become file names under `kernel/profiles/` — `[a-z0-9_-]+` only.
-fn is_valid_profile_name(name: &str) -> bool {
+pub(crate) fn is_valid_profile_name(name: &str) -> bool {
     !name.is_empty()
         && name
             .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_'))
 }
 
 pub fn load(repo_root: &Path, name: &str) -> Result<ValidatedProfile, String> {
@@ -144,11 +144,11 @@ pub fn load(repo_root: &Path, name: &str) -> Result<ValidatedProfile, String> {
     let path = repo_root
         .join("kernel/profiles")
         .join(format!("{name}.toml"));
-    let raw = fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let raw = fs::read_to_string(&path).map_err(|e| format!("read {path:?}: {e}"))?;
     let vp = validate_toml(&raw)?;
     if vp.name != name {
         return Err(format!(
-            "{}: profile.name `{}` does not match file name `{name}`",
+            "{}: profile.name `{}` != file name `{name}`",
             path.display(),
             vp.name
         ));
@@ -157,7 +157,6 @@ pub fn load(repo_root: &Path, name: &str) -> Result<ValidatedProfile, String> {
 }
 
 pub fn check_all(repo_root: &Path, single: Option<&str>) -> Result<(), String> {
-    // CLI names become file names under kernel/profiles/ — checked here and again in load().
     let names: Vec<String> = match single {
         Some(n) if is_valid_profile_name(n) => vec![n.to_string()],
         Some(n) => return Err(format!("invalid profile name `{n}` (expected [a-z0-9_-]+)")),

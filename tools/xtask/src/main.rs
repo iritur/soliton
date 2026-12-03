@@ -42,8 +42,7 @@ fn xtask_loc(repo_root: &Path) -> Result<usize, String> {
         if path.extension().and_then(|e| e.to_str()) != Some("rs") {
             continue;
         }
-        let text =
-            std::fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        let text = std::fs::read_to_string(&path).map_err(|e| format!("read {path:?}: {e}"))?;
         total += text.lines().count();
     }
     Ok(total)

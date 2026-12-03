@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Kernel profile builder (`cargo xtask build`, R-MOD-1, R-EFF-5, ADR-017).
 //!
-//! Validates a TOML profile via `profile.rs`, compiles `sol-arch`'s
-//! `soliton-kernel` ELF64 for `x86_64-unknown-none` with the higher-half
-//! linker script, enforces the `minimal` <= 2 MiB budget, and copies the
-//! artifact to a predictable path.
+//! Validates a profile via `profile.rs`, compiles the `soliton-kernel` ELF64 for
+//! `x86_64-unknown-none` with the higher-half linker script, gates `minimal` size, copies out.
 
 use crate::{profile, size, toolchain};
 use std::fs;
@@ -45,16 +43,12 @@ pub fn parse_args(args: &[String]) -> Result<BuildOpts, String> {
         match args[i].as_str() {
             "--profile" => {
                 i += 1;
-                let v = args
-                    .get(i)
-                    .ok_or_else(|| "build: --profile requires a value".to_string())?;
+                let v = args.get(i).ok_or("build: --profile requires a value")?;
                 profile = Some(v.clone());
             }
             "--out" => {
                 i += 1;
-                let v = args
-                    .get(i)
-                    .ok_or_else(|| "build: --out requires a path".to_string())?;
+                let v = args.get(i).ok_or("build: --out requires a path")?;
                 out = Some(PathBuf::from(v));
             }
             "--qemu-exit" => qemu_exit = true,
@@ -76,6 +70,23 @@ pub fn parse_args(args: &[String]) -> Result<BuildOpts, String> {
     let profile = profile.ok_or_else(|| {
         "usage: cargo xtask build --profile <minimal|desktop|debug> [--qemu-exit] [--release] [--out <path>]".to_string()
     })?;
+    // Boundary: argv-derived values are checked here, before plan building or the cargo
+    // command line sees them (profile names are file names; paths refuse control chars).
+    if !profile::is_valid_profile_name(&profile) {
+        return Err(format!(
+            "build: invalid profile name `{profile}` (expected [a-z0-9_-]+)"
+        ));
+    }
+    if let Some(out) = &out
+        && (out.as_os_str().is_empty()
+            || out
+                .as_os_str()
+                .as_encoded_bytes()
+                .iter()
+                .any(|&b| b < 0x20 || b == 0x7f))
+    {
+        return Err("build: --out path is empty or contains control characters".into());
+    }
     Ok(BuildOpts {
         profile,
         qemu_exit,
@@ -189,7 +200,7 @@ pub fn run(repo_root: &Path, args: &[String]) -> Result<(), String> {
         .map_err(|e| format!("spawn cargo build: {e}"))?;
     if !status.success() {
         return Err(format!(
-            "kernel build failed for profile `{}` (exit {})",
+            "kernel build failed: profile `{}` exit {}",
             plan.profile_name,
             status.code().unwrap_or(-1)
         ));
@@ -231,17 +242,16 @@ pub fn run_selftest(repo_root: &Path) -> Result<(), String> {
             "--qemu-exit".into(),
             "--release".into(),
         ];
-        let opts = parse_args(&args)?;
-        let plan = make_plan(repo_root, &opts)?;
-        if !plan.features.iter().any(|f| f == "kernel-bin")
-            || !plan.features.iter().any(|f| f == "qemu-exit")
+        let plan = make_plan(repo_root, &parse_args(&args)?)?;
+        if !plan.features.contains(&"kernel-bin".to_string())
+            || !plan.features.contains(&"qemu-exit".to_string())
         {
             return Err(format!(
                 "build plan for `{name}` missing kernel-bin/qemu-exit"
             ));
         }
     }
-    if make_plan(
+    let missing = make_plan(
         repo_root,
         &BuildOpts {
             profile: "nonexistent".into(),
@@ -249,9 +259,8 @@ pub fn run_selftest(repo_root: &Path) -> Result<(), String> {
             release: false,
             out: None,
         },
-    )
-    .is_ok()
-    {
+    );
+    if missing.is_ok() {
         return Err("build plan accepted nonexistent profile".into());
     }
     println!("build: plan & negative-profile fixtures OK");
@@ -288,16 +297,13 @@ mod tests {
     fn rejects_invalid_and_traversal_profile_names() {
         let root = crate::repo_root();
         for bad in ["", "../etc", "unknown-profile"] {
-            let err = make_plan(
-                &root,
-                &BuildOpts {
-                    profile: bad.into(),
-                    qemu_exit: false,
-                    release: true,
-                    out: None,
-                },
-            )
-            .unwrap_err();
+            let opts = BuildOpts {
+                profile: bad.into(),
+                qemu_exit: false,
+                release: true,
+                out: None,
+            };
+            let err = make_plan(&root, &opts).unwrap_err();
             assert!(!err.is_empty());
         }
     }

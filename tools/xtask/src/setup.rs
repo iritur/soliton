@@ -97,13 +97,12 @@ fn run_inner(repo_root: &Path, dry_run: bool) -> Result<(), String> {
     let choice = detect_linker();
     let label = choice.unwrap_or("default");
 
-    // 1. Project config: always rewritten to the canonical alias-only template so a
-    //    previously committed linker choice cannot linger (CI regression 2026-12-02).
+    // Repo config: canonical alias-only template (CI regression 2026-12-02);
+    // user config: machine-local linker snippet merged marker-safe.
     let repo_dir = repo_root.join(".cargo");
     let repo_path = repo_dir.join("config.toml");
     let repo_rendered = render_repo_config();
 
-    // 2. User config: machine-local snippet, merged marker-safe.
     let user_path = home_config_path()
         .ok_or_else(|| "cannot resolve $HOME for user cargo config".to_string())?;
     let existing_user = fs::read_to_string(&user_path).unwrap_or_default();
