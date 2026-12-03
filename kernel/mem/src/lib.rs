@@ -20,10 +20,13 @@ extern crate std;
 
 mod buddy;
 mod cache;
+mod object;
 mod region;
 
 pub use buddy::NodeBuddy;
 pub use cache::{CacheStats, MemArena};
+pub use object::{Backing, CowState, MemoryObject, ObjectId, PagerId};
 pub use region::{
-    FRAME_BYTES, FRAME_SHIFT, NodeId, NodeSpan, RegionEntry, RegionKind, RegionMap, RegionPlan,
+    FRAME_BYTES, FRAME_SHIFT, FrameRange, NodeId, NodeSpan, RegionEntry, RegionKind, RegionMap,
+    RegionPlan,
 };

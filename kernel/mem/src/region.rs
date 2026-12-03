@@ -53,6 +53,50 @@ pub struct NodeSpan {
     pub frames: u64,
 }
 
+/// A half-open run of frames `[base, base + frames)` — the currency of memory
+/// objects and owning handles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameRange {
+    /// First frame number.
+    pub base: u64,
+    /// Number of frames (`>= 1` for a valid range).
+    pub frames: u64,
+}
+
+impl FrameRange {
+    /// Validate: at least one frame and no overflow of the end frame.
+    pub const fn new(base: u64, frames: u64) -> Result<Self, SolError> {
+        if frames == 0 || base > u64::MAX - frames {
+            return Err(ARGUMENT_INVALID_FIELD.with_detail(base as u32));
+        }
+        Ok(Self { base, frames })
+    }
+
+    /// First frame past the end.
+    #[must_use]
+    pub const fn end(self) -> u64 {
+        self.base + self.frames
+    }
+
+    /// Last frame number, inclusive.
+    #[must_use]
+    pub const fn last(self) -> u64 {
+        self.base + self.frames - 1
+    }
+
+    /// Whether `frame` lies inside the range.
+    #[must_use]
+    pub const fn contains(self, frame: u64) -> bool {
+        frame >= self.base && frame < self.end()
+    }
+
+    /// Whether the two ranges share at least one frame.
+    #[must_use]
+    pub const fn overlaps(self, other: Self) -> bool {
+        self.base < other.end() && other.base < self.end()
+    }
+}
+
 impl NodeSpan {
     /// Last frame number of the span (inclusive).
     #[must_use]
