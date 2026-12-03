@@ -54,7 +54,10 @@ impl SegmentDescriptor {
                 // type 0b1001 (available 64-bit TSS) + P=1, DPL=0
                 | (0x89_u64 << 40)
                 // limit 16..19 | G=0 | AVL=0 | L=0 | D=0
-                | (((len >> 16) & 0xf) << 48),
+                | (((len >> 16) & 0xf) << 48)
+                // base 24..31 (byte 7) — dropped in the first draft, which
+                // zeroed the descriptor's third base byte in-guest.
+                | (((base >> 24) & 0xff) << 56),
         )
     }
 
@@ -81,7 +84,9 @@ impl SegmentDescriptor {
 
 /// The upper 8 bytes of a 16-byte system descriptor (TSS).
 ///
-/// Holds base bits 32..63; the x86-64 memory model only uses bits 32..51.
+/// Holds base bits 32..63 in its low 32 bits (the x86-64 memory model only
+/// decodes bits 32..51 of those, but the field is architecturally 32 wide —
+/// truncating to 24 bits drops the sign-extension of kernel-half addresses).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(C, align(8))]
 pub struct SystemDescriptorUpper(u64);
@@ -89,7 +94,7 @@ pub struct SystemDescriptorUpper(u64);
 impl SystemDescriptorUpper {
     /// Builds the upper half for a system descriptor at `base`.
     pub const fn new(base: u64) -> Self {
-        Self((base >> 32) & 0x00ff_ffff)
+        Self((base >> 32) & 0xffff_ffff)
     }
 
     /// Returns the raw bits.
@@ -238,7 +243,7 @@ const TSS_LIMIT: u16 = (core::mem::size_of::<AlignedTaskStateSegment>() - 1) as 
 ///
 /// Bootstrap-processor boot only: exactly one thread exists, interrupts are
 /// clear, and no other code reads these statics until `lgdt` consumes the GDT.
-unsafe fn arm_bsp_tables() {
+pub unsafe fn arm_bsp_tables() {
     let stack_top = (&raw const DOUBLE_FAULT_STACK as usize + DOUBLE_FAULT_IST_SIZE) as u64;
     let tss = TaskStateSegment64 {
         ist: [stack_top, 0, 0, 0, 0, 0, 0],
@@ -264,24 +269,12 @@ unsafe fn arm_bsp_tables() {
     }
 }
 
-/// Loads the kernel GDT, reloads CS via far return, loads the data selectors
-/// and arms the TSS.
+/// Points the GDTR at [`GLOBAL_DESCRIPTOR_TABLE`].
 ///
 /// # Safety
 ///
-/// - Ring 0 only: `lgdt`/`ltr` are privileged.
-/// - `GLOBAL_DESCRIPTOR_TABLE` and `TASK_STATE_SEGMENT` must stay mapped for
-///   the kernel's lifetime (they are address-taken statics), and no interrupt
-///   may fire between `lgdt` and the CS reload (IF is clear at boot).
-/// - Must run once per CPU before any selector referencing the old GDT is
-///   reused; the far return targets this function's own return address, so
-///   the caller must treat the call as `-> ()` and not rely on registers the
-///   asm treats as clobbered (`rax`).
-pub unsafe fn load_kernel_gdt() {
-    // SAFETY: boot-time single-threaded initialization of the table statics.
-    unsafe {
-        arm_bsp_tables();
-    }
+/// Ring 0 only; see [`load_kernel_gdt`].
+pub unsafe fn lgdt_kernel() {
     let gdt_ptr = DescriptorTablePointer {
         limit: KernelGdt::new(0, TSS_LIMIT).byte_len(),
         base: &raw const GLOBAL_DESCRIPTOR_TABLE as u64,
@@ -291,6 +284,27 @@ pub unsafe fn load_kernel_gdt() {
     // privileged operation here.
     unsafe {
         core::arch::asm!("lgdt [{gdt}]", gdt = in(reg) &gdt_ptr, options(nostack));
+    }
+}
+
+/// Loads the kernel GDT, reloads CS via far return, loads the data selectors
+/// and arms the TSS.
+///
+/// # Safety
+///
+/// - Ring 0 only: `lgdt`/`ltr` are privileged.
+/// - `GLOBAL_DESCRIPTOR_TABLE` and `TASK_STATE_SEGMENT` must stay mapped for
+///   the kernel's lifetime (they are address-taken statics), and no interrupt
+///   may fire between `lgdt` and the CS reload (IF is clear at boot).
+/// - Must run once per CPU; see the step functions for the split ordering.
+pub unsafe fn load_kernel_gdt() {
+    // SAFETY: boot-time single-threaded initialization of the table statics.
+    unsafe {
+        arm_bsp_tables();
+    }
+    // SAFETY: GDT statics armed just above.
+    unsafe {
+        lgdt_kernel();
     }
     // SAFETY: see reload_cs_and_load_data_selectors — GDT already loaded,
     // ring 0, IF clear.
@@ -306,42 +320,35 @@ pub unsafe fn load_kernel_gdt() {
 
 /// Far-returns through the new CS and then loads DS/ES/SS.
 ///
-/// The far return pops the saved return address (already on the stack per the
-/// SysV call sequence), so execution resumes directly in [`load_kernel_gdt`]
-/// with the new CS active and the stack exactly as the caller expects — no
-/// label, no naked function.
+/// Everything lives in one asm block with a local label (`2:`/`2f`, renamed
+/// per-invocation by the `asm!` machinery) as the far-return target, so the
+/// sequence is immune to inlining and instruction reordering: an earlier
+/// revision popped the SysV return address out of `[rsp]`, which silently
+/// breaks once the optimizer inlines this helper and the slot no longer holds
+/// a return address.
 ///
 /// # Safety
 ///
-/// Ring 0 only; the GDT must already be loaded (see [`load_kernel_gdt`]).
-unsafe fn reload_cs_and_load_data_selectors() {
-    // SAFETY: Single asm block: `pop` recovers this function's return address,
-    // the two pushes rebuild the far-return frame with the new CS (selector in
-    // the low 16 bits of the full 8-byte stack slot, as lretq expects),
-    // `lretq` resumes in the caller with the new CS. DS/ES/SS are then
-    // reloaded from the new GDT's kernel data entry.
+/// Ring 0 only; the GDT must already be loaded (see [`lgdt_kernel`]).
+pub unsafe fn reload_cs_and_load_data_selectors() {
+    // SAFETY: Single asm block: `lgdt` is already done by the caller; the two
+    // pushes build the far-return frame (selector in the low 16 bits of the
+    // 8-byte slot, as retfq expects), `retfq` lands on label 2 with the new
+    // CS, and DS/ES/SS are reloaded from the new GDT's kernel data entry.
+    // `nomem` would be unsound here (lgdt reads memory), so none is given.
     unsafe {
         core::arch::asm!(
-            "pop {ret_addr}",
             "push {code}",
-            "push {ret_addr}",
-            "lretq",
-            code = in(reg) u64::from(KERNEL_CODE_SELECTOR),
-            ret_addr = out(reg) _,
-            options(nostack),
-        );
-    }
-    // SAFETY: Ring 0 data-segment loads against the just-loaded GDT; `data`
-    // names the kernel data selector. `preserves_flags` is honest: mov to a
-    // data segment register does not affect flags. SS load masks interrupts
-    // for one instruction (architectural, harmless with IF already clear).
-    unsafe {
-        core::arch::asm!(
+            "lea {tmp}, [rip + 2f]",
+            "push {tmp}",
+            "retfq",
+            "2:",
             "mov ds, {data:x}",
             "mov es, {data:x}",
             "mov ss, {data:x}",
+            code = in(reg) u64::from(KERNEL_CODE_SELECTOR),
+            tmp = out(reg) _,
             data = in(reg) KERNEL_DATA_SELECTOR,
-            options(preserves_flags),
         );
     }
 }
@@ -351,8 +358,8 @@ unsafe fn reload_cs_and_load_data_selectors() {
 /// # Safety
 ///
 /// Ring 0 only; [`KERNEL_TSS_SELECTOR`] must name the available-TSS descriptor
-/// of the already-loaded GDT (see [`load_kernel_gdt`]).
-unsafe fn load_task_register() {
+/// of the already-loaded GDT (see [`lgdt_kernel`]).
+pub unsafe fn load_task_register() {
     // SAFETY: `ltr` selects the TSS descriptor installed by `lgdt` above; the
     // CPU sets its busy bit in GDT memory that no Rust reference observes.
     unsafe {
@@ -407,11 +414,13 @@ mod tests {
         assert_eq!((lower.bits() >> 16) & 0xff_ffff, base & 0xff_ffff);
         // limit 16..19
         assert_eq!((lower.bits() >> 48) & 0xf, (len >> 16) & 0xf);
+        // base 24..31 (byte 7) — regression guard: the first draft dropped it.
+        assert_eq!((lower.bits() >> 56) & 0xff, (base >> 24) & 0xff);
         // G=0 for a byte-granular limit: bits 54..56 clear apart from type/AVL.
         assert_eq!((lower.bits() >> 52) & 0xf, 0);
 
         let upper = SystemDescriptorUpper::new(base);
-        assert_eq!(upper.bits(), (base >> 32) & 0x00ff_ffff);
+        assert_eq!(upper.bits(), (base >> 32) & 0xffff_ffff);
     }
 
     #[test]
