@@ -54,6 +54,12 @@ pub struct RtAdmission {
     used_bp: u32,
 }
 
+impl Default for RtAdmission {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl RtAdmission {
     /// Admission holding back the default 5% headroom.
     #[must_use]
