@@ -1,23 +1,34 @@
 /* zcode-workflow
-description: "Multi-task Soliton development studio workflow: plans a disjoint task DAG with explicit dependencies, reviews the plan with fresh eyes, executes tasks wave-by-wave in isolated worktrees (../soliton-wt/<id>) with full verify.py T2 gates + review + per-finding confirmation + bounded fixes (docs-only tasks go to the documenter, infra-only tasks to DevOps, security-boundary diffs get the security reviewer), integrates onto a fresh non-colliding merge worktree and re-gates the merged tree, records durable memories when lessons emerge, and publishes a primary report."
-whenToUse: "Non-trivial or multi-task Soliton feature/milestone delivery where parallel isolated worktrees, dependency waves, and a merged-tree re-gate are required. For one bounded task use soliton-gated-change."
+description: "Multi-task Soliton development studio workflow: plans a disjoint
+  task DAG with explicit dependencies, reviews the plan with fresh eyes,
+  executes tasks wave-by-wave in isolated worktrees (../soliton-wt/<id>) with
+  full verify.py T2 gates + review + per-finding confirmation + bounded fixes
+  with independent post-fix verification (docs-only tasks go to the documenter,
+  infra-only tasks to DevOps, security-boundary diffs get the security
+  reviewer), integrates onto a fresh non-colliding merge worktree and re-gates
+  the merged tree at its blast-radius tier (T2/T3), records durable memories
+  when lessons emerge, and publishes a primary report."
+whenToUse: Non-trivial or multi-task Soliton feature/milestone delivery where
+  parallel isolated worktrees, dependency waves, and a merged-tree re-gate are
+  required. For one bounded task use soliton-gated-change.
 args:
   request:
     type: string
-    description: "Overall feature or milestone request to plan and deliver"
+    description: Overall feature or milestone request to plan and deliver
     required: true
-  base:
-    type: string
-    description: "Base git ref"
-    default: main
-  confirm_plan:
-    type: boolean
-    description: "Pause at a hole after independent plan review before creating worktrees"
-    default: false
   repo:
     type: string
-    description: "Path to the Soliton checkout tasks branch from (relative to the session workspace, or absolute)"
+    description: Path to the Soliton checkout tasks branch from (relative to the
+      session workspace, or absolute)
     default: ../soliton
+  confirm_plan:
+    type: boolean
+    description: Pause at a hole after independent plan review before creating worktrees
+    default: false
+  base:
+    type: string
+    description: Base git ref
+    default: main
 */
 // Scope: current-project — Soliton multi-task studio workflow (ADR-020, ADR-024, ADR-025).
 
@@ -167,7 +178,7 @@ const SECURITY_BOUNDARIES = [
 ];
 const SECURITY_POLICY_FILES = [
   "Cargo.lock", "rust-toolchain.toml", "tools/deny.toml", "tools/toolchain-pins.toml",
-  ".zcode/config.json", "tools/scripts/setup_dev.py", "tools/scripts/image.py",
+  "tools/setup-platforms.toml", ".zcode/config.json", "tools/scripts/setup.py", "tools/scripts/image.py",
 ];
 
 function needsSecurity(paths: string[]): boolean {
@@ -279,6 +290,10 @@ for (const wave of waves) {
         }
       }
 
+      // Capture post-dependency-merge HEAD so writeScope, commit log, and review measure only this task's own changes.
+      const taskBaseRes = await world.run("git", ["-C", wt, "rev-parse", "HEAD"]);
+      const taskBase = taskBaseRes.stdout.trim() || baseRef;
+
       const persona = implPersonaFor(t);
       const implAgent = agent(persona.name, {
         system:
@@ -316,12 +331,12 @@ for (const wave of waves) {
         t2Green = re.exitCode === 0;
       }
 
-      const diffNames = await world.run("git", ["-C", wt, "diff", "--name-only", `${baseRef}..HEAD`]);
+      const diffNames = await world.run("git", ["-C", wt, "diff", "--name-only", `${taskBase}..HEAD`]);
       const touched = diffNames.stdout.split("\n").map((s) => s.trim()).filter((s) => s.length > 0);
       const outOfScope = withinWriteScope(touched, t.writeScope);
 
       report({ id: t.id, title: t.title, status: "reviewing", detail: `T2=${t2Green ? "pass" : "fail"}` }, "tasks");
-      // Route the single review slot to the security persona only when this task's OWN scope
+      // Route the single review slot to the security persona only when this task's OWN diff
       // touches a trust boundary, so predecessor-merged files never trigger a second dispatch.
       const ownFiles = touched.filter((f) => fileInScope(f, t.writeScope));
       const securityNeeded = needsSecurity(ownFiles);
@@ -332,7 +347,7 @@ for (const wave of waves) {
           : "Follow .zcode/agents/soliton-reviewer.md strictly. Read-only: do not edit files.",
       });
       const revOut = await rev.ask<TaskReview>(
-        `Review ${wt} against ${baseRef}. T2 green=${t2Green}. Out-of-scope files=${JSON.stringify(outOfScope)}.` +
+        `Review ${wt} against ${taskBase} (repo base ${baseRef}). T2 green=${t2Green}. Out-of-scope files=${JSON.stringify(outOfScope)}.` +
           `${securityNeeded ? " Security focus: capability checks, unsafe invariants, input validation, dependency/release trust." : ""}`,
       );
 
@@ -342,11 +357,13 @@ for (const wave of waves) {
         const conf = agent(`Verifier-${t.id}-${fi + 1}`, {
           system: "Follow .zcode/agents/soliton-confirmer.md strictly. Read-only.",
         });
-        const c = await conf.ask<Confirmation>(`Worktree: ${wt}, base: ${baseRef}.\nVerify: ${JSON.stringify(f)}`);
+        const c = await conf.ask<Confirmation>(`Worktree: ${wt}, base: ${taskBase}.\nVerify: ${JSON.stringify(f)}`);
         if (c.holds && !c.preexisting && f.severity !== "low") {
           confirmedOpen.push(f);
         }
       }
+
+      let remainingOpen: Finding[] = [...confirmedOpen];
       if (confirmedOpen.length > 0) {
         await fixer.ask(`Worktree ${wt}: fix confirmed review findings and commit:\n${JSON.stringify(confirmedOpen)}`);
         const postFix = await world.run(
@@ -355,13 +372,35 @@ for (const wave of waves) {
           { timeoutMs: 360_000, output: { tail: 16_384 } },
         );
         t2Green = postFix.exitCode === 0;
+        if (t2Green) {
+          // Independently verify each confirmed finding was actually resolved after the fix commits.
+          const postChecks = await Promise.all(
+            confirmedOpen.map(async (f, fi): Promise<Finding | null> => {
+              const reconf = agent(`FixVerifier-${t.id}-${fi + 1}`, {
+                system: "Follow .zcode/agents/soliton-confirmer.md strictly. Read-only: verify whether the defect STILL holds after the fix.",
+              });
+              const r = await reconf.ask<Confirmation>(
+                `Worktree: ${wt}, base: ${taskBase}.\nDoes this defect STILL hold after the fix? ${JSON.stringify(f)}`,
+              );
+              return r.holds ? f : null;
+            }),
+          );
+          remainingOpen = postChecks.filter((item): item is Finding => item !== null);
+        }
       }
 
+      // Re-check writeScope after any fixer commits so fixes cannot stray out of scope either.
+      const finalDiff = await world.run("git", ["-C", wt, "diff", "--name-only", `${taskBase}..HEAD`]);
+      const finalTouched = finalDiff.stdout.split("\n").map((s) => s.trim()).filter((s) => s.length > 0);
+      const finalOutOfScope = withinWriteScope(finalTouched, t.writeScope);
+
       const cleanRes = await world.run("git", ["-C", wt, "status", "--short"]);
-      const logRes = await world.run("git", ["-C", wt, "log", `${baseRef}..HEAD`, "--oneline"]);
+      const logRes = await world.run("git", ["-C", wt, "log", `${taskBase}..HEAD`, "--oneline"]);
       const commits = logRes.stdout.split("\n").map((s) => s.trim()).filter((s) => s.length > 0);
       const isClean = cleanRes.stdout.trim().length === 0;
-      const ok = t2Green && isClean && outOfScope.length === 0 && commits.length > 0 && (revOut.approved || confirmedOpen.length === 0);
+      const reviewCleared =
+        remainingOpen.length === 0 && (revOut.approved || confirmedOpen.length > 0 || revOut.findings.length === 0);
+      const ok = t2Green && isClean && finalOutOfScope.length === 0 && commits.length > 0 && reviewCleared;
       const verdict: TaskOutcome["verdict"] = ok ? "READY" : "NOT_READY";
       report(
         { id: t.id, title: t.title, status: ok ? "ready" : "blocked", detail: revOut.summary.slice(0, 80) },
@@ -372,9 +411,12 @@ for (const wave of waves) {
         worktree: wt,
         branch,
         verdict,
-        summary: revOut.summary,
+        summary:
+          confirmedOpen.length > 0 && remainingOpen.length === 0
+            ? `Resolved ${confirmedOpen.length} confirmed finding(s) and passed post-fix verification. Initial review: ${revOut.summary}`
+            : revOut.summary,
         commits,
-        trapNote: outOfScope.length > 0 ? `Out-of-scope edits: ${outOfScope.join(", ")}` : "",
+        trapNote: finalOutOfScope.length > 0 ? `Out-of-scope edits: ${finalOutOfScope.join(", ")}` : "",
       };
     }),
   );
@@ -392,7 +434,8 @@ const mergeSlug =
   readyTasks
     .map((t) => t.id)
     .join("-")
-    .slice(0, 32) || "studio";
+    .slice(0, 32)
+    .replace(/-+$/, "") || "studio";
 const mergeWt = `../soliton-wt/merge-${mergeSlug}`;
 const mergeBranch = `zcode/merge/${mergeSlug}`;
 let mergedOk = false;
@@ -412,13 +455,27 @@ if (readyTasks.length > 0) {
       }
     }
     if (cleanMerge) {
+      const cls = await world.run(
+        "python3",
+        ["-I", `${mergeWt}/tools/scripts/verify.py`, "--classify", "--json", "--worktree", mergeWt, "--base", baseRef],
+        { timeoutMs: 60_000, output: { tail: 8_192 } },
+      );
+      let requiredTier = "2";
+      try {
+        const parsed = JSON.parse(cls.stdout) as { min_tier?: number };
+        if (typeof parsed.min_tier === "number" && parsed.min_tier >= 3) {
+          requiredTier = "3";
+        }
+      } catch {
+        requiredTier = "2";
+      }
       const mv = await world.run(
         "python3",
-        ["-I", `${mergeWt}/tools/scripts/verify.py`, "--tier", "2", "--worktree", mergeWt, "--base", baseRef],
-        { timeoutMs: 360_000, output: { tail: 16_384 } },
+        ["-I", `${mergeWt}/tools/scripts/verify.py`, "--tier", requiredTier, "--worktree", mergeWt, "--base", baseRef],
+        { timeoutMs: 600_000, output: { tail: 16_384 } },
       );
       mergedOk = mv.exitCode === 0;
-      mergeNotes = `merged ${readyTasks.length} branch(es) into ${mergeWt}: verify.py T2 exit=${mv.exitCode}`;
+      mergeNotes = `merged ${readyTasks.length} branch(es) into ${mergeWt}: verify.py T${requiredTier} exit=${mv.exitCode}`;
     }
   } else {
     mergeNotes = `Refused to clobber existing integration worktree ${mergeWt}: ${mk.stderr.slice(0, 400)}`;
