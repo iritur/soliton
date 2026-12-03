@@ -51,6 +51,13 @@ pub enum RingNote {
 /// the vocabulary fails to compile); [`RightsRequirement::Any`] applies to a
 /// handle operand of whatever type it carries (e.g. `DUPLICATE` on
 /// `handle_duplicate`'s source, `TRANSFER` on channel-transferred handles).
+///
+/// The variants are `#[non_exhaustive]`: requirements may only be minted
+/// through [`RightsRequirement::on`] / [`RightsRequirement::any`], the two
+/// checked constructors — raw construction from outside this crate would
+/// bypass the compile-time vocabulary cross-check and the empty-mask refusal,
+/// and dispatch would then trust an unchecked mask.
+#[non_exhaustive]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RightsRequirement {
     /// The operand handle, of any type, must carry these rights.
@@ -79,18 +86,37 @@ impl RightsRequirement {
 
     /// Requirement on an operand of any type (checked at dispatch against the
     /// handle's own rights and type vocabulary).
+    ///
+    /// # Panics
+    ///
+    /// Panics (also at const-evaluation time) on [`Rights::EMPTY`]: a
+    /// requirement that demands nothing is a declaration bug — it would
+    /// vacuously pass every dispatch, so it fails closed here instead.
     #[must_use]
     pub const fn any(rights: Rights) -> Self {
+        if rights.is_empty() {
+            panic!("RightsRequirement::any: an empty rights mask is a vacuous requirement");
+        }
         Self::Any(rights)
     }
 
     /// The dispatcher's check: does a handle of type `ty` with `rights`
-    /// satisfy this requirement? (Discriminant compare: derived `PartialEq`
-    /// is not const.)
+    /// satisfy this requirement?
+    ///
+    /// Fails closed (§3.2, §3.3): first the handle's own rights must be
+    /// within its type's vocabulary — a mask carrying cross-type or undefined
+    /// bits is corrupt input, and corrupt input never passes dispatch, not
+    /// even when the required bit happens to be set. A raw-constructed
+    /// `Any(Rights::EMPTY)` (unmintable through [`RightsRequirement::any`])
+    /// also fails, so there is no vacuously-true requirement at all.
+    /// (Discriminant compare: derived `PartialEq` is not const.)
     #[must_use]
     pub const fn satisfied_by(self, ty: ObjType, rights: Rights) -> bool {
+        if ty.valid_rights(rights).is_none() {
+            return false;
+        }
         match self {
-            Self::Any(required) => rights.contains(required),
+            Self::Any(required) => !required.is_empty() && rights.contains(required),
             Self::On(required_ty, required) => {
                 ty as u8 == required_ty as u8 && rights.contains(required)
             }
@@ -486,6 +512,44 @@ mod tests {
             without = Rights::from_bits_retain(without.bits() & !Rights::DUPLICATE.bits());
             assert!(!RightsRequirement::any(Rights::DUPLICATE).satisfied_by(ty, without));
         }
+    }
+
+    #[test]
+    fn satisfied_by_fails_closed_on_out_of_vocabulary_and_vacuous_masks() {
+        // A handle whose rights carry bits outside its own type's vocabulary
+        // is corrupt input (a mask smuggled across types); dispatch must
+        // refuse it even when the required bit happens to be set.
+        let corrupt = Rights::CHANNEL_SEND.merge(Rights::VMO_READ);
+        assert!(
+            !RightsRequirement::on(ObjType::CHANNEL, Rights::CHANNEL_SEND)
+                .satisfied_by(ObjType::CHANNEL, corrupt),
+            "out-of-vocabulary bits fail an On requirement"
+        );
+        assert!(
+            !RightsRequirement::any(Rights::DUPLICATE)
+                .satisfied_by(ObjType::CHANNEL, Rights::DUPLICATE.merge(Rights::VMO_READ)),
+            "out-of-vocabulary bits fail an Any requirement too"
+        );
+        // A raw-constructed Any(Rights::EMPTY) — unmintable through
+        // RightsRequirement::any — must not pass dispatch vacuously.
+        assert!(
+            !RightsRequirement::Any(Rights::EMPTY)
+                .satisfied_by(ObjType::CHANNEL, ObjType::CHANNEL.vocabulary()),
+            "an empty required mask never satisfies"
+        );
+        // An out-of-vocabulary mask on the operand of an On requirement for
+        // the *right* type still fails: the vocabulary check precedes the
+        // rights compare.
+        assert!(
+            !RightsRequirement::on(ObjType::PORT, Rights::PORT_WAIT)
+                .satisfied_by(ObjType::PORT, corrupt)
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "empty rights mask is a vacuous requirement")]
+    fn any_refuses_the_empty_mask() {
+        let _ = RightsRequirement::any(Rights::EMPTY);
     }
 
     #[test]
