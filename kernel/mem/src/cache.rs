@@ -237,20 +237,21 @@ impl<const S: usize, const C: usize, const K: usize> MemArena<S, C, K> {
         let Some(slot_idx) = self.span_of(frame) else {
             return Err(INTERNAL_CORRUPT_STATE.with_detail(frame as u32));
         };
-        let frame_node = self.spans[slot_idx]
-            .as_ref()
-            .expect("index from span_of")
-            .node;
+        let slot = self.spans[slot_idx].as_ref().expect("index from span_of");
+        // Validate against both the buddy's leaf state (catches frames never
+        // allocated, already drained/freed back to the buddy, or reserved/padding)
+        // and every CPU's cache (catches in-cache and cross-CPU double frees)
+        // before mutating or draining anything.
+        if !slot.buddy.is_frame_allocated(frame) || self.cached_anywhere(frame) {
+            return Err(INTERNAL_CORRUPT_STATE.with_detail(frame as u32));
+        }
+        let frame_node = slot.node;
         if Some(frame_node) != self.cpu_node.get(cpu).copied().flatten() {
             return self.free_in_span(slot_idx, frame, 0);
         }
         if self.caches[cpu].is_full() {
             self.drain_half(cpu)?;
             self.stats[cpu].drains += 1;
-        }
-        // Duplicate push would corrupt the cache — a kernel bug, refused.
-        if self.cached_by(cpu, frame) {
-            return Err(INTERNAL_CORRUPT_STATE.with_detail(frame as u32));
         }
         self.caches[cpu].push(frame);
         Ok(())
@@ -282,20 +283,53 @@ impl<const S: usize, const C: usize, const K: usize> MemArena<S, C, K> {
         if order == 0 {
             return self.free_frame(cpu, frame);
         }
+        let order_max = self.spans[slot_idx]
+            .as_ref()
+            .expect("index from span_of")
+            .buddy
+            .order_max();
+        if order > order_max {
+            return Err(ARGUMENT_INVALID_FIELD.with_detail(order as u32));
+        }
+        let block = 1u64 << order;
+        let mut f = frame;
+        while f < frame.saturating_add(block) {
+            if self.cached_anywhere(f) {
+                return Err(INTERNAL_CORRUPT_STATE.with_detail(frame as u32));
+            }
+            f += 1;
+        }
         self.free_in_span(slot_idx, frame, order)
     }
 
-    /// Audit: cache stacks hold no duplicates, and every span's tree and leaf
+    /// Audit: cache stacks hold no duplicates (within or across CPUs), every
+    /// cached frame is allocated in its buddy, and every span's tree and leaf
     /// bitmap agree. O(total frames); tests and debug builds.
     pub fn assert_invariants(&self) {
         for (cpu, cache) in self.caches.iter().enumerate() {
             for i in 0..cache.len() {
-                for j in (i + 1)..cache.len() {
-                    assert_ne!(
-                        cache.slots[i], cache.slots[j],
-                        "frame {} cached twice on cpu {cpu}",
-                        cache.slots[i]
-                    );
+                let frame = cache.slots[i];
+                let slot_idx = self
+                    .span_of(frame)
+                    .expect("cached frame must belong to a span");
+                assert!(
+                    self.spans[slot_idx]
+                        .as_ref()
+                        .expect("index from span_of")
+                        .buddy
+                        .is_frame_allocated(frame),
+                    "cached frame {frame} on cpu {cpu} is not allocated in its buddy"
+                );
+                for &dup in &cache.slots[(i + 1)..cache.len()] {
+                    assert_ne!(frame, dup, "frame {frame} cached twice on cpu {cpu}");
+                }
+                for (other_cpu, other) in self.caches.iter().enumerate().skip(cpu + 1) {
+                    for &dup in &other.slots[..other.len()] {
+                        assert_ne!(
+                            frame, dup,
+                            "frame {frame} cached on both cpu {cpu} and cpu {other_cpu}",
+                        );
+                    }
                 }
             }
         }
@@ -332,14 +366,14 @@ impl<const S: usize, const C: usize, const K: usize> MemArena<S, C, K> {
             .free_order(frame, order)
     }
 
-    /// Index of the span containing `frame`, if any.
+    /// Index of the span whose real frames contain `frame`, if any.
     fn span_of(&self, frame: u64) -> Option<usize> {
         for (i, slot) in self.spans[..self.spans_len]
             .iter()
             .enumerate()
             .map(|(i, s)| (i, s.as_ref().expect("spans_len bound")))
         {
-            let end = slot.buddy.base_frame() + (1u64 << slot.buddy.order_max());
+            let end = slot.buddy.base_frame() + slot.buddy.span_frames();
             if frame >= slot.buddy.base_frame() && frame < end {
                 return Some(i);
             }
@@ -347,10 +381,11 @@ impl<const S: usize, const C: usize, const K: usize> MemArena<S, C, K> {
         None
     }
 
-    /// Whether `cpu`'s cache holds `frame`.
-    fn cached_by(&self, cpu: usize, frame: u64) -> bool {
-        let cache = &self.caches[cpu];
-        (0..cache.len()).any(|i| cache.slots[i] == frame)
+    /// Whether any CPU's cache currently holds `frame`.
+    fn cached_anywhere(&self, frame: u64) -> bool {
+        self.caches
+            .iter()
+            .any(|cache| (0..cache.len()).any(|i| cache.slots[i] == frame))
     }
 
     /// Return half of the CPU's cached frames (the LIFO top half) to the buddy.
@@ -563,6 +598,88 @@ mod tests {
         let a = run();
         let b = run();
         assert_eq!(a.buf[..a.len], b.buf[..b.len]);
+    }
+
+    #[test]
+    fn double_free_after_drain_or_cross_node_free_is_refused() {
+        // Reproduces the drain_half aliasing scenario: alloc -> free (cached) ->
+        // drain_half returns frame to buddy -> second free must be refused.
+        let mut arena = arena_2nodes_2cpus();
+        arena.set_refill_batch(4);
+        let mut taken = BlockLog::new();
+        for _ in 0..33 {
+            taken.push(arena.alloc_frame(0).expect("plenty of frames"));
+        }
+        // Freeing 33 frames triggers drain_half on the 33rd, returning the LIFO
+        // top 16 frames (taken[16..32]) back to the buddy.
+        for &f in taken.iter() {
+            arena.free_frame(0, f).unwrap();
+        }
+        assert_eq!(arena.stats(0).unwrap().drains, 1);
+        let drained_frame = taken.buf[31];
+        assert_eq!(
+            arena.free_frame(0, drained_frame),
+            Err(INTERNAL_CORRUPT_STATE.with_detail(drained_frame as u32)),
+            "a frame already drained back to the buddy must not be re-cached"
+        );
+
+        // Cross-node free returns the frame straight to node 0's buddy; freeing
+        // it again on cpu 0 (local node) must also be refused.
+        let f = arena.alloc_frame(0).unwrap();
+        arena.free_frame(1, f).unwrap();
+        assert_eq!(
+            arena.free_frame(0, f),
+            Err(INTERNAL_CORRUPT_STATE.with_detail(f as u32))
+        );
+        arena.assert_invariants();
+    }
+
+    #[test]
+    fn never_allocated_padding_and_cross_cpu_cached_frees_are_refused() {
+        // Non-power-of-two span of 5 frames (padded to 8: frames 5, 6, 7 are padding).
+        let mut map = RegionMap::<4>::new();
+        map.add(region(0, 5 * FRAME_BYTES, 0)).unwrap();
+        let plan = map.plan();
+        let mut arena = MemArena::<2, 2, 4>::from_plan(&plan).unwrap();
+        arena.bind_cpu(0, NodeId(0)).unwrap();
+        arena.bind_cpu(1, NodeId(0)).unwrap();
+        arena.set_refill_batch(1);
+
+        // Never-allocated real frame and padding frame are both refused.
+        assert_eq!(
+            arena.free_frame(0, 0),
+            Err(INTERNAL_CORRUPT_STATE.with_detail(0))
+        );
+        assert_eq!(
+            arena.free_frame(0, 5),
+            Err(INTERNAL_CORRUPT_STATE.with_detail(5))
+        );
+
+        // Fill cpu 0's cache completely (cap 4), then attempt a duplicate free
+        // of an already-cached frame: must refuse without draining.
+        let mut taken = [0u64; 4];
+        for slot in &mut taken {
+            *slot = arena.alloc_frame(0).unwrap();
+        }
+        for &f in &taken {
+            arena.free_frame(0, f).unwrap();
+        }
+        assert_eq!(arena.stats(0).unwrap().drains, 0);
+        assert_eq!(
+            arena.free_frame(0, taken[3]),
+            Err(INTERNAL_CORRUPT_STATE.with_detail(taken[3] as u32))
+        );
+        assert_eq!(
+            arena.stats(0).unwrap().drains,
+            0,
+            "refused duplicate free must not drain the cache"
+        );
+        // Cross-CPU duplicate free of a frame sitting in cpu 0's cache is refused.
+        assert_eq!(
+            arena.free_frame(1, taken[0]),
+            Err(INTERNAL_CORRUPT_STATE.with_detail(taken[0] as u32))
+        );
+        arena.assert_invariants();
     }
 
     /// Fixed-capacity log of frames; the tests stay allocation-free in

@@ -376,6 +376,21 @@ impl NodeBuddy {
         true
     }
 
+    /// Whether `frame` is currently allocated by this buddy (within the real
+    /// span, marked used, and neither reserved nor padding). Used by the
+    /// per-CPU cache layer to enforce the same double-free and reserved-frame
+    /// refusal contract on its fast path.
+    #[must_use]
+    pub fn is_frame_allocated(&self, frame: u64) -> bool {
+        let Some(off) = frame.checked_sub(self.base_frame) else {
+            return false;
+        };
+        if off >= self.span_frames {
+            return false;
+        }
+        self.used_bit(frame) && !self.is_reserved(frame)
+    }
+
     /// Full audit of the allocator's invariants. O(tree size); for tests and
     /// debug builds.
     ///
