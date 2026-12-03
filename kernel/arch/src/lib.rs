@@ -20,6 +20,7 @@ pub mod font;
 pub mod limine;
 pub mod paging;
 pub mod serial;
+pub mod tsc;
 
 use core::fmt;
 
