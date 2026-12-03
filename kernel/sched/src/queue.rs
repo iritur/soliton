@@ -1,0 +1,636 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! Per-CPU run queue (architecture §3.5): insert with wake-up credit clamped
+//! to one slice, EEVDF pick over a time-ordered structure, class gating
+//! (real-time EDF first, then default, background only when no default is
+//! eligible — the lending rule — and idle last), slice accounting on advance.
+//!
+//! The queue keeps its entries sorted by `(vruntime, id)` — the eligible-time
+//! axis. That is the time-ordered structure: insert is a binary search plus
+//! shift, pick is a scan in that order for the best eligible key, and the
+//! weighted-average virtual time is recomputed per operation. All O(n) with
+//! n <= CAP: this is the reference model for the real kernel's augmented tree;
+//! that swap is to be measured, not assumed (ADR-007 reversal).
+
+use crate::eevdf;
+use crate::task::{Class, SchedTask, TaskId};
+use sol_abi::{ADMISSION_NOT_HELD, ARGUMENT_INVALID_FIELD, RESOURCE_RING_FULL, SolError};
+
+/// What happened to the CPU's current task after time advanced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdvanceOutcome {
+    /// The current task holds the CPU: `remaining` ticks of its slice left.
+    Running {
+        /// The task still running.
+        task: TaskId,
+        /// Ticks of slice left before expiry.
+        remaining: u64,
+    },
+    /// The current task's slice ran out; it is requeued and the CPU needs a
+    /// new pick.
+    SliceExpired {
+        /// The expired task, now back in the queue.
+        task: TaskId,
+    },
+}
+
+/// A per-CPU run queue. Kernel state is per-CPU (I4): a `RunQueue` is owned by
+/// one CPU and reached only through it — no shared word anywhere.
+pub struct RunQueue<const CAP: usize = 64> {
+    /// Queued (not running) tasks, sorted by `(vruntime, id)`.
+    entries: [Option<SchedTask>; CAP],
+    len: usize,
+    /// The task holding the CPU, with the tick it started.
+    current: Option<SchedTask>,
+    picked_at: u64,
+    /// Ticks the current task has run since its pick (slice accounting).
+    ran_ticks: u64,
+}
+
+impl<const CAP: usize> Default for RunQueue<CAP> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const CAP: usize> RunQueue<CAP> {
+    /// An empty queue.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            entries: [None; CAP],
+            len: 0,
+            current: None,
+            picked_at: 0,
+            ran_ticks: 0,
+        }
+    }
+
+    /// Number of queued (not running) tasks.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether no task is queued (the running task does not count).
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// The task holding the CPU, if any.
+    #[must_use]
+    pub const fn current_id(&self) -> Option<TaskId> {
+        match self.current {
+            Some(t) => Some(t.id()),
+            None => None,
+        }
+    }
+
+    /// Weighted-average virtual time over every runnable task (queued plus
+    /// current) — the queue's virtual time. EEVDF math reference point.
+    pub fn avg_vruntime(&self) -> i64 {
+        let mut acc: [(i64, u32); CAP] = [(0, 0); CAP];
+        let mut n = 0;
+        for t in self.entries.iter().flatten() {
+            acc[n] = (t.vruntime(), t.weight());
+            n += 1;
+        }
+        if let Some(t) = self.current {
+            acc[n] = (t.vruntime(), t.weight());
+            n += 1;
+        }
+        eevdf::weighted_avg(&acc[..n])
+    }
+
+    // ---- mutators ---------------------------------------------------------
+
+    /// Enqueue a task.
+    ///
+    /// Refusals: a full queue → `RESOURCE_RING_FULL` (detail: the capacity);
+    /// a real-time task without an admission grant → `ADMISSION_NOT_HELD`
+    /// (detail: the task id) — the run queue is the boundary that keeps
+    /// un-admitted RT out, because `RtGrant` cannot be forged outside the
+    /// crate. The wake-up credit is clamped: a waking task may credit itself
+    /// at most one slice of virtual-runtime catch-up
+    /// (`v = max(v, avg - slice*W/w)`), the Linux `place_entity` rule, so a
+    /// long sleeper cannot demand unbounded service.
+    pub fn insert(&mut self, task: SchedTask) -> Result<(), SolError> {
+        if self.len == CAP {
+            return Err(RESOURCE_RING_FULL.with_detail(CAP as u32));
+        }
+        if matches!(task.class(), Class::RealTime) && !task.is_admitted_rt() {
+            return Err(ADMISSION_NOT_HELD.with_detail(task.id().0 as u32));
+        }
+        let avg = self.avg_vruntime();
+        let credit = eevdf::deadline_increment(task.slice(), task.weight());
+        let floor = avg.saturating_sub(credit);
+        let placed = if task.vruntime() < floor {
+            task.with_vruntime(floor)
+        } else {
+            task
+        };
+        self.sorted_insert(placed);
+        Ok(())
+    }
+
+    /// Remove a task (it blocked or exited). Searches the queue and the
+    /// current task. Refusal: unknown id → `ARGUMENT_INVALID_FIELD` (detail:
+    /// the id, truncated).
+    pub fn dequeue(&mut self, id: TaskId) -> Result<SchedTask, SolError> {
+        for i in 0..self.len {
+            if self.entries[i].map(|t| t.id()) == Some(id) {
+                let task = self.entries[i].take().expect("matched id");
+                self.compact_after(i);
+                return Ok(task);
+            }
+        }
+        if self.current.map(|t| t.id()) == Some(id) {
+            let task = self.current.take().expect("matched id");
+            self.picked_at = 0;
+            self.ran_ticks = 0;
+            return Ok(task);
+        }
+        Err(ARGUMENT_INVALID_FIELD.with_detail(id.0 as u32))
+    }
+
+    /// Advance time on the current task: accrue weight-normalized virtual
+    /// runtime for the ticks since pick, and requeue the task once its slice
+    /// expires. Refusal: no current task → `ARGUMENT_INVALID_FIELD`.
+    pub fn advance(&mut self, env: &impl crate::env::SchedEnv) -> Result<AdvanceOutcome, SolError> {
+        let Some(task) = self.current else {
+            return Err(ARGUMENT_INVALID_FIELD.with_detail(0));
+        };
+        let now = env.ticks();
+        let dt = now.saturating_sub(self.picked_at);
+        // Incremental accrual: vruntime grows by exactly the weight-normalized
+        // ticks run since the last accounting point, while `ran_ticks`
+        // accumulates the whole slice usage since the pick.
+        let accrued = eevdf::deadline_increment(dt, task.weight());
+        let task = task.advance_vruntime(accrued as u64);
+        self.picked_at = now;
+        self.ran_ticks += dt;
+        let id = task.id();
+        if self.ran_ticks >= task.slice() {
+            self.sorted_insert(task);
+            self.current = None;
+            self.picked_at = 0;
+            self.ran_ticks = 0;
+            Ok(AdvanceOutcome::SliceExpired { task: id })
+        } else {
+            self.current = Some(task);
+            let remaining = task.slice() - self.ran_ticks;
+            Ok(AdvanceOutcome::Running {
+                task: id,
+                remaining,
+            })
+        }
+    }
+
+    /// Preempt the current task now (an RT arrival, for instance): accrue its
+    /// partial slice, requeue it, and hand the CPU back to the caller for a
+    /// fresh class-gated pick. Refusal: no current task.
+    pub fn preempt(&mut self, env: &impl crate::env::SchedEnv) -> Result<Option<TaskId>, SolError> {
+        match self.advance(env) {
+            // Slice-expired or still running: either way the task was
+            // accounted; the Running case only stays current inside advance,
+            // so force the requeue here.
+            Ok(AdvanceOutcome::Running { task, .. }) => {
+                if let Some(t) = self.current.take() {
+                    self.sorted_insert(t);
+                    self.picked_at = 0;
+                    self.ran_ticks = 0;
+                }
+                Ok(Some(task))
+            }
+            Ok(AdvanceOutcome::SliceExpired { task }) => Ok(Some(task)),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Class-gated pick: real-time earliest-deadline first, then the EEVDF
+    /// best key among eligible default tasks, then background (which lends
+    /// the CPU whenever any default task is eligible), then idle. Returns the
+    /// picked task's id and installs it as current; `None` when nothing is
+    /// queued or the current task still holds the CPU.
+    ///
+    /// Eligibility is `v <= avg`, with `avg` computed over default and
+    /// background entries only — real-time runs EDF (no virtual time) and
+    /// idle has no fairness obligation.
+    pub fn pick(&mut self, env: &impl crate::env::SchedEnv) -> Option<TaskId> {
+        if self.current.is_some() {
+            return self.current_id();
+        }
+        if self.len == 0 {
+            return None;
+        }
+        // Real-time first: earliest absolute deadline, tie by id.
+        let mut rt: Option<(u64, TaskId, usize)> = None;
+        for i in 0..self.len {
+            let t = self.slot(i);
+            if matches!(t.class(), Class::RealTime) {
+                let cand = (t.deadline().unwrap_or(0), t.id(), i);
+                if rt.map(|best| cand < best).unwrap_or(true) {
+                    rt = Some(cand);
+                }
+            }
+        }
+        if let Some((_, _, i)) = rt {
+            return Some(self.install(i, env));
+        }
+        // EEVDF classes: weighted average over default + background.
+        let avg = {
+            let mut acc: [(i64, u32); CAP] = [(0, 0); CAP];
+            let mut n = 0;
+            for i in 0..self.len {
+                let t = self.slot(i);
+                if matches!(t.class(), Class::Default | Class::Background) {
+                    acc[n] = (t.vruntime(), t.weight());
+                    n += 1;
+                }
+            }
+            eevdf::weighted_avg(&acc[..n])
+        };
+        // Defaults first, then background — the lending rule: background
+        // yields whenever a default task is eligible.
+        let mut best_db: Option<(eevdf::EevdfKey, usize)> = None;
+        let mut any_default_eligible = false;
+        let mut best_bg: Option<(eevdf::EevdfKey, usize)> = None;
+        let mut best_idle: Option<(eevdf::EevdfKey, usize)> = None;
+        for i in 0..self.len {
+            let t = self.slot(i);
+            let k = eevdf::key(t.vruntime(), t.slice(), t.weight(), t.id().0);
+            match t.class() {
+                Class::Default => {
+                    if eevdf::is_eligible(t.vruntime(), avg) {
+                        any_default_eligible = true;
+                        if best_db.map(|(bk, _)| k < bk).unwrap_or(true) {
+                            best_db = Some((k, i));
+                        }
+                    }
+                }
+                Class::Background => {
+                    if eevdf::is_eligible(t.vruntime(), avg)
+                        && best_bg.map(|(bk, _)| k < bk).unwrap_or(true)
+                    {
+                        best_bg = Some((k, i));
+                    }
+                }
+                Class::Idle => {
+                    if best_idle.map(|(bk, _)| k < bk).unwrap_or(true) {
+                        best_idle = Some((k, i));
+                    }
+                }
+                Class::RealTime => {}
+            }
+        }
+        if any_default_eligible && let Some((_, i)) = best_db {
+            return Some(self.install(i, env));
+        }
+        if let Some((_, i)) = best_bg {
+            return Some(self.install(i, env));
+        }
+        if let Some((_, i)) = best_idle {
+            return Some(self.install(i, env));
+        }
+        // No default eligible and no eligible background: fall through to the
+        // earliest default debtor (EEVDF advances virtual time until the
+        // earliest eligible time — the min-vruntime task is owed the most).
+        let mut earliest: Option<(i64, TaskId, usize)> = None;
+        for i in 0..self.len {
+            let t = self.slot(i);
+            if matches!(t.class(), Class::Default | Class::Background) {
+                let cand = (t.vruntime(), t.id(), i);
+                if earliest.map(|best| cand < best).unwrap_or(true) {
+                    earliest = Some(cand);
+                }
+            }
+        }
+        if let Some((_, _, i)) = earliest {
+            return Some(self.install(i, env));
+        }
+        None
+    }
+
+    // ---- internals --------------------------------------------------------
+
+    /// Slots `0..len` are dense (`Some`): removals compact immediately.
+    const fn slot(&self, i: usize) -> &SchedTask {
+        self.entries[i].as_ref().expect("dense below len")
+    }
+
+    /// Install slot `i`'s task as current at `env`'s now, compacting the slot.
+    fn install(&mut self, i: usize, env: &impl crate::env::SchedEnv) -> TaskId {
+        let task = self.entries[i].take().expect("dense below len");
+        self.compact_after(i);
+        self.picked_at = env.ticks();
+        self.ran_ticks = 0;
+        self.current = Some(task);
+        task.id()
+    }
+
+    /// Keep `entries[0..len]` dense and sorted after removing slot `i`.
+    fn compact_after(&mut self, i: usize) {
+        let mut j = i;
+        while j + 1 < self.len {
+            self.entries[j] = self.entries[j + 1].take();
+            j += 1;
+        }
+        self.len -= 1;
+    }
+
+    /// Sorted insert by `(vruntime, id)` — binary search, then shift right.
+    fn sorted_insert(&mut self, task: SchedTask) {
+        debug_assert!(self.len < CAP, "insert on a full queue");
+        let mut lo = 0usize;
+        let mut hi = self.len;
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            let existing = self.slot(mid);
+            let existing_key = (existing.vruntime(), existing.id().0);
+            if existing_key < (task.vruntime(), task.id().0) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let pos = lo;
+        let mut j = self.len;
+        while j > pos {
+            self.entries[j] = self.entries[j - 1].take();
+            j -= 1;
+        }
+        self.entries[pos] = Some(task);
+        self.len += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::env::FixedEnv;
+    use crate::rt::{RtAdmission, RtRequest};
+    use crate::task::weight;
+
+    const A: TaskId = TaskId(1);
+    const B: TaskId = TaskId(2);
+    const C: TaskId = TaskId(3);
+    const RT: TaskId = TaskId(9);
+
+    type Q = RunQueue<8>;
+
+    fn env(now: u64) -> FixedEnv {
+        FixedEnv::new(now, 0)
+    }
+
+    #[test]
+    fn empty_queue_picks_nothing_and_reports_current() {
+        let mut q = Q::new();
+        assert!(q.is_empty());
+        assert_eq!(q.pick(&env(0)), None);
+        assert_eq!(q.current_id(), None);
+        assert!(q.advance(&env(1)).is_err(), "no current task to advance");
+    }
+
+    #[test]
+    fn insertion_order_is_the_vruntime_order_and_pick_prefers_owed_service() {
+        let mut q = Q::new();
+        // B carries older debt (smaller vruntime) than A.
+        q.insert(SchedTask::default_class(A, 100).with_vruntime(500))
+            .unwrap();
+        q.insert(SchedTask::default_class(B, 100).with_vruntime(100))
+            .unwrap();
+        assert_eq!(q.len(), 2);
+        // Equal weights, so eligibility matches: B (older debt, same slice
+        // request) has the earlier deadline via the vruntime tie-break…
+        let picked = q.pick(&env(0)).expect("two tasks queued");
+        assert_eq!(picked, B, "the task owed the most runs first");
+        assert_eq!(q.current_id(), Some(B));
+        // Pick again with a current task: it holds the CPU.
+        assert_eq!(q.pick(&env(1)), Some(B));
+        assert_eq!(q.len(), 1);
+    }
+
+    #[test]
+    fn equal_vruntime_earlier_deadline_runs_first() {
+        let mut q = Q::new();
+        // Same vruntime: the tighter slice request (latency-sensitive) wins.
+        q.insert(SchedTask::default_class(A, 1000).with_vruntime(0))
+            .unwrap();
+        q.insert(SchedTask::default_class(B, 100).with_vruntime(0))
+            .unwrap();
+        assert_eq!(
+            q.pick(&env(0)),
+            Some(B),
+            "the 100-tick slice request beats 1000"
+        );
+        // Same slice, same vruntime: the heavier weight wins.
+        let mut q = Q::new();
+        q.insert(SchedTask::default_class(A, 100).with_vruntime(0))
+            .unwrap();
+        q.insert(
+            SchedTask::default_class(B, 100)
+                .with_vruntime(0)
+                .with_weight(4096),
+        )
+        .unwrap();
+        assert_eq!(
+            q.pick(&env(0)),
+            Some(B),
+            "the heavier task accrues vruntime slower"
+        );
+    }
+
+    #[test]
+    fn slice_expiry_accrues_vruntime_and_requeues() {
+        let mut q = Q::new();
+        q.insert(SchedTask::default_class(A, 100).with_vruntime(0))
+            .unwrap();
+        assert_eq!(q.pick(&env(10)), Some(A));
+        // Run for 99 ticks: still within the 100-tick slice.
+        let outcome = q.advance(&env(109)).expect("current exists");
+        assert_eq!(
+            outcome,
+            AdvanceOutcome::Running {
+                task: A,
+                remaining: 1
+            }
+        );
+        // One more tick expires the slice: 100 ticks at base weight = 100
+        // weight-normalized units of virtual runtime.
+        let outcome = q.advance(&env(110)).expect("current exists");
+        assert_eq!(outcome, AdvanceOutcome::SliceExpired { task: A });
+        assert_eq!(q.len(), 1, "the expired task is requeued");
+        assert_eq!(q.current_id(), None);
+        assert_eq!(q.avg_vruntime(), 100, "virtual time advanced by the slice");
+    }
+
+    #[test]
+    fn wake_up_credit_is_clamped_to_one_slice() {
+        let mut q = Q::new();
+        q.insert(SchedTask::default_class(A, 100).with_vruntime(10_000))
+            .unwrap();
+        // A task with enormous historical debt wakes: it may credit itself at
+        // most one slice of catch-up (100 ticks at base weight = 100 units),
+        // so it lands at 10_000 - 100, not at its sleeping -10_000.
+        q.insert(SchedTask::default_class(B, 100).with_vruntime(-10_000))
+            .unwrap();
+        // Without the clamp the average would be (10_000 + (-10_000)) / 2 = 0;
+        // with it, (10_000 + 9_900) / 2 = 9_950.
+        assert_eq!(q.avg_vruntime(), 9_950, "credit capped at one slice");
+    }
+
+    #[test]
+    fn real_time_preempts_everything_by_deadline() {
+        let mut admission = RtAdmission::new();
+        let (grant, deadline) = admission.admit(RtRequest::new(10, 5).unwrap(), 0).unwrap();
+        let mut q = Q::new();
+        q.insert(SchedTask::default_class(A, 100).with_vruntime(-500))
+            .unwrap();
+        q.insert(SchedTask::real_time(RT, grant, deadline)).unwrap();
+        // RT runs first regardless of virtual-time debt.
+        assert_eq!(q.pick(&env(0)), Some(RT));
+        assert_eq!(q.pick(&env(1)), Some(RT), "RT holds the CPU");
+        // RT keeps the CPU across preempts while it is runnable (EDF): a
+        // preempt requeues it and it wins the next pick again…
+        q.preempt(&env(5)).expect("current exists");
+        assert_eq!(q.pick(&env(5)), Some(RT));
+        // …and the default only runs once the RT task blocks (dequeue).
+        q.dequeue(RT).expect("current RT task");
+        assert_eq!(q.pick(&env(5)), Some(A));
+    }
+
+    #[test]
+    fn an_rt_task_without_a_grant_is_refused_at_the_boundary() {
+        let mut q = Q::new();
+        // Un-admitted RT is refused: the queue is the enforcement boundary.
+        let ungranted = SchedTask::real_time_ungranted(RT, 10);
+        assert_eq!(
+            q.insert(ungranted).err(),
+            Some(ADMISSION_NOT_HELD.with_detail(9))
+        );
+        assert_eq!(q.len(), 0);
+        assert_eq!(q.pick(&env(0)), None);
+    }
+
+    #[test]
+    fn background_lends_whenever_a_default_is_eligible() {
+        let mut q = Q::new();
+        q.insert(SchedTask::background(B, 100)).unwrap();
+        assert_eq!(q.pick(&env(0)), Some(B), "idle CPU: background runs");
+
+        let mut q = Q::new();
+        q.insert(SchedTask::background(B, 100).with_vruntime(-10_000))
+            .unwrap();
+        q.insert(SchedTask::default_class(A, 100).with_vruntime(-10_000))
+            .unwrap();
+        // Both credited to avg - slice; the default is picked, the background
+        // task lends its capacity even though it is owed service too.
+        assert_eq!(q.pick(&env(0)), Some(A));
+    }
+
+    #[test]
+    fn idle_runs_only_when_nothing_else_does() {
+        let mut q = Q::new();
+        q.insert(SchedTask::idle(A, 100)).unwrap();
+        assert_eq!(q.pick(&env(0)), Some(A), "alone in the queue, idle runs");
+
+        let mut q = Q::new();
+        q.insert(SchedTask::idle(A, 100)).unwrap();
+        q.insert(SchedTask::background(B, 100).with_vruntime(-10_000))
+            .unwrap();
+        assert_eq!(q.pick(&env(0)), Some(B), "background outranks idle");
+    }
+
+    #[test]
+    fn dequeue_removes_queued_or_current_and_refuses_unknown_ids() {
+        let mut q = Q::new();
+        q.insert(SchedTask::default_class(A, 100)).unwrap();
+        q.insert(SchedTask::default_class(B, 100)).unwrap();
+        let picked = q.pick(&env(0)).unwrap();
+        assert_eq!(q.len(), 1);
+        // Dequeue the queued task.
+        let removed = q.dequeue(B).expect("queued");
+        assert_eq!(removed.id(), B);
+        assert_eq!(q.len(), 0);
+        // Dequeue the current task.
+        let removed = q.dequeue(picked).expect("current");
+        assert_eq!(removed.id(), picked);
+        assert_eq!(q.current_id(), None);
+        // Unknown id refused.
+        assert_eq!(
+            q.dequeue(C).err(),
+            Some(ARGUMENT_INVALID_FIELD.with_detail(3))
+        );
+    }
+
+    #[test]
+    fn full_queue_refuses_with_capacity_detail() {
+        let mut q = RunQueue::<2>::new();
+        q.insert(SchedTask::default_class(A, 10)).unwrap();
+        q.insert(SchedTask::default_class(B, 10)).unwrap();
+        assert_eq!(
+            q.insert(SchedTask::default_class(C, 10)).err(),
+            Some(RESOURCE_RING_FULL.with_detail(2))
+        );
+    }
+
+    #[test]
+    fn preempt_requeues_mid_slice() {
+        let mut q = Q::new();
+        q.insert(SchedTask::default_class(A, 1000).with_vruntime(0))
+            .unwrap();
+        assert_eq!(q.pick(&env(0)), Some(A));
+        // 10 ticks in, preempt: partial vruntime accrued (10 units), task
+        // requeued, CPU free.
+        let preempted = q.preempt(&env(10)).expect("current exists");
+        assert_eq!(preempted, Some(A));
+        assert_eq!(q.current_id(), None);
+        assert_eq!(q.avg_vruntime(), 10, "only the partial slice accrued");
+        assert_eq!(q.pick(&env(10)), Some(A), "it is picked again immediately");
+    }
+
+    #[test]
+    fn two_equal_tasks_alternate_and_stay_fair() {
+        // The EEVDF fairness property: two equal-weight tasks with equal
+        // slice requests split the CPU within one slice of proportionality.
+        let mut q = Q::new();
+        q.insert(SchedTask::default_class(A, 10).with_vruntime(-5))
+            .unwrap();
+        q.insert(SchedTask::default_class(B, 10).with_vruntime(-5))
+            .unwrap();
+        let mut now = 0;
+        let mut a_ticks = 0u64;
+        let mut b_ticks = 0u64;
+        for _ in 0..40 {
+            let picked = q.pick(&env(now)).expect("runnable tasks");
+            let slice = q.slice_of(picked);
+            now += slice;
+            if picked == A {
+                a_ticks += slice;
+            } else {
+                b_ticks += slice;
+            }
+            let outcome = q.advance(&env(now)).expect("current exists");
+            assert_eq!(outcome, AdvanceOutcome::SliceExpired { task: picked });
+        }
+        assert_eq!(a_ticks, b_ticks, "equal tasks must alternate exactly");
+        let _ = weight::BASE;
+    }
+
+    impl Q {
+        // Test-only: the slice of the task with `id` (crate-internal state).
+        fn slice_of(&self, id: TaskId) -> u64 {
+            if let Some(t) = self.current
+                && t.id() == id
+            {
+                return t.slice();
+            }
+            for t in self.entries[..self.len].iter().flatten() {
+                if t.id() == id {
+                    return t.slice();
+                }
+            }
+            unreachable!("task not in queue")
+        }
+    }
+}

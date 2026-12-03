@@ -203,6 +203,21 @@ impl SchedTask {
         self.deadline = Some(deadline);
     }
 
+    /// Test-only: an RT-class task with no grant, for verifying that the run
+    /// queue refuses it at the boundary.
+    #[cfg(test)]
+    pub(crate) const fn real_time_ungranted(id: TaskId, deadline: u64) -> Self {
+        Self {
+            id,
+            class: Class::RealTime,
+            weight: weight::BASE,
+            slice: 1,
+            deadline: Some(deadline),
+            vruntime: 0,
+            grant: None,
+        }
+    }
+
     /// Whether this is an admitted real-time task.
     ///
     /// Used by the run queue to refuse an RT task that arrives without a
