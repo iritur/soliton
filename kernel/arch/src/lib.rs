@@ -19,6 +19,7 @@ pub mod cpuid;
 pub mod fb;
 pub mod font;
 pub mod gdt;
+pub mod idt;
 pub mod limine;
 pub mod paging;
 pub mod serial;
