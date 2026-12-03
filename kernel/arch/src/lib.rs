@@ -14,10 +14,17 @@
 #[cfg(test)]
 extern crate std;
 
+pub mod apic;
+pub mod cpuid;
 pub mod fb;
 pub mod font;
+pub mod gdt;
+pub mod idt;
 pub mod limine;
+pub mod paging;
+pub mod percpu;
 pub mod serial;
+pub mod tsc;
 
 use core::fmt;
 

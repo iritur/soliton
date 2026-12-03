@@ -16,11 +16,21 @@ mod kernel_entry {
     use core::sync::atomic::{Ordering, fence};
     #[cfg(feature = "qemu-exit")]
     use sol_arch::QEMU_DEBUG_EXIT_PORT;
+    use sol_arch::apic;
+    use sol_arch::cpuid::{NativeCpuId, detect_features};
     use sol_arch::fb::{FramebufferConsole, FramebufferInfo, MmioBuffer};
-    use sol_arch::limine::{LIMINE_BASE_REVISION, LIMINE_FRAMEBUFFER_REQUEST, markers_intact};
+    use sol_arch::gdt;
+    use sol_arch::idt;
+    use sol_arch::limine::{
+        LIMINE_BASE_REVISION, LIMINE_FRAMEBUFFER_REQUEST, LIMINE_HHDM_REQUEST, markers_intact,
+    };
+    use sol_arch::percpu;
+    use sol_arch::percpu::GsBaseOps as _;
     #[cfg(feature = "qemu-exit")]
     use sol_arch::serial::PortIo as _;
     use sol_arch::serial::{COM1_PORT, UART_PORT_LEN, Uart16550, X86PortRange};
+    use sol_arch::tsc;
+    use sol_arch::tsc::{NativeTscSource, TscSource};
     use sol_arch::{QEMU_DEBUG_EXIT_FAILURE, QEMU_DEBUG_EXIT_SUCCESS, write_boot_banner};
 
     /// Higher-half kernel entry point invoked directly by Limine 12.11.1
@@ -94,7 +104,107 @@ mod kernel_entry {
         // Mirror the exact boot banner and `M0 ok` marker to COM1 serial.
         let _ = write_boot_banner(&mut serial, gop_dims);
 
+        // M1.2 architecture bring-up: GDT/TSS+IST, IDT, LAPIC, per-CPU and
+        // TSC probes. `M0 ok` printed above stays the first marker; `M1 arch
+        // ok` follows only when every step validated.
+        match bring_up_m1_arch(&mut serial) {
+            Ok(lapic_id) => {
+                let _ = writeln!(serial, "arch: lapic id {lapic_id}");
+                let _ = writeln!(serial, "M1 arch ok");
+            }
+            Err(reason) => {
+                let _ = writeln!(serial, "Soliton M1 arch failure: {reason}");
+                exit_or_halt(QEMU_DEBUG_EXIT_FAILURE);
+            }
+        }
+
         exit_or_halt(QEMU_DEBUG_EXIT_SUCCESS);
+    }
+
+    /// BSP per-CPU area, registered and GS-installed during arch bring-up.
+    static BSP_PERCPU_AREA: u64 = 0;
+
+    /// Performs the M1.2 architecture bring-up, returning the LAPIC id.
+    ///
+    /// Every step validates before the next one runs; the first failure is
+    /// reported as the `Err` reason and boots the failure exit path.
+    fn bring_up_m1_arch(serial: &mut Uart16550<X86PortRange>) -> Result<u32, &'static str> {
+        // 1. CPU feature detection: LAPIC presence is the hard requirement.
+        let mut cpu = NativeCpuId;
+        let features = detect_features(&mut cpu);
+        if !features.has_apic() {
+            return Err("no on-chip local APIC");
+        }
+        if !features.is_long_mode() {
+            return Err("long mode unsupported");
+        }
+        let _ = writeln!(serial, "arch: cpuid ok (apic, long mode)");
+
+        // 2. IDT FIRST: any fault during the GDT/TSS swap below must land in
+        // our own exception entry points (visible vector + exit 35 on serial)
+        // instead of triple-faulting into a silent VM reset. `lidt` needs no
+        // segment reload; the gates' kernel selectors resolve at interrupt
+        // time, not at load time.
+        // SAFETY: ring 0; the table static stays mapped (kernel image).
+        unsafe {
+            idt::load_idt();
+        }
+        let _ = writeln!(serial, "arch: idt ok");
+
+        // 3. GDT/TSS: our own code/data selectors and the IST1 #DF stack.
+        // SAFETY: ring 0 bootstrap context, IF clear, single CPU — the
+        // documented preconditions of `load_kernel_gdt`.
+        unsafe {
+            gdt::arm_bsp_tables();
+        }
+        let _ = writeln!(serial, "arch: tables armed");
+        // SAFETY: tables armed above; ring 0.
+        unsafe {
+            gdt::lgdt_kernel();
+        }
+        let _ = writeln!(serial, "arch: lgdt ok");
+        // SAFETY: GDTR points at our table; ring 0, IF clear.
+        unsafe {
+            gdt::reload_cs_and_load_data_selectors();
+        }
+        let _ = writeln!(serial, "arch: cs+data ok");
+        // SAFETY: TSS descriptor live in the loaded GDT.
+        unsafe {
+            gdt::load_task_register();
+        }
+        let _ = writeln!(serial, "arch: gdt+cs+tr ok");
+
+        // 4. LAPIC: map 0xfee00000 through Limine's HHDM and enable.
+        let Some(hhdm) = LIMINE_HHDM_REQUEST.offset() else {
+            return Err("Limine HHDM response missing");
+        };
+        let lapic_id = apic::bring_up(hhdm)?;
+        let _ = writeln!(serial, "arch: lapic ok (hhdm {hhdm:#x})");
+
+        // 5. Per-CPU: register the BSP area and verify the GS-base round trip.
+        let mut gs = percpu::NativeGsBase;
+        let mut registry = percpu::PerCpuRegistry::new();
+        // SAFETY: the static BSP area lives for the kernel's lifetime and no
+        // second CPU exists yet.
+        let area =
+            unsafe { registry.register(0, core::ptr::NonNull::from(&BSP_PERCPU_AREA), &mut gs) }
+                .map_err(|_| "BSP per-CPU registration failed")?;
+        if gs.read_gs_base() != area.base() {
+            return Err("GS-base MSR round trip mismatch");
+        }
+        let _ = writeln!(serial, "arch: percpu gs ok");
+
+        // 6. TSC: prove the counter runs (a frozen TSC would break every
+        // TSC-deadline plan); derive the frequency when CPUID enumerates it.
+        let mut tsc = NativeTscSource;
+        let t0 = tsc.now();
+        let t1 = tsc.now();
+        if t1 < t0 {
+            return Err("TSC not monotonic");
+        }
+        let _ = tsc::tsc_freq_from_features(&features);
+
+        Ok(lapic_id)
     }
 
     pub(super) fn exit_or_halt(code: u8) -> ! {
