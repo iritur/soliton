@@ -129,12 +129,16 @@ pub fn validate_toml(raw: &str) -> Result<ValidatedProfile, String> {
     })
 }
 
-pub fn load(repo_root: &Path, name: &str) -> Result<ValidatedProfile, String> {
-    if name.is_empty()
-        || !name
+/// Profile names become file names under `kernel/profiles/` — `[a-z0-9_-]+` only.
+fn is_valid_profile_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
-    {
+}
+
+pub fn load(repo_root: &Path, name: &str) -> Result<ValidatedProfile, String> {
+    if !is_valid_profile_name(name) {
         return Err(format!("invalid profile name `{name}`"));
     }
     let path = repo_root
@@ -153,8 +157,10 @@ pub fn load(repo_root: &Path, name: &str) -> Result<ValidatedProfile, String> {
 }
 
 pub fn check_all(repo_root: &Path, single: Option<&str>) -> Result<(), String> {
+    // CLI names become file names under kernel/profiles/ — checked here and again in load().
     let names: Vec<String> = match single {
-        Some(n) => vec![n.to_string()],
+        Some(n) if is_valid_profile_name(n) => vec![n.to_string()],
+        Some(n) => return Err(format!("invalid profile name `{n}` (expected [a-z0-9_-]+)")),
         None => vec!["minimal".into(), "desktop".into(), "debug".into()],
     };
     for name in names {

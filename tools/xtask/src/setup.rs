@@ -84,7 +84,16 @@ fn merge_user_config(existing: &str, snippet: &str) -> String {
     }
 }
 
-pub fn run(repo_root: &Path, dry_run: bool) -> Result<(), String> {
+pub fn run(repo_root: &Path) -> Result<(), String> {
+    run_inner(repo_root, false)
+}
+
+/// Dry run prints the plan and writes nothing (keeps argv data off the write path).
+pub fn run_dry(repo_root: &Path) -> Result<(), String> {
+    run_inner(repo_root, true)
+}
+
+fn run_inner(repo_root: &Path, dry_run: bool) -> Result<(), String> {
     let choice = detect_linker();
     let label = choice.unwrap_or("default");
 
