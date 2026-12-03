@@ -37,6 +37,11 @@ pub const LIMINE_FRAMEBUFFER_REQUEST_ID: [u64; 4] = [
     0xa314_8604_f6fa_b11b,
 ];
 
+/// Limine higher-half direct map (HHDM) request ID — grants a fixed virtual
+/// offset that maps *all* physical memory, which is how the LAPIC MMIO page
+/// (physical `0xfee0_0000`) is reached before real paging exists.
+pub const LIMINE_HHDM_REQUEST_ID: [u64; 2] = [0x484f_5344_6d6a_7578, 0x762c_19da_74ec_41c4];
+
 /// Limine `memory_model` tag indicating direct linear RGB pixels.
 pub const LIMINE_FRAMEBUFFER_RGB: u8 = 1;
 
@@ -104,6 +109,62 @@ impl SyncCell<BaseRevision> {
         // SAFETY: `rev_ptr` is derived from `&self`, so it is valid and properly
         // aligned for a volatile `u64` read that observes Limine's pre-boot write.
         unsafe { ptr::read_volatile(rev_ptr) == 0 }
+    }
+}
+
+/// Limine higher-half direct map response (`struct limine_hhdm_response`).
+#[repr(C)]
+pub struct HhdmResponse {
+    pub revision: u64,
+    /// Virtual offset to add to any physical address for kernel-mode access.
+    pub offset: u64,
+}
+
+/// Limine HHDM request (`struct limine_hhdm_request`).
+#[repr(C)]
+pub struct HhdmRequest {
+    pub id: [u64; 2],
+    pub revision: u64,
+    pub response: *const HhdmResponse,
+}
+
+impl HhdmRequest {
+    /// Constructs a revision-0 HHDM request with a null response slot.
+    pub const fn new() -> Self {
+        Self {
+            id: LIMINE_HHDM_REQUEST_ID,
+            revision: 0,
+            response: ptr::null(),
+        }
+    }
+}
+
+impl Default for HhdmRequest {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SyncCell<HhdmRequest> {
+    /// Volatile-loads the bootloader-populated HHDM offset.
+    ///
+    /// Returns `None` when Limine left the response pointer null (protocol
+    /// violation — base revision 3 always answers the HHDM request).
+    pub fn offset(&self) -> Option<u64> {
+        let req_ptr = self.as_ptr();
+        // SAFETY: `req_ptr` comes from `&self`, so projecting to `response`
+        // stays within the same valid, aligned `HhdmRequest` allocation.
+        let resp_field = unsafe { &raw const (*req_ptr).response };
+        // SAFETY: aligned pointer-sized volatile read of the response slot.
+        let resp_ptr = unsafe { ptr::read_volatile(resp_field) };
+        if resp_ptr.is_null() {
+            return None;
+        }
+        // SAFETY: non-null response points to a Limine-populated, aligned
+        // `HhdmResponse` that stays alive for the kernel's lifetime.
+        let offset_ptr = unsafe { &raw const (*resp_ptr).offset };
+        // SAFETY: aligned volatile read of the offset field.
+        Some(unsafe { ptr::read_volatile(offset_ptr) })
     }
 }
 
@@ -284,6 +345,12 @@ pub static LIMINE_FRAMEBUFFER_REQUEST: SyncCell<FramebufferRequest> =
 #[cfg(target_os = "none")]
 #[used]
 #[unsafe(no_mangle)]
+#[unsafe(link_section = ".limine_requests")]
+pub static LIMINE_HHDM_REQUEST: SyncCell<HhdmRequest> = SyncCell::new(HhdmRequest::new());
+
+#[cfg(target_os = "none")]
+#[used]
+#[unsafe(no_mangle)]
 #[unsafe(link_section = ".limine_requests_end")]
 pub static LIMINE_REQUESTS_END_MARKER: SyncCell<[u64; 2]> =
     SyncCell::new(LIMINE_REQUESTS_END_MAGIC);
@@ -340,7 +407,6 @@ mod tests {
         assert_eq!(align_of::<BaseRevision>(), 8);
         assert_eq!(offset_of!(BaseRevision, magic), 0);
         assert_eq!(offset_of!(BaseRevision, revision), 16);
-
         assert_eq!(size_of::<FramebufferRequest>(), 48);
         assert_eq!(offset_of!(FramebufferRequest, id), 0);
         assert_eq!(offset_of!(FramebufferRequest, revision), 32);
@@ -366,6 +432,39 @@ mod tests {
         assert_eq!(offset_of!(Framebuffer, blue_mask_shift), 40);
         assert_eq!(offset_of!(Framebuffer, edid_size), 48);
         assert_eq!(offset_of!(Framebuffer, edid), 56);
+    }
+
+    #[test]
+    fn hhdm_request_layout_and_response_read() {
+        assert_eq!(
+            LIMINE_HHDM_REQUEST_ID,
+            [0x484f_5344_6d6a_7578, 0x762c_19da_74ec_41c4]
+        );
+        assert_eq!(size_of::<HhdmRequest>(), 32);
+        assert_eq!(offset_of!(HhdmRequest, id), 0);
+        assert_eq!(offset_of!(HhdmRequest, revision), 16);
+        assert_eq!(offset_of!(HhdmRequest, response), 24);
+        assert_eq!(size_of::<HhdmResponse>(), 16);
+        assert_eq!(offset_of!(HhdmResponse, revision), 0);
+        assert_eq!(offset_of!(HhdmResponse, offset), 8);
+
+        // Unpopulated request reads as None.
+        let req = SyncCell::new(HhdmRequest::new());
+        assert!(req.offset().is_none());
+
+        // Simulate Limine populating the response slot.
+        let resp = HhdmResponse {
+            revision: 0,
+            offset: 0xffff_8000_0000_0000,
+        };
+        let req_mut = req.as_mut_ptr();
+        // SAFETY: `req` is local to this test, so field projection stays in bounds.
+        let resp_slot = unsafe { &raw mut (*req_mut).response };
+        // SAFETY: aligned volatile write of a pointer-sized slot owned by this test.
+        unsafe {
+            ptr::write_volatile(resp_slot, ptr::from_ref(&resp));
+        }
+        assert_eq!(req.offset(), Some(0xffff_8000_0000_0000));
     }
 
     #[test]
