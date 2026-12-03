@@ -29,6 +29,10 @@ pub enum Class {
 
 /// Weight constants for the classes that do not choose their own.
 pub mod weight {
+    /// Minimum admissible EEVDF weight.
+    pub const MIN: u32 = 1;
+    /// Maximum admissible EEVDF weight (`2^20 - 1`).
+    pub const MAX: u32 = 1_048_575;
     /// Weight of the reference task (nice 0 in Linux's scale).
     pub const BASE: u32 = 1024;
     /// Idle class weight.
@@ -129,7 +133,13 @@ impl SchedTask {
     /// raises it; the request itself stays explicit at the call site.
     #[must_use]
     pub const fn with_weight(self, weight: u32) -> Self {
-        let clamped = if weight == 0 { 1 } else { weight };
+        let clamped = if weight < weight::MIN {
+            weight::MIN
+        } else if weight > weight::MAX {
+            weight::MAX
+        } else {
+            weight
+        };
         Self {
             weight: clamped,
             ..self
@@ -252,17 +262,33 @@ mod tests {
     }
 
     #[test]
-    fn weights_clamp_to_a_nonzero_range() {
-        assert_eq!(SchedTask::default_class(T1, 10).with_weight(0).weight(), 1);
+    fn weights_clamp_to_the_documented_range() {
+        assert_eq!(
+            SchedTask::default_class(T1, 10).with_weight(0).weight(),
+            weight::MIN
+        );
+        assert_eq!(SchedTask::default_class(T1, 10).with_weight(1).weight(), 1);
         assert_eq!(
             SchedTask::default_class(T1, 10).with_weight(2048).weight(),
             2048
         );
         assert_eq!(
             SchedTask::default_class(T1, 10)
+                .with_weight(weight::MAX)
+                .weight(),
+            weight::MAX
+        );
+        assert_eq!(
+            SchedTask::default_class(T1, 10)
+                .with_weight(weight::MAX + 1)
+                .weight(),
+            weight::MAX
+        );
+        assert_eq!(
+            SchedTask::default_class(T1, 10)
                 .with_weight(u32::MAX)
                 .weight(),
-            u32::MAX
+            weight::MAX
         );
     }
 
