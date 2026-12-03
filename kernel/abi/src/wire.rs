@@ -362,17 +362,40 @@ pub const fn epoch_valid(header_epoch: u32, token_epoch: u32) -> bool {
 
 /// Decoded ring geometry, valid only as produced by
 /// [`RingLayout::from_pows`] / [`RingHeader::validate`].
+///
+/// The fields are private by design: an instance is only a *valid* geometry
+/// when a range-checked constructor made it, so unvalidated construction
+/// cannot smuggle in numbers whose products overflow the offset math or the
+/// mapping-length guard.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct RingLayout {
     /// Number of entries (`1 << capacity_pow2`).
-    pub capacity: u64,
+    capacity: u64,
     /// `capacity - 1`; the slot mask.
-    pub mask: u64,
+    mask: u64,
     /// Entry size in bytes (`1 << entry_bytes_pow2`).
-    pub entry_bytes: u64,
+    entry_bytes: u64,
 }
 
 impl RingLayout {
+    /// Number of entries.
+    #[must_use]
+    pub const fn capacity(&self) -> u64 {
+        self.capacity
+    }
+
+    /// The slot mask (`capacity - 1`).
+    #[must_use]
+    pub const fn mask(&self) -> u64 {
+        self.mask
+    }
+
+    /// Entry size in bytes.
+    #[must_use]
+    pub const fn entry_bytes(&self) -> u64 {
+        self.entry_bytes
+    }
+
     /// Decode geometry from the header's powers of two; `None` outside the
     /// closed ranges so untrusted geometry can never produce a layout.
     #[must_use]
@@ -416,11 +439,16 @@ impl RingLayout {
     }
 
     /// The byte offset of the entry at `cursor` inside the ring's entry
-    /// region; `None` if it cannot be represented as a `usize` (only possible
-    /// below 2⁶⁴ bytes of mapping, i.e. never on the Soliton targets).
+    /// region; `None` on overflow or if it cannot be represented as a `usize`
+    /// (only possible below 2⁶⁴ bytes of mapping, i.e. never on the Soliton
+    /// targets — the checked math is belt-and-braces so the guarantee never
+    /// depends on a `from_pows` bound holding).
     #[must_use]
     pub const fn byte_offset(&self, cursor: u64) -> Option<usize> {
-        let offset = self.slot_of(cursor) * self.entry_bytes;
+        let offset = match self.slot_of(cursor).checked_mul(self.entry_bytes) {
+            Some(offset) => offset,
+            None => return None,
+        };
         // `usize::try_from` is not const; compare against the max instead.
         if offset <= usize::MAX as u64 {
             Some(offset as usize)
@@ -457,16 +485,16 @@ impl RingLayout {
         dst: &mut [u8],
     ) -> Option<()> {
         let map_bytes = u64::try_from(ring_bytes.len()).ok()?;
-        let region = self.capacity * self.entry_bytes;
+        let region = self.capacity().checked_mul(self.entry_bytes())?;
         if map_bytes < region {
             return None;
         }
         let distance = Self::distance(producer, read_cursor);
-        if distance == 0 || distance > self.capacity {
+        if distance == 0 || distance > self.capacity() {
             // Empty (0) or the producer has lapped us (corrupt) — no read.
             return None;
         }
-        let entry_bytes = usize::try_from(self.entry_bytes).ok()?;
+        let entry_bytes = usize::try_from(self.entry_bytes()).ok()?;
         let offset = self.byte_offset(read_cursor)?;
         let end = offset.checked_add(entry_bytes)?;
         if dst.len() < entry_bytes || ring_bytes.len() < end {
@@ -505,9 +533,9 @@ mod tests {
     #[test]
     fn layout_decodes_powers_of_two_and_rejects_out_of_range() {
         let layout = RingLayout::from_pows(2, 5).unwrap();
-        assert_eq!(layout.capacity, 4);
-        assert_eq!(layout.mask, 3);
-        assert_eq!(layout.entry_bytes, 32);
+        assert_eq!(layout.capacity(), 4);
+        assert_eq!(layout.mask(), 3);
+        assert_eq!(layout.entry_bytes(), 32);
 
         assert_eq!(RingLayout::from_pows(0, 5), None, "capacity below minimum");
         assert_eq!(RingLayout::from_pows(MAX_CAPACITY_POW2 + 1, 5), None);
@@ -531,7 +559,7 @@ mod tests {
     fn validate_accepts_fresh_ring_and_rejects_corruption() {
         let fresh = RingHeader::new(1, 5, 7);
         let layout = fresh.validate().expect("fresh ring is valid");
-        assert_eq!(layout.capacity, 2);
+        assert_eq!(layout.capacity(), 2);
         assert_eq!(fresh.load_epoch(Ordering::Relaxed), 7);
 
         let bad_magic = RingHeader::new(1, 5, 7);
@@ -695,8 +723,8 @@ mod tests {
         let ring = stamped_region(&[0u8; 64]);
 
         let producer_base = header.load_producer(Ordering::Relaxed);
-        let entry_at = producer_base & layout.mask;
-        let offset = (entry_at * layout.entry_bytes) as usize;
+        let entry_at = producer_base & layout.mask();
+        let offset = (entry_at * layout.entry_bytes()) as usize;
         for cell in &ring[offset..offset + 32] {
             cell.store(0x5A, Ordering::Relaxed);
         }
