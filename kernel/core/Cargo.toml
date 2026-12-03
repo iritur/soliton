@@ -6,6 +6,9 @@ license.workspace = true
 publish.workspace = true
 description = "Kernel core: objects, capabilities, IPC, threads, processes, jobs, rings."
 
+[dependencies]
+sol-abi = { path = "../abi" }
+
 # Allow-list entry (ADR-001). Not inheriting `workspace.lints` is what marks a
 # crate that may use `unsafe`; see kernel/arch/Cargo.toml.
 [lints.rust]

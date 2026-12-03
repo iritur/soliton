@@ -7,19 +7,36 @@
 //! compiled manifest record, and the `sol_syscall!` declaration from which the
 //! dispatcher, the user-space wrappers and the reference table are generated.
 //!
-//! Must not: depend on any other crate, allocate, or contain behaviour.
-//! Status: M1 1.1 in progress — `SolError` wire type & catalogue (`docs/plan/21-roadmap.md`).
+//! Must not: depend on any other crate, allocate, or contain behaviour — with
+//! exactly one carve-out (architecture decision, wave m1-1): the SPSC ring
+//! *wire* — header layout, cursors, epoch, doorbell flag, and the pure
+//! per-access ordering discipline of ADR-004 / `17-architecture.md` §3.4 — is
+//! shared contract and lives in [`wire`], so the kernel and every component
+//! bind one definition of the protocol. Ring *policy* — drain loops, doorbell
+//! wake integration, the emergency panic lane — stays out of this crate and
+//! lands in sol-core (WP 1.3); if policy appears here, move it out (reversal
+//! condition of the carve-out).
+//! Status: M1 1.1 in progress — object types & rights, `DiagRecord` framing,
+//! ring header/access discipline, `sol_syscall!`, `sol_err!`
+//! (`docs/plan/21-roadmap.md`).
 
 #![no_std]
 
 #[cfg(test)]
 extern crate std;
 
+pub mod diag;
 pub mod error;
 pub mod error_gen;
+pub mod object;
+pub mod reference;
+pub mod syscall;
+pub mod wire;
 
 pub use error::{FLAG_CANCELLED, FLAG_PARTIAL, INTERNAL, MAX_WIRE_DOMAIN, SolError};
 pub use error_gen::*;
+pub use object::{OBJ_TYPE_COUNT, ObjType, Rights};
+pub use wire::{RING_MAGIC, RingHeader, RingLayout};
 
 #[cfg(test)]
 mod tests {

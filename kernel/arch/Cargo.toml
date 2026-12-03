@@ -6,6 +6,11 @@ license.workspace = true
 publish.workspace = true
 description = "x86-64 architecture layer: boot, paging, interrupts, SMP, timers, IOMMU."
 
+[dependencies]
+# `no_std` wire ABI: the boot smoke runs the syscall reference-table
+# self-check (M1.1) after arch bring-up.
+sol-abi = { path = "../abi" }
+
 [[bin]]
 name = "soliton-kernel"
 path = "src/main.rs"

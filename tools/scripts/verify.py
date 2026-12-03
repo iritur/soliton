@@ -303,6 +303,8 @@ def _run_t3_profile_boots(
                 "gop: ",
                 "--expect",
                 "M0 ok",
+                "--expect",
+                "M1 abi ok",
                 "--expect-not",
                 "gop: unavailable",
             ]
@@ -355,6 +357,8 @@ def _run_t3_profile_boots(
                         "gop: ",
                         "--expect",
                         "M0 ok",
+                        "--expect",
+                        "M1 abi ok",
                         "--expect-not",
                         "gop: unavailable",
                     ],
