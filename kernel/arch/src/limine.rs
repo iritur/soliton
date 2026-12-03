@@ -40,7 +40,12 @@ pub const LIMINE_FRAMEBUFFER_REQUEST_ID: [u64; 4] = [
 /// Limine higher-half direct map (HHDM) request ID — grants a fixed virtual
 /// offset that maps *all* physical memory, which is how the LAPIC MMIO page
 /// (physical `0xfee0_0000`) is reached before real paging exists.
-pub const LIMINE_HHDM_REQUEST_ID: [u64; 2] = [0x484f_5344_6d6a_7578, 0x762c_19da_74ec_41c4];
+pub const LIMINE_HHDM_REQUEST_ID: [u64; 4] = [
+    LIMINE_COMMON_MAGIC[0],
+    LIMINE_COMMON_MAGIC[1],
+    0x48dc_f1cb_8ad2_b852,
+    0x6398_4e95_9a98_244b,
+];
 
 /// Limine `memory_model` tag indicating direct linear RGB pixels.
 pub const LIMINE_FRAMEBUFFER_RGB: u8 = 1;
@@ -123,7 +128,7 @@ pub struct HhdmResponse {
 /// Limine HHDM request (`struct limine_hhdm_request`).
 #[repr(C)]
 pub struct HhdmRequest {
-    pub id: [u64; 2],
+    pub id: [u64; 4],
     pub revision: u64,
     pub response: *const HhdmResponse,
 }
@@ -438,12 +443,17 @@ mod tests {
     fn hhdm_request_layout_and_response_read() {
         assert_eq!(
             LIMINE_HHDM_REQUEST_ID,
-            [0x484f_5344_6d6a_7578, 0x762c_19da_74ec_41c4]
+            [
+                LIMINE_COMMON_MAGIC[0],
+                LIMINE_COMMON_MAGIC[1],
+                0x48dc_f1cb_8ad2_b852,
+                0x6398_4e95_9a98_244b,
+            ]
         );
-        assert_eq!(size_of::<HhdmRequest>(), 32);
+        assert_eq!(size_of::<HhdmRequest>(), 48);
         assert_eq!(offset_of!(HhdmRequest, id), 0);
-        assert_eq!(offset_of!(HhdmRequest, revision), 16);
-        assert_eq!(offset_of!(HhdmRequest, response), 24);
+        assert_eq!(offset_of!(HhdmRequest, revision), 32);
+        assert_eq!(offset_of!(HhdmRequest, response), 40);
         assert_eq!(size_of::<HhdmResponse>(), 16);
         assert_eq!(offset_of!(HhdmResponse, revision), 0);
         assert_eq!(offset_of!(HhdmResponse, offset), 8);
