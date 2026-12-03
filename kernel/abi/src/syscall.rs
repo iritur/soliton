@@ -1,0 +1,541 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! The syscall surface declared once, in a declarative macro (§3.3 "the
+//! syscall surface is an artefact").
+//!
+//! Every syscall row below carries, in one place: its stable wire id, its
+//! handle-ownership class (`&Handle` borrowed / `Handle` consumed /
+//! `&mut Handle` produced — §3.3 rule one, enforced by the future dispatcher's
+//! signature), the rights each call needs (cross-checked against the
+//! per-type vocabularies of [`crate::object`] at table construction), and
+//! either the ring operation that replaces it on the hot path or the reason
+//! it must exist (§3.3 / F A24). From this one declaration the macro generates
+//! the per-syscall modules, the const reference table, and the docs table.
+//!
+//! The declaration lives exactly here and exactly once: `sol_syscall!` is
+//! exported for that single site (its expansion leans on file-local helper
+//! macros), and wire ids are dense `1..=SYSCALL_COUNT`, append-only.
+
+use crate::object::{ObjType, Rights};
+
+/// How a syscall touches its handle operand (§3.3: "handle ownership is in
+/// the type" — the compiler enforces what Zircon enforces by annotation).
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Ownership {
+    /// `&Handle`: the call reads the handle without changing it.
+    Borrowed,
+    /// `Handle` by value: the call consumes it; the value is dead afterwards
+    /// (a generation-carrying value can never name a new object, §3.3).
+    Consumed,
+    /// `&mut Handle`: the call writes a produced handle into the caller's
+    /// slot (`channel_create`, `channel_recv`, `handle_duplicate` out-params).
+    Produced,
+    /// The call has no handle operand (`thread_exit` acts on the caller).
+    NoHandle,
+}
+
+/// Why a syscall survives ADR-004, in one field: either a ring operation
+/// replaces it on the hot path, or the text states why it must exist.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RingNote {
+    /// On the data path this syscall is replaced by the named ring operation.
+    Replaced(&'static str),
+    /// No ring replaces it; the text is the reason it must exist.
+    Required(&'static str),
+}
+
+/// One rights precondition of a syscall.
+///
+/// [`RightsRequirement::On`] names the object type and is checked against that
+/// type's vocabulary *at table construction* (a rights expression wider than
+/// the vocabulary fails to compile); [`RightsRequirement::Any`] applies to a
+/// handle operand of whatever type it carries (e.g. `DUPLICATE` on
+/// `handle_duplicate`'s source, `TRANSFER` on channel-transferred handles).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RightsRequirement {
+    /// The operand handle, of any type, must carry these rights.
+    Any(Rights),
+    /// A handle of exactly this type must carry these rights.
+    On(ObjType, Rights),
+}
+
+impl RightsRequirement {
+    /// Requirement on a specific type; compile-time cross-check against the
+    /// per-type vocabulary so a syscall can never declare rights the type
+    /// does not define.
+    ///
+    /// # Panics
+    ///
+    /// Panics (also at const-evaluation time, where the syscall table is
+    /// built) if `rights` exceeds `ty`'s vocabulary.
+    #[must_use]
+    pub const fn on(ty: ObjType, rights: Rights) -> Self {
+        if ty.vocabulary().contains(rights) {
+            Self::On(ty, rights)
+        } else {
+            panic!("syscall rights exceed the object type's vocabulary");
+        }
+    }
+
+    /// Requirement on an operand of any type (checked at dispatch against the
+    /// handle's own rights and type vocabulary).
+    #[must_use]
+    pub const fn any(rights: Rights) -> Self {
+        Self::Any(rights)
+    }
+
+    /// The dispatcher's check: does a handle of type `ty` with `rights`
+    /// satisfy this requirement? (Discriminant compare: derived `PartialEq`
+    /// is not const.)
+    #[must_use]
+    pub const fn satisfied_by(self, ty: ObjType, rights: Rights) -> bool {
+        match self {
+            Self::Any(required) => rights.contains(required),
+            Self::On(required_ty, required) => {
+                ty as u8 == required_ty as u8 && rights.contains(required)
+            }
+        }
+    }
+}
+
+/// One row of the generated reference table.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SyscallInfo {
+    /// Stable wire id, dense `1..=SYSCALL_COUNT`, append-only.
+    pub id: u32,
+    /// The declaration name (`handle_close`).
+    pub name: &'static str,
+    /// The signature as the dispatcher and wrappers will spell it.
+    pub signature: &'static str,
+    /// §3.3 handle-ownership class of the call.
+    pub ownership: Ownership,
+    /// Rights the call needs, per [`RightsRequirement`].
+    pub requirements: &'static [RightsRequirement],
+    /// Ring replacement or existence rationale (§3.3 / F A24).
+    pub note: RingNote,
+    /// The declaration's doc comment.
+    pub doc: &'static str,
+}
+
+/// Map the `ring:` kind ident of a declaration row to its [`RingNote`]
+/// variant. File-local: only the `sol_syscall!` expansion uses it.
+macro_rules! ring_variant {
+    (required) => {
+        RingNote::Required
+    };
+    (replaced) => {
+        RingNote::Replaced
+    };
+}
+
+/// Count declaration rows. File-local: only the `sol_syscall!` expansion
+/// uses it.
+macro_rules! sol_syscall_count {
+    () => {
+        0usize
+    };
+    ($head:ident $(, $rest:ident)*) => {
+        1usize + sol_syscall_count!($($rest),*)
+    };
+}
+
+/// Render one declaration row's rights as a single-line docs cell. File-local:
+/// only the `sol_syscall!` expansion uses it. Each requirement is stringified
+/// individually (single-line in the declaration), so the cell never carries a
+/// line break no matter how the declaration is formatted.
+macro_rules! rights_cell {
+    [] => {
+        "&[]"
+    };
+    [$head:expr $(, $tail:expr)* $(,)?] => {
+        concat!("&[", stringify!($head) $(, ", ", stringify!($tail))*, "]")
+    };
+}
+
+/// Declare the syscall surface once (§3.3). Rows are
+/// `name { id, doc, signature, ownership, rights, ring }` where `rights` is a
+/// comma list of [`RightsRequirement`] expressions; expansion emits one module
+/// per syscall, the const reference table, and the docs table.
+///
+/// Requirements are captured one expression each (never one whole slice
+/// expression) so the docs cell is a deterministic single line: `stringify!`
+/// of a multi-element expression preserves whatever line breaks its source
+/// text has.
+///
+/// Intended to be invoked exactly once, in this module: the expansion refers
+/// to file-local helper macros.
+#[macro_export]
+macro_rules! sol_syscall {
+    ( $( $name:ident {
+        id: $id:literal,
+        doc: $doc:literal,
+        signature: $sig:literal,
+        ownership: $own:ident,
+        rights: [ $($req:expr),* $(,)? ],
+        ring: $kind:ident($rtext:literal),
+    } ),* $(,)? ) => {
+        $(
+            #[doc = $doc]
+            pub mod $name {
+                use super::{Ownership, SyscallInfo};
+
+                /// Stable wire id (dense, append-only).
+                pub const ID: u32 = $id;
+                /// Declaration name.
+                pub const NAME: &'static str = stringify!($name);
+                /// §3.3 handle-ownership class.
+                pub const OWNERSHIP: Ownership = Ownership::$own;
+                /// This syscall's row of the reference table.
+                #[must_use]
+                pub const fn info() -> SyscallInfo {
+                    super::TABLE[(ID - 1) as usize]
+                }
+            }
+        )*
+        /// Number of declared syscalls.
+        pub const SYSCALL_COUNT: usize = sol_syscall_count!($($name),*);
+        /// The reference table, generated from the one declaration.
+        pub const TABLE: [SyscallInfo; SYSCALL_COUNT] = [ $(
+            SyscallInfo {
+                id: $id,
+                name: stringify!($name),
+                signature: $sig,
+                ownership: Ownership::$own,
+                requirements: &[ $($req),* ],
+                note: ring_variant!($kind)($rtext),
+                doc: $doc,
+            },
+        )* ];
+        /// The docs table, generated from the same declaration: one markdown
+        /// row per syscall, for `docs/` and tooling to include verbatim.
+        pub const REFERENCE_MD: &'static str = concat!(
+            "| id | syscall | signature | ownership | required rights | hot path |\n",
+            "|----|---------|-----------|-----------|-----------------|----------|\n",
+            $( "| ", stringify!($id),
+               " | `", stringify!($name), "`",
+               " | ", $sig,
+               " | ", stringify!($own),
+               " | ", rights_cell![$($req),*],
+               " | ", stringify!($kind), ": ", $rtext, " |\n", )*
+        );
+    };
+}
+
+// The declaration is kept hand-formatted (one rights expression per line) so
+// that `stringify!` renders single-line cells into REFERENCE_MD.
+#[rustfmt::skip]
+sol_syscall! {
+    handle_close {
+        id: 1,
+        doc: "Close a handle, releasing its kernel reference. The handle value \
+              is dead afterwards and can never name a new object (§3.3).",
+        signature: "handle_close(h: Handle) -> SolError",
+        ownership: Consumed,
+        rights: [],
+        ring: required("handle lifecycle is control-plane work: rare, \
+              correctness-sensitive, and not a data path"),
+    },
+    handle_duplicate {
+        id: 2,
+        doc: "Duplicate a handle into a child handle; rights can only narrow \
+              (§3.2), and the child is revoked with its ancestor.",
+        signature: "handle_duplicate(src: &Handle, out: &mut Handle) -> SolError",
+        ownership: Borrowed,
+        rights: [RightsRequirement::any(Rights::DUPLICATE)],
+        ring: required("lifecycle op preceding every transfer; the derived \
+              child is how narrowed rights propagate"),
+    },
+    process_create {
+        id: 3,
+        doc: "Create a process in a job with an address space to map into.",
+        signature: "process_create(job: &Handle, vmar: &Handle, out: &mut Handle) -> SolError",
+        ownership: Borrowed,
+        rights: [RightsRequirement::on(ObjType::JOB, Rights::JOB_CREATE_PROCESS)],
+        ring: required("component start is one-shot control-plane work"),
+    },
+    thread_create {
+        id: 4,
+        doc: "Create a 1:1 kernel thread in a process, not yet running.",
+        signature: "thread_create(process: &Handle, out: &mut Handle) -> SolError",
+        ownership: Borrowed,
+        rights: [RightsRequirement::on(ObjType::PROCESS, Rights::PROCESS_CREATE_THREAD)],
+        ring: required("thread start is control-plane work"),
+    },
+    thread_exit {
+        id: 5,
+        doc: "Exit the calling thread with a result code. No handle operand.",
+        signature: "thread_exit(code: u64) -> SolError",
+        ownership: NoHandle,
+        rights: [],
+        ring: required("teardown of the calling thread itself; there is no \
+              object operand and no data path"),
+    },
+    channel_create {
+        id: 6,
+        doc: "Create the control-plane message pipe with handle transfer.",
+        signature: "channel_create(out: &mut Handle) -> SolError",
+        ownership: Produced,
+        rights: [],
+        ring: required("creates the control-plane transport itself; the data \
+              path is the Ring the component registers afterwards (§3.4)"),
+    },
+    channel_send {
+        id: 7,
+        doc: "Send a control message on a channel, possibly carrying \
+              handles; every transferred handle needs TRANSFER.",
+        signature: "channel_send(channel: &Handle, msg: MsgRef) -> SolError",
+        ownership: Borrowed,
+        rights: [RightsRequirement::on(ObjType::CHANNEL, Rights::CHANNEL_SEND), RightsRequirement::any(Rights::TRANSFER)],
+        ring: replaced("bulk data moves over a registered Ring publish \
+              (RING_PUBLISH); this syscall stays for control messages that \
+              carry handles, which a data ring must not touch (ADR-004: a \
+              ring operates only on handles its owner already holds)"),
+    },
+    channel_recv {
+        id: 8,
+        doc: "Receive a control message, writing a transferred handle into \
+              the caller's slot.",
+        signature: "channel_recv(channel: &Handle, out: &mut Handle) -> SolError",
+        ownership: Produced,
+        rights: [RightsRequirement::on(ObjType::CHANNEL, Rights::CHANNEL_RECEIVE)],
+        ring: replaced("data-path consumption is Ring retire (RING_RETIRE); \
+              this syscall keeps control messages that move handles"),
+    },
+    port_wait {
+        id: 9,
+        doc: "Block for a packet on a port, with a deadline.",
+        signature: "port_wait(port: &Handle, deadline: Deadline, out: &mut Packet) -> SolError",
+        ownership: Borrowed,
+        rights: [RightsRequirement::on(ObjType::PORT, Rights::PORT_WAIT)],
+        ring: required("this is the blocking API that sits above rings and \
+              doorbells (§3.4); its wake integration is sol-core policy, \
+              not ABI"),
+    },
+    event_signal {
+        id: 10,
+        doc: "Assert signals on an event, waking its waiters.",
+        signature: "event_signal(event: &Handle, signals: u32) -> SolError",
+        ownership: Borrowed,
+        rights: [RightsRequirement::on(ObjType::EVENT, Rights::EVENT_SIGNAL)],
+        ring: required("signalling is the doorbell primitive that feeds \
+              NEED_WAKEUP (§3.4), not a bulk path"),
+    },
+    futex_wait {
+        id: 11,
+        doc: "Block on a futex word until it leaves `expected`, or the \
+              deadline passes.",
+        signature: "futex_wait(futex: &Handle, expected: u32, deadline: Deadline) -> SolError",
+        ownership: Borrowed,
+        rights: [RightsRequirement::on(ObjType::FUTEX, Rights::FUTEX_WAIT)],
+        ring: required("user-space locks fast-path in lockless shared \
+              memory; the syscall is only the sleep slow path"),
+    },
+    futex_wake {
+        id: 12,
+        doc: "Wake up to `count` waiters on a futex word.",
+        signature: "futex_wake(futex: &Handle, count: u32) -> SolError",
+        ownership: Borrowed,
+        rights: [RightsRequirement::on(ObjType::FUTEX, Rights::FUTEX_WAKE)],
+        ring: required("wake side of the same slow path; the fast path never \
+              enters the kernel"),
+    },
+}
+
+/// Look a syscall up by wire id. Ids are dense `1..=SYSCALL_COUNT` (pinned by
+/// a test), so the table indexes directly.
+#[must_use]
+pub const fn syscall_at(id: u32) -> Option<SyscallInfo> {
+    if id == 0 || id > SYSCALL_COUNT as u32 {
+        return None;
+    }
+    Some(TABLE[(id - 1) as usize])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::object::OBJ_TYPE_COUNT;
+    use std::{format, vec::Vec};
+
+    /// The exact surface this wave must declare, in table order.
+    const EXPECTED_NAMES: [&str; 12] = [
+        "handle_close",
+        "handle_duplicate",
+        "process_create",
+        "thread_create",
+        "thread_exit",
+        "channel_create",
+        "channel_send",
+        "channel_recv",
+        "port_wait",
+        "event_signal",
+        "futex_wait",
+        "futex_wake",
+    ];
+
+    #[test]
+    fn surface_is_exactly_the_twelve_declared_syscalls() {
+        assert_eq!(SYSCALL_COUNT, 12);
+        for (i, expected) in EXPECTED_NAMES.iter().enumerate() {
+            let info = TABLE[i];
+            assert_eq!(info.name, *expected, "table position {i}");
+            assert_eq!(info.id, (i + 1) as u32, "ids are dense 1..=COUNT");
+            assert_eq!(syscall_at(info.id), Some(info), "syscall_at finds its row");
+            assert!(!info.signature.is_empty());
+            assert!(!info.doc.is_empty());
+        }
+        // Ids outside 1..=COUNT decode to nothing.
+        assert_eq!(syscall_at(0), None);
+        assert_eq!(syscall_at(SYSCALL_COUNT as u32 + 1), None);
+        assert_eq!(syscall_at(u32::MAX), None);
+    }
+
+    #[test]
+    fn per_syscall_modules_agree_with_the_table() {
+        assert_eq!(handle_close::ID, 1);
+        assert_eq!(handle_close::NAME, "handle_close");
+        assert_eq!(handle_close::OWNERSHIP, Ownership::Consumed);
+        assert_eq!(handle_close::info(), syscall_at(1).unwrap());
+
+        assert_eq!(handle_duplicate::OWNERSHIP, Ownership::Borrowed);
+        assert_eq!(channel_create::OWNERSHIP, Ownership::Produced);
+        assert_eq!(channel_recv::OWNERSHIP, Ownership::Produced);
+        assert_eq!(thread_exit::OWNERSHIP, Ownership::NoHandle);
+        assert_eq!(futex_wake::info(), syscall_at(12).unwrap());
+    }
+
+    #[test]
+    fn ownership_classes_cover_the_third_section_rules() {
+        // handle_close consumes, handle_duplicate borrows, the channel
+        // out-params are produced, thread_exit has no handle at all — all
+        // four classes exercised by the declaration.
+        let classes = [
+            (handle_close::OWNERSHIP, Ownership::Consumed),
+            (handle_duplicate::OWNERSHIP, Ownership::Borrowed),
+            (process_create::OWNERSHIP, Ownership::Borrowed),
+            (thread_create::OWNERSHIP, Ownership::Borrowed),
+            (thread_exit::OWNERSHIP, Ownership::NoHandle),
+            (channel_create::OWNERSHIP, Ownership::Produced),
+            (channel_send::OWNERSHIP, Ownership::Borrowed),
+            (channel_recv::OWNERSHIP, Ownership::Produced),
+            (port_wait::OWNERSHIP, Ownership::Borrowed),
+            (event_signal::OWNERSHIP, Ownership::Borrowed),
+            (futex_wait::OWNERSHIP, Ownership::Borrowed),
+            (futex_wake::OWNERSHIP, Ownership::Borrowed),
+        ];
+        for (actual, expected) in classes {
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn every_declared_right_is_within_its_types_vocabulary() {
+        // RightsRequirement::on already const-asserts this at table
+        // construction; the loop documents the contract and guards against a
+        // future bypass through raw enum construction.
+        for info in TABLE {
+            for req in info.requirements {
+                match *req {
+                    RightsRequirement::On(ty, rights) => {
+                        assert!(
+                            ty.vocabulary().contains(rights),
+                            "{}: rights exceed {}'s vocabulary",
+                            info.name,
+                            ty.name()
+                        );
+                    }
+                    RightsRequirement::Any(rights) => {
+                        assert!(!rights.is_empty(), "{}: empty Any requirement", info.name);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn requirement_checks_fail_closed_at_dispatch() {
+        // channel_send needs SEND on the channel and TRANSFER on what moves.
+        let send_ok = RightsRequirement::on(ObjType::CHANNEL, Rights::CHANNEL_SEND)
+            .satisfied_by(ObjType::CHANNEL, ObjType::CHANNEL.vocabulary());
+        assert!(send_ok);
+        let send_missing = RightsRequirement::on(ObjType::CHANNEL, Rights::CHANNEL_SEND)
+            .satisfied_by(
+                ObjType::CHANNEL,
+                Rights::CHANNEL_RECEIVE.merge(Rights::TRANSFER),
+            );
+        assert!(!send_missing);
+
+        // A type mismatch never satisfies an On requirement, even with strong
+        // rights: an Event handle cannot stand in for the Port.
+        assert!(
+            !RightsRequirement::on(ObjType::PORT, Rights::PORT_WAIT)
+                .satisfied_by(ObjType::EVENT, ObjType::EVENT.vocabulary())
+        );
+
+        // Any(DUPLICATE) is satisfied by any type's full vocabulary — which is
+        // exactly what object.rs pins for every one of the 22 types.
+        for id in 1..=OBJ_TYPE_COUNT {
+            let ty = ObjType::from_id(id).unwrap();
+            assert!(
+                RightsRequirement::any(Rights::DUPLICATE).satisfied_by(ty, ty.vocabulary()),
+                "{}: DUPLICATE must be expressible",
+                ty.name()
+            );
+            // ...but not by a rights mask lacking it.
+            let mut without = ty.vocabulary();
+            without = Rights::from_bits_retain(without.bits() & !Rights::DUPLICATE.bits());
+            assert!(!RightsRequirement::any(Rights::DUPLICATE).satisfied_by(ty, without));
+        }
+    }
+
+    #[test]
+    fn every_syscall_names_its_ring_replacement_or_its_reason() {
+        for info in TABLE {
+            match info.note {
+                RingNote::Replaced(text) => {
+                    assert!(!text.is_empty(), "{}: empty replacement", info.name);
+                    assert!(
+                        text.contains("Ring"),
+                        "{}: replacement should name the ring op",
+                        info.name
+                    );
+                }
+                RingNote::Required(text) => {
+                    assert!(!text.is_empty(), "{}: empty rationale", info.name);
+                }
+            }
+        }
+        // The two data-path syscalls are exactly the ones rings replace.
+        assert!(matches!(channel_send::info().note, RingNote::Replaced(_)));
+        assert!(matches!(channel_recv::info().note, RingNote::Replaced(_)));
+        assert!(matches!(handle_close::info().note, RingNote::Required(_)));
+    }
+
+    #[test]
+    fn docs_table_has_one_row_per_syscall_with_all_columns() {
+        let lines: Vec<&str> = REFERENCE_MD.lines().collect();
+        // Header + separator + 12 rows.
+        assert_eq!(lines.len(), SYSCALL_COUNT + 2, "one row per syscall");
+        assert!(lines[0].starts_with("| id |"));
+        assert!(lines[1].starts_with("|----"));
+        for (i, line) in lines[2..].iter().enumerate() {
+            let info = TABLE[i];
+            assert!(
+                line.contains(&format!("| {} ", info.id)),
+                "row {i}: id column"
+            );
+            assert!(line.contains(info.name), "row {i}: name column");
+            assert!(line.contains(info.signature), "row {i}: signature column");
+            let cell_count = line.matches('|').count();
+            assert_eq!(cell_count, 7, "row {i}: six columns need seven pipes");
+            assert!(
+                line.contains("required: ") || line.contains("replaced: "),
+                "row {i}: hot-path column present"
+            );
+        }
+        // The generated table is the docs artefact: it must mention the
+        // transfer caveat on channel_send (the ADR-004 boundary).
+        assert!(REFERENCE_MD.contains("RING_PUBLISH"));
+        assert!(REFERENCE_MD.contains("RING_RETIRE"));
+    }
+}

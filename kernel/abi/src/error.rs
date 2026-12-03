@@ -137,6 +137,56 @@ impl SolError {
     }
 }
 
+/// Build a `SolError` at a call site, ADR-026 Tier 1 style.
+///
+/// The message is **doc-only**: it exists for readers, generated docs and
+/// `.sol_diag` tooling, never at runtime — the expansion stores it in an
+/// unreferenced `const`, which emits no bytes, so `SolError` stays 8 bytes and
+/// hot paths stay free of string storage. `file:line` travel into the diag
+/// ring at the emission point (sol-core policy), not into the error value.
+///
+/// ```text
+/// return sol_err!(RESOURCE_QUOTA_EXHAUSTED);
+/// return sol_err!(RESOURCE_QUOTA_EXHAUSTED, detail = limit);
+/// return sol_err!(RESOURCE_QUOTA_EXHAUSTED, detail = limit, "quota exhausted");
+/// ```
+#[macro_export]
+macro_rules! sol_err {
+    ($err:expr $(,)?) => {
+        $err
+    };
+    ($err:expr, detail = $detail:expr $(,)?) => {
+        $err.with_detail($detail)
+    };
+    ($err:expr, $msg:literal $(,)?) => {{
+        // Unreferenced `const` items are never emitted: the message costs no
+        // runtime bytes (ADR-026: zero runtime string storage).
+        const _: &str = $msg;
+        $err
+    }};
+    ($err:expr, detail = $detail:expr, $msg:literal $(,)?) => {{
+        const _: &str = $msg;
+        $err.with_detail($detail)
+    }};
+}
+
+impl From<(u8, u16, u32)> for SolError {
+    /// Assemble from `(domain, code, detail)` — the wire-adjacent tuple shape
+    /// generated tables and FXT journals decode into.
+    fn from(parts: (u8, u16, u32)) -> Self {
+        let (domain, code, detail) = parts;
+        SolError::new(domain, code, detail)
+    }
+}
+
+impl From<SolError> for (u8, u16, u32) {
+    /// Decompose into `(domain, code, detail)`; flags ride with the error
+    /// value and are read there (`FLAG_CANCELLED` / `FLAG_PARTIAL`).
+    fn from(err: SolError) -> Self {
+        (err.domain, err.code, err.detail)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -267,5 +317,48 @@ mod tests {
     #[should_panic(expected = "code must be nonzero")]
     fn pack_wire_refuses_reserved_code_zero() {
         let _ = SolError::new(1, 0, 0).pack_wire();
+    }
+
+    #[test]
+    fn sol_err_macro_builds_and_details_without_storing_the_message() {
+        let base = SolError::new(3, 7, 0);
+
+        // Bare and trailing-comma forms pass the error through unchanged.
+        assert_eq!(sol_err!(base), base);
+        assert_eq!(sol_err!(base,), base);
+
+        // detail = form replaces the detail word.
+        assert_eq!(sol_err!(base, detail = 4096).detail, 4096);
+        assert_eq!(sol_err!(base, detail = 4096).domain, 3);
+
+        // Message forms keep the value identical: the literal is doc-only.
+        let with_msg = sol_err!(base, detail = 5, "quota exhausted");
+        assert_eq!(with_msg, base.with_detail(5));
+        let msg_only = sol_err!(base, "quota exhausted");
+        assert_eq!(msg_only, base);
+
+        // Const contexts work (table initializers); the message is not stored.
+        const DETAILLED: SolError = sol_err!(SolError::new(6, 3, 0), detail = 9, "device busy");
+        assert_eq!(DETAILLED, SolError::new(6, 3, 9));
+    }
+
+    #[test]
+    fn tuple_conversions_round_trip_domain_code_detail() {
+        let err = SolError::new(4, 77, 1234).with_flags(FLAG_CANCELLED);
+        let tuple: (u8, u16, u32) = err.into();
+        assert_eq!(tuple, (4, 77, 1234));
+
+        let rebuilt: SolError = tuple.into();
+        assert_eq!(rebuilt.domain, 4);
+        assert_eq!(rebuilt.code, 77);
+        assert_eq!(rebuilt.detail, 1234);
+        assert_eq!(
+            rebuilt.flags, 0,
+            "tuple conversions carry domain/code/detail only"
+        );
+
+        // The kernel-only domain survives too (this is an in-kernel type).
+        let internal: SolError = (INTERNAL, 2, 8).into();
+        assert!(internal.is_internal());
     }
 }
