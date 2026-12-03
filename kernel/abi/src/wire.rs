@@ -16,7 +16,15 @@
 //! header, ring the doorbell only when `NEED_WAKEUP` is set. Every ordering
 //! is an explicit argument — a caller must name its ordering at each access.
 
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+// The Dekker litmus (`tests/ring_dekker_loom.rs`, run with
+// `cargo test -p sol-abi --features loom`) must model these exact atomics and
+// fences, so the names collapse to loom's equivalents only under the litmus
+// feature — every other build, including a plain `cargo test`, uses `core`
+// directly.
+#[cfg(not(feature = "loom"))]
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
+#[cfg(feature = "loom")]
+use loom::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 
 /// Ring header magic (`"SOLR"`), immutable after ring construction.
 pub const RING_MAGIC: u32 = 0x534F_4C52;
@@ -43,16 +51,32 @@ pub const MAX_ENTRY_BYTES_POW2: u32 = 16;
 /// masking happens at use time ([`RingLayout::slot_of`]), never in storage —
 /// a stored masked index cannot distinguish laps.
 #[repr(C, align(64))]
-#[derive(Default)]
 pub struct Cursor(AtomicU64);
 
+// Wire layout is a real-build guarantee: loom's modelled atomics carry extra
+// per-access state and have a different size/offset profile, and the litmus
+// verifies orderings, not bytes.
+#[cfg(not(feature = "loom"))]
 const _: () = assert!(core::mem::size_of::<Cursor>() == 64);
+#[cfg(not(feature = "loom"))]
 const _: () = assert!(core::mem::align_of::<Cursor>() == 64);
 
 impl Cursor {
     /// A zeroed cursor (ring construction).
+    ///
+    // Loom's `AtomicU64::new` is not `const`, so the litmus build
+    // (`--features loom`) gets the identical constructor without the keyword;
+    // every real build keeps const-constructibility.
+    #[cfg(not(feature = "loom"))]
     #[must_use]
     pub const fn new() -> Self {
+        Self(AtomicU64::new(0))
+    }
+
+    /// A zeroed cursor (ring construction); litmus-feature twin of [`Cursor::new`].
+    #[cfg(feature = "loom")]
+    #[must_use]
+    pub fn new() -> Self {
         Self(AtomicU64::new(0))
     }
 
@@ -69,6 +93,12 @@ impl Cursor {
     /// `Release` so freed slots are visible before the count that frees them.
     pub fn store(&self, value: u64, ordering: Ordering) {
         self.0.store(value, ordering);
+    }
+}
+
+impl Default for Cursor {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -97,11 +127,17 @@ pub struct RingHeader {
     pub consumer: Cursor,
 }
 
+#[cfg(not(feature = "loom"))]
 const _: () = assert!(core::mem::size_of::<RingHeader>() == 192);
+#[cfg(not(feature = "loom"))]
 const _: () = assert!(core::mem::align_of::<RingHeader>() == 64);
+#[cfg(not(feature = "loom"))]
 const _: () = assert!(core::mem::offset_of!(RingHeader, epoch) == 12);
+#[cfg(not(feature = "loom"))]
 const _: () = assert!(core::mem::offset_of!(RingHeader, flags) == 16);
+#[cfg(not(feature = "loom"))]
 const _: () = assert!(core::mem::offset_of!(RingHeader, producer) == 64);
+#[cfg(not(feature = "loom"))]
 const _: () = assert!(core::mem::offset_of!(RingHeader, consumer) == 128);
 
 impl RingHeader {
@@ -113,8 +149,33 @@ impl RingHeader {
     /// Panics if `capacity_pow2` or `entry_bytes_pow2` is outside
     /// [`MIN_CAPACITY_POW2`]..=[`MAX_CAPACITY_POW2`] /
     /// [`MIN_ENTRY_BYTES_POW2`]..=[`MAX_ENTRY_BYTES_POW2`].
+    // Loom's `AtomicU32::new` is not `const`, so the litmus build
+    // (`--features loom`) gets the identical constructor without the keyword;
+    // every real build keeps const-constructibility.
+    #[cfg(not(feature = "loom"))]
     #[must_use]
     pub const fn new(capacity_pow2: u32, entry_bytes_pow2: u32, epoch: u32) -> Self {
+        if capacity_pow2 < MIN_CAPACITY_POW2 || capacity_pow2 > MAX_CAPACITY_POW2 {
+            panic!("RingHeader::new: capacity_pow2 out of range");
+        }
+        if entry_bytes_pow2 < MIN_ENTRY_BYTES_POW2 || entry_bytes_pow2 > MAX_ENTRY_BYTES_POW2 {
+            panic!("RingHeader::new: entry_bytes_pow2 out of range");
+        }
+        Self {
+            magic: RING_MAGIC,
+            capacity_pow2,
+            entry_bytes_pow2,
+            epoch: AtomicU32::new(epoch),
+            flags: AtomicU32::new(0),
+            producer: Cursor::new(),
+            consumer: Cursor::new(),
+        }
+    }
+
+    /// Litmus-feature twin of [`RingHeader::new`] (identical, minus `const`).
+    #[cfg(feature = "loom")]
+    #[must_use]
+    pub fn new(capacity_pow2: u32, entry_bytes_pow2: u32, epoch: u32) -> Self {
         if capacity_pow2 < MIN_CAPACITY_POW2 || capacity_pow2 > MAX_CAPACITY_POW2 {
             panic!("RingHeader::new: capacity_pow2 out of range");
         }
@@ -200,13 +261,22 @@ impl RingHeader {
 
     // ---- doorbell (NEED_WAKEUP suppression, §3.4) ----
 
-    /// Consumer side: arm the wake-up request before parking, after a `SeqCst`
-    /// fence so the arm is ordered against the producer's publish. The caller
-    /// re-checks the producer cursor after arming (the fence + re-check loop
-    /// is the §3.4 lost-wake-up guard; sleeping on it is sol-core policy).
+    /// Consumer side: arm the wake-up request before parking. The `SeqCst`
+    /// fence sits *after* the arm — the arm itself must be fenced against the
+    /// caller's post-arm re-check, or the re-check can sink below the store
+    /// and the wake-up is lost. Completed, the two sides exchange a Dekker
+    /// store-load barrier: the consumer's
+    /// `store flags -> fence(SeqCst) -> load producer(Acquire)` pairs
+    /// symmetrically with the producer's
+    /// `store producer(Release) -> fence(SeqCst) -> load flags`
+    /// ([`RingHeader::request_doorbell`]), so under fence-fence coherence
+    /// either the re-check sees the publish or the clear sees the arm — never
+    /// both asleep. This is the §3.4 lost-wake-up guard; sleeping on it is
+    /// sol-core policy, and every interleaving is enumerated by
+    /// `tests/ring_dekker_loom.rs`.
     pub fn arm_need_wakeup(&self) {
-        core::sync::atomic::fence(Ordering::SeqCst);
         self.flags.fetch_or(NEED_WAKEUP, Ordering::Relaxed);
+        fence(Ordering::SeqCst);
     }
 
     /// Producer side: clear the wake-up request and report whether a doorbell
@@ -220,7 +290,7 @@ impl RingHeader {
     /// sleep). Store is `AcqRel` so the clear itself is a synchronization
     /// edge for the subsequent wake.
     pub fn request_doorbell(&self) -> bool {
-        core::sync::atomic::fence(Ordering::SeqCst);
+        fence(Ordering::SeqCst);
         self.flags.fetch_and(!NEED_WAKEUP, Ordering::AcqRel) & NEED_WAKEUP != 0
     }
 

@@ -8,3 +8,16 @@ description = "Wire types and the syscall definition shared by the kernel and ev
 
 [lints]
 workspace = true
+
+[features]
+# Compile the wire atomics and fences against loom's modelled equivalents so
+# the Dekker doorbell litmus (`tests/ring_dekker_loom.rs`) can enumerate every
+# interleaving. Never enabled by a real build; the litmus is the only consumer
+# (docs/plan/22-dev-workflow.md §5, ring/concurrency checks).
+loom = ["dep:loom"]
+
+[dependencies]
+loom = { version = "0.7", optional = true }
+
+[dev-dependencies]
+loom = "0.7"
