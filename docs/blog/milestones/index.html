@@ -358,7 +358,7 @@
                 <code>relibc</code> + <code>x86_64-unknown-soliton</code> Rust <code>std</code> target
                 with <code>dlopen</code>, NVMe / xHCI / AHCI / e1000e drivers, RedoxFS with 1,000-cut
                 power-loss verification, <code>smoltcp</code> networking, VT-d/AMD-Vi IOMMU domains,
-                <code>Labgrid</code> bare-metal HIL on Ref A, and <code>sol-forge</code> cross-builds.
+                <code>Labgrid</code> bare-metal HIL on Ref A, and <code>soliton-forge</code> cross-builds.
               </p>
               <div class="milestone-gate">
                 <strong>Efficiency Gate</strong> Block I/O, file copy, and TCP throughput/p99 at &ge; 90% of Linux on the same hardware (evaluates ADR-001).
@@ -371,7 +371,7 @@
                 <span class="milestone-meta"><span>60–90 active days</span><span class="status-tag is-todo">To Do</span></span>
               </div>
               <p>
-                Display service over virtio-gpu, Wayland-wire <code>sol-compositor</code>, input
+                Display service over virtio-gpu, Wayland-wire <code>sol-compositor</code> / <code>soliton-graphics</code>, input
                 service, first-party UI stack (<code>sol-render</code>, <code>sol-text</code>,
                 <code>sol-layout</code>, <code>sol-widgets</code>), <code>soliton-shell</code>,
                 terminal / files / editor apps, <code>soliton-logs</code> FXT journal, and
@@ -390,7 +390,7 @@
               <p>
                 Tier 2 Wayland protocols + IME, retained-scene protocol, native bare-metal 120 Hz
                 display + per-monitor fractional HiDPI supersampling (ADR-027), HDR/P3 colour
-                pipeline, HDA audio, <code>sol-pkg</code> zero-blit <code>Pager</code> updates,
+                pipeline, HDA audio, <code>soliton-pkg</code> zero-blit <code>Pager</code> updates,
                 signed boot, Wasm/WIT extensions, accessibility, and the Venus GPU spike.
               </p>
               <div class="milestone-gate">
@@ -404,7 +404,7 @@
                 <span class="milestone-meta"><span>60–100 active days</span><span class="status-tag is-todo">To Do</span></span>
               </div>
               <p>
-                Native clang/Rust/<code>sol-forge</code> building on Soliton, Git + code editor,
+                Native clang/Rust/<code>soliton-forge</code> building on Soliton, Git + code editor,
                 continuous ABI &amp; parser fuzzing, Kani + Verus verification pipeline with per-line
                 verified stats, laptop power management &amp; suspend/resume, KCFI/CET hardening cost
                 table, symbolised crash dumps, and T5 release gate.

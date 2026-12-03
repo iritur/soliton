@@ -63,9 +63,11 @@ the plan and the decisions.
   spans use lockless per-CPU binary `sol-diag` rings (`.sol_diag` ELF section, zero alloc /
   zero format on hot paths) → FXT journal in `soliton-logs`.
 - **Packaging** (ADR-023). Signed `.solpkg`/`.solidx`/`.solgen` (Ed25519 + BLAKE3 + FastCDC +
-  Seekable-Zstd), `resolvo`, zero-blit `Pager` generations, TOML `sol-forge` recipes.
-- **One purpose per crate.** A directory stays under about twelve entries; the root gains a
-  file only when no directory can honestly hold it.
+  Seekable-Zstd), `resolvo`, zero-blit `Pager` generations, TOML `soliton-forge` recipes.
+- **One purpose per crate & naming** (ADR-021). A directory stays under about twelve entries;
+  the root gains a file only when no directory can honestly hold it. Library crates use
+  `sol-*`; all runnable binaries (services, `soliton-driver-*`, shell, apps, tools, `[[bin]]`
+  targets, and manifest `program` fields) use `soliton-*`, enforced by `cargo xtask lint`.
 
 ## ZCode harness (`.zcode/`)
 

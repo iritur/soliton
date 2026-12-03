@@ -17,9 +17,9 @@ Full records with scores and reversal conditions live in `docs/plan/18-decisions
 | 010–012 | Native Wayland wire (`smithay` state machines) + native shell fast path; CPU rendering first (`vello_cpu` + damage API), Venus in VMs later, no bare-metal 3D in v1; owned retained widget engine on Vello/Parley/Taffy/AccessKit. |
 | 013–015 | Vendored RedoxFS + pre-header flush barrier; fused `smoltcp` network domain; capability-sandboxed native Rust apps + ahead-of-time compiled `wasmtime` extensions, powerbox, no superuser. |
 | 016–019 | Supervision tree (restart = new spawn); UEFI + Limine + x86-64-v3 + signed boot; efficiency measured against **dual Linux baselines** on same machine, merge-gated. |
-| 020–021 | Executable policy lints w/ negative fixtures, mutation builds, claims registry, evals; 6 top-level dirs (`kernel/ system/ ui/ apps/ tools/ docs/`), ≤ ~12 entries/dir, 32 crates. |
+| 020–021 | Executable policy lints w/ negative fixtures, mutation builds, claims registry, evals; 6 top-level dirs (`kernel/ system/ ui/ apps/ tools/ docs/`), ≤ ~12 entries/dir, 32 crates; `sol-*` libs vs `soliton-*` binaries (`soliton-driver-*` for drivers), enforced by `xtask lint`. |
 | 022 | **TOML** machine-facing, **KDL** human-edited UI config only, **JSON** generated interchange, **no YAML**. |
-| 023 | **`.solpkg`/`.solidx`/`.solgen`**, `sol-pkg` on `resolvo` + `fastcdc` + Seekable-Zstd + **zero-blit `Pager` generations** + `sol-forge` (TOML recipes, AerynOS `crates/container` host-only). Drops Redox `pkgar` as code. |
+| 023 | **`.solpkg`/`.solidx`/`.solgen`**, `soliton-pkg` on `resolvo` + `fastcdc` + Seekable-Zstd + **zero-blit `Pager` generations** + `soliton-forge` (TOML recipes, AerynOS `crates/container` host-only). Drops Redox `pkgar` as code. |
 | 024 | Strict **T0–T5** verification tiers + diff classifier (`docs/plan/22-dev-workflow.md`) + `gungraun` count gates. |
 | 025 | **Python 3 (`python3 -I`)** for 100 % of dev scripting (`tools/scripts/`, `.zcode/hooks/`), thin Rust `xtask` (≤ 3k LOC), **ZERO `.sh` scripts**. |
 | 026 | 8-byte `Copy` `SolError` (6 closed domains, `errors.toml` codegen) + `sol-diag` deferred binary per-CPU rings (`.sol_diag` ELF interning, FXT journal in `soliton-logs`, state-tree bridge) + boundary `Report`/`miette`. |
