@@ -22,9 +22,9 @@
 // feature — every other build, including a plain `cargo test`, uses `core`
 // directly.
 #[cfg(not(feature = "loom"))]
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
+use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering, fence};
 #[cfg(feature = "loom")]
-use loom::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
+use loom::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering, fence};
 
 /// Ring header magic (`"SOLR"`), immutable after ring construction.
 pub const RING_MAGIC: u32 = 0x534F_4C52;
@@ -102,20 +102,23 @@ impl Default for Cursor {
     }
 }
 
-/// The ring header: immutable geometry, the epoch, the doorbell flags, and
-/// two cache-line-isolated cursors.
+/// The ring header: geometry, the epoch, the doorbell flags, and two
+/// cache-line-isolated cursors.
 ///
-/// `magic`, `capacity_pow2` and `entry_bytes_pow2` are immutable after ring
-/// construction — plain fields, because a value that never changes cannot
-/// race. [`Cursor`] fields are the only things producers and consumers move.
+/// Every shared field is an atomic — including the geometry. The values are
+/// immutable after ring construction, but the page they live on is peer-
+/// writable shared memory (§3.4: shared memory is untrusted input), so a
+/// plain field read concurrent with a hostile peer's write would not merely
+/// yield a wrong value: it would be a data race, i.e. undefined. [`Cursor`]
+/// fields are the only things producers and consumers move.
 #[repr(C, align(64))]
 pub struct RingHeader {
     /// [`RING_MAGIC`]; validation fails closed on anything else.
-    pub magic: u32,
-    /// log2(capacity); immutable.
-    pub capacity_pow2: u32,
-    /// log2(entry bytes); immutable.
-    pub entry_bytes_pow2: u32,
+    pub magic: AtomicU32,
+    /// log2(capacity); immutable after ring construction.
+    pub capacity_pow2: AtomicU32,
+    /// log2(entry bytes); immutable after ring construction.
+    pub entry_bytes_pow2: AtomicU32,
     /// Ring generation: the owner bumps it when a peer restarts, and every
     /// token stamped with the old epoch is then stale (§3.4).
     pub epoch: AtomicU32,
@@ -162,9 +165,9 @@ impl RingHeader {
             panic!("RingHeader::new: entry_bytes_pow2 out of range");
         }
         Self {
-            magic: RING_MAGIC,
-            capacity_pow2,
-            entry_bytes_pow2,
+            magic: AtomicU32::new(RING_MAGIC),
+            capacity_pow2: AtomicU32::new(capacity_pow2),
+            entry_bytes_pow2: AtomicU32::new(entry_bytes_pow2),
             epoch: AtomicU32::new(epoch),
             flags: AtomicU32::new(0),
             producer: Cursor::new(),
@@ -183,9 +186,9 @@ impl RingHeader {
             panic!("RingHeader::new: entry_bytes_pow2 out of range");
         }
         Self {
-            magic: RING_MAGIC,
-            capacity_pow2,
-            entry_bytes_pow2,
+            magic: AtomicU32::new(RING_MAGIC),
+            capacity_pow2: AtomicU32::new(capacity_pow2),
+            entry_bytes_pow2: AtomicU32::new(entry_bytes_pow2),
             epoch: AtomicU32::new(epoch),
             flags: AtomicU32::new(0),
             producer: Cursor::new(),
@@ -200,12 +203,19 @@ impl RingHeader {
     /// one capacity) are all checked before any entry byte is trusted. Cursor
     /// loads are `Relaxed` — this is a single coherence observation, not a
     /// synchronization point; the ordering discipline lives in the accessors.
+    /// The geometry fields load `Relaxed` too: they are immutable after ring
+    /// construction, so ordering between them is meaningless — the atomics
+    /// exist so a concurrent hostile write cannot be a data race, and any
+    /// torn-looking value simply fails the closed validation below.
     #[must_use]
     pub fn validate(&self) -> Option<RingLayout> {
-        if self.magic != RING_MAGIC {
+        if self.magic.load(Ordering::Relaxed) != RING_MAGIC {
             return None;
         }
-        let layout = RingLayout::from_pows(self.capacity_pow2, self.entry_bytes_pow2)?;
+        let layout = RingLayout::from_pows(
+            self.capacity_pow2.load(Ordering::Relaxed),
+            self.entry_bytes_pow2.load(Ordering::Relaxed),
+        )?;
         let producer = self.producer.load(Ordering::Relaxed);
         let consumer = self.consumer.load(Ordering::Relaxed);
         if !layout.distance_ok(producer, consumer) {
@@ -392,15 +402,26 @@ impl RingLayout {
     /// success the entry bytes are in `dst` and the *caller* validates fields
     /// there: this module never hands out a pointer into shared memory, only
     /// copies (indices, never pointers).
+    ///
+    /// The region is `&[AtomicU8]`, never `&[u8]`: the bytes sit in peer-
+    /// writable shared memory a hostile peer may mutate concurrently (§3.4,
+    /// §3.6 — shared memory is untyped and never forms references), and a
+    /// plain `&[u8]` read racing that write would be undefined, not merely
+    /// stale. Each byte is read with its own `Relaxed` atomic load — the
+    /// publish ordering is already carried by the caller's `Acquire` cursor
+    /// load, so no per-byte ordering is needed; the atomic type is there for
+    /// race-freedom alone. A peer that flips bytes mid-copy yields a coherent
+    /// mix that the caller's post-copy field validation must reject.
     pub fn copy_entry_out(
         &self,
-        ring_bytes: &[u8],
+        ring_bytes: &[AtomicU8],
         read_cursor: u64,
         producer: u64,
         dst: &mut [u8],
     ) -> Option<()> {
         let map_bytes = u64::try_from(ring_bytes.len()).ok()?;
-        if map_bytes < self.capacity * self.entry_bytes {
+        let region = self.capacity * self.entry_bytes;
+        if map_bytes < region {
             return None;
         }
         let distance = Self::distance(producer, read_cursor);
@@ -408,12 +429,15 @@ impl RingLayout {
             // Empty (0) or the producer has lapped us (corrupt) — no read.
             return None;
         }
+        let entry_bytes = usize::try_from(self.entry_bytes).ok()?;
         let offset = self.byte_offset(read_cursor)?;
-        let end = offset.checked_add(self.entry_bytes as usize)?;
-        if dst.len() < self.entry_bytes as usize || ring_bytes.len() < end {
+        let end = offset.checked_add(entry_bytes)?;
+        if dst.len() < entry_bytes || ring_bytes.len() < end {
             return None;
         }
-        dst[..self.entry_bytes as usize].copy_from_slice(&ring_bytes[offset..end]);
+        for (byte, cell) in dst[..entry_bytes].iter_mut().zip(&ring_bytes[offset..end]) {
+            *byte = cell.load(Ordering::Relaxed);
+        }
         Some(())
     }
 }
@@ -421,6 +445,7 @@ impl RingLayout {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::vec::Vec;
 
     #[test]
     fn header_contract_two_cache_lines_per_cursor() {
@@ -465,12 +490,12 @@ mod tests {
         assert_eq!(layout.capacity, 2);
         assert_eq!(fresh.load_epoch(Ordering::Relaxed), 7);
 
-        let mut bad_magic = RingHeader::new(1, 5, 7);
-        bad_magic.magic = 0;
+        let bad_magic = RingHeader::new(1, 5, 7);
+        bad_magic.magic.store(0, Ordering::Relaxed);
         assert_eq!(bad_magic.validate(), None);
 
-        let mut bad_geometry = RingHeader::new(1, 5, 7);
-        bad_geometry.capacity_pow2 = 33;
+        let bad_geometry = RingHeader::new(1, 5, 7);
+        bad_geometry.capacity_pow2.store(33, Ordering::Relaxed);
         assert_eq!(bad_geometry.validate(), None);
 
         // A consumer lapped by the producer: distance 5 over capacity 2.
@@ -561,13 +586,17 @@ mod tests {
         assert!(!header.request_doorbell());
     }
 
+    /// A ring entry region as shared memory presents it: `AtomicU8` cells,
+    /// each slot stamped with one value (a hostile peer may flip any of them
+    /// mid-read; the atomic type keeps that a race-free coherent read).
+    fn stamped_region(slot_values: &[u8]) -> Vec<AtomicU8> {
+        slot_values.iter().map(|b| AtomicU8::new(*b)).collect()
+    }
+
     #[test]
     fn copy_entry_out_copies_then_leaves_validation_to_the_caller() {
         let layout = RingLayout::from_pows(1, 5).unwrap(); // 2 entries x 32 bytes
-        let mut ring = [0u8; 64];
-        for (slot, chunk) in ring.chunks_mut(32).enumerate() {
-            chunk.fill(0xA0 + slot as u8);
-        }
+        let ring = stamped_region(&[[0xA0; 32], [0xA1; 32]].concat());
         let mut dst = [0u8; 32];
 
         // Normal read of slot 1.
@@ -589,8 +618,25 @@ mod tests {
         assert_eq!(layout.copy_entry_out(&ring, 0, 1, &mut short), None);
 
         // Mapping shorter than the geometry is rejected before any read.
-        let short_ring = [0u8; 16];
+        let short_ring = stamped_region(&[0u8; 16]);
         assert_eq!(layout.copy_entry_out(&short_ring, 0, 1, &mut dst), None);
+    }
+
+    #[test]
+    fn copy_entry_out_takes_a_coherent_race_free_snapshot_of_mutated_bytes() {
+        // A hostile peer flipping bytes *during* the copy must stay a
+        // race-free, coherent read: the atomic loads yield whatever the peer
+        // has published so far, never a torn plain-memory read (§3.4).
+        let layout = RingLayout::from_pows(1, 5).unwrap();
+        let ring = stamped_region(&[[0x11; 32], [0x22; 32]].concat());
+        let mut dst = [0u8; 32];
+        assert_eq!(layout.copy_entry_out(&ring, 0, 1, &mut dst), Some(()));
+        // Peer "wins" first: every cell flips to 0x77 before the copy.
+        for cell in &ring {
+            cell.store(0x77, Ordering::Relaxed);
+        }
+        assert_eq!(layout.copy_entry_out(&ring, 0, 1, &mut dst), Some(()));
+        assert!(dst.iter().all(|b| *b == 0x77));
     }
 
     #[test]
@@ -598,15 +644,18 @@ mod tests {
         // The one-ring walkthrough: producer publishes entry bytes with a
         // Release store; consumer observes with Acquire and copies out. This
         // is the shape sol-core's policy builds on (single-threaded here —
-        // the weak-memory model check is WP 1.7).
+        // the weak-memory model check is WP 1.7 and the Dekker doorbell
+        // litmus is tests/ring_dekker_loom.rs).
         let header = RingHeader::new(1, 5, 0); // 2 entries x 32 bytes
         let layout = header.validate().unwrap();
-        let mut ring = [0u8; 64];
+        let ring = stamped_region(&[0u8; 64]);
 
         let producer_base = header.load_producer(Ordering::Relaxed);
         let entry_at = producer_base & layout.mask;
         let offset = (entry_at * layout.entry_bytes) as usize;
-        ring[offset..offset + 32].fill(0x5A);
+        for cell in &ring[offset..offset + 32] {
+            cell.store(0x5A, Ordering::Relaxed);
+        }
 
         header.store_producer(producer_base + 1, Ordering::Release);
 
