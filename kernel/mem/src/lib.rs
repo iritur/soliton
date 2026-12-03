@@ -25,7 +25,9 @@ mod object;
 mod own;
 mod region;
 
-pub use account::{AccountLimits, FrameCredit, MemoryAccount, ObjectCredit, PinnedCredit, Usage};
+pub use account::{
+    AccountId, AccountLimits, FrameCredit, MemoryAccount, ObjectCredit, PinnedCredit, Usage,
+};
 pub use buddy::NodeBuddy;
 pub use cache::{CacheStats, MemArena};
 pub use object::{Backing, CowState, MemoryObject, ObjectId, PagerId};

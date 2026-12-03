@@ -8,7 +8,13 @@
 //! dropped without refund keeps the charge: leaked memory is a caller bug the
 //! account correctly keeps counting.
 
-use sol_abi::{ARGUMENT_INVALID_FIELD, RESOURCE_QUOTA_EXHAUSTED, SolError};
+use sol_abi::{ARGUMENT_INVALID_FIELD, INTERNAL_CORRUPT_STATE, RESOURCE_QUOTA_EXHAUSTED, SolError};
+
+/// Kernel-side identity of a component's memory account (unique per component
+/// in `sol-core`, WP 1.3). Credits carry this id so a refund against the wrong
+/// account is refused instead of corrupting or underflowing its counters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct AccountId(pub u64);
 
 /// Ceilings for one component's memory consumption.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,35 +59,45 @@ impl Usage {
 }
 
 /// One component's memory account: deterministic charge/refund against fixed
-/// ceilings, one counter per kind.
-#[derive(Clone, Copy, Debug)]
+/// ceilings, one counter per kind. Non-`Copy`/non-`Clone` so an account cannot
+/// be aliased into diverging copies.
+#[derive(Debug)]
 pub struct MemoryAccount {
+    id: AccountId,
     limits: AccountLimits,
     usage: Usage,
 }
 
-/// Linear proof that `frames` frames were charged to an account. No `Copy` /
-/// `Clone`: the charge is refunded exactly once, through
+/// Linear proof that `frames` frames were charged to `account`. No `Copy` /
+/// `Clone`: the charge is refunded exactly once, through the issuing account's
 /// [`MemoryAccount::refund_frames`].
 #[derive(Debug)]
 pub struct FrameCredit {
+    account: AccountId,
     frames: u64,
 }
 
-/// Linear proof that pinned frames were charged (same rules as
+/// Linear proof that pinned frames were charged to `account` (same rules as
 /// [`FrameCredit`]).
 #[derive(Debug)]
 pub struct PinnedCredit {
+    account: AccountId,
     frames: u64,
 }
 
-/// Linear proof that one memory object was charged.
+/// Linear proof that one memory object was charged to `account`.
 #[derive(Debug)]
 pub struct ObjectCredit {
-    // One object; the field-less token documents the charge.
+    account: AccountId,
 }
 
 impl FrameCredit {
+    /// The issuing account.
+    #[must_use]
+    pub const fn account(&self) -> AccountId {
+        self.account
+    }
+
     /// The charged amount.
     #[must_use]
     pub const fn frames(&self) -> u64 {
@@ -90,6 +106,12 @@ impl FrameCredit {
 }
 
 impl PinnedCredit {
+    /// The issuing account.
+    #[must_use]
+    pub const fn account(&self) -> AccountId {
+        self.account
+    }
+
     /// The charged amount.
     #[must_use]
     pub const fn frames(&self) -> u64 {
@@ -97,11 +119,20 @@ impl PinnedCredit {
     }
 }
 
-impl MemoryAccount {
-    /// An account with fixed ceilings.
+impl ObjectCredit {
+    /// The issuing account.
     #[must_use]
-    pub const fn new(limits: AccountLimits) -> Self {
+    pub const fn account(&self) -> AccountId {
+        self.account
+    }
+}
+
+impl MemoryAccount {
+    /// An account with an explicit identity and fixed ceilings.
+    #[must_use]
+    pub const fn new(id: AccountId, limits: AccountLimits) -> Self {
         Self {
+            id,
             limits,
             usage: Usage {
                 frames: 0,
@@ -109,6 +140,12 @@ impl MemoryAccount {
                 objects: 0,
             },
         }
+    }
+
+    /// The account's identity.
+    #[must_use]
+    pub const fn id(&self) -> AccountId {
+        self.id
     }
 
     /// The ceilings.
@@ -137,13 +174,24 @@ impl MemoryAccount {
             return Err(RESOURCE_QUOTA_EXHAUSTED.with_detail(remaining as u32));
         }
         self.usage.frames += frames;
-        Ok(FrameCredit { frames })
+        Ok(FrameCredit {
+            account: self.id,
+            frames,
+        })
     }
 
-    /// Refund a frame charge; returns the refunded amount.
-    pub fn refund_frames(&mut self, credit: FrameCredit) -> u64 {
-        self.usage.frames -= credit.frames;
-        credit.frames
+    /// Refund a frame charge to its issuing account; returns the refunded
+    /// amount. Refusal: credit issued by another account or exceeding current
+    /// usage → `INTERNAL_CORRUPT_STATE`.
+    pub fn refund_frames(&mut self, credit: FrameCredit) -> Result<u64, SolError> {
+        if credit.account != self.id {
+            return Err(INTERNAL_CORRUPT_STATE.with_detail(credit.account.0 as u32));
+        }
+        let Some(next) = self.usage.frames.checked_sub(credit.frames) else {
+            return Err(INTERNAL_CORRUPT_STATE.with_detail(credit.frames as u32));
+        };
+        self.usage.frames = next;
+        Ok(credit.frames)
     }
 
     /// Charge pinned frames against the pinned ceiling (same refusal rules as
@@ -157,13 +205,24 @@ impl MemoryAccount {
             return Err(RESOURCE_QUOTA_EXHAUSTED.with_detail(remaining as u32));
         }
         self.usage.pinned += frames;
-        Ok(PinnedCredit { frames })
+        Ok(PinnedCredit {
+            account: self.id,
+            frames,
+        })
     }
 
-    /// Refund a pinned charge; returns the refunded amount.
-    pub fn refund_pinned(&mut self, credit: PinnedCredit) -> u64 {
-        self.usage.pinned -= credit.frames;
-        credit.frames
+    /// Refund a pinned charge to its issuing account; returns the refunded
+    /// amount. Refusal: credit issued by another account or exceeding current
+    /// usage → `INTERNAL_CORRUPT_STATE`.
+    pub fn refund_pinned(&mut self, credit: PinnedCredit) -> Result<u64, SolError> {
+        if credit.account != self.id {
+            return Err(INTERNAL_CORRUPT_STATE.with_detail(credit.account.0 as u32));
+        }
+        let Some(next) = self.usage.pinned.checked_sub(credit.frames) else {
+            return Err(INTERNAL_CORRUPT_STATE.with_detail(credit.frames as u32));
+        };
+        self.usage.pinned = next;
+        Ok(credit.frames)
     }
 
     /// Charge one memory object against the object ceiling.
@@ -172,13 +231,20 @@ impl MemoryAccount {
             return Err(RESOURCE_QUOTA_EXHAUSTED.with_detail(0));
         }
         self.usage.objects += 1;
-        Ok(ObjectCredit {})
+        Ok(ObjectCredit { account: self.id })
     }
 
-    /// Refund an object charge.
-    pub fn refund_object(&mut self, credit: ObjectCredit) {
-        self.usage.objects -= 1;
-        let ObjectCredit {} = credit; // consume the token: no silent reuse
+    /// Refund an object charge to its issuing account. Refusal: credit issued
+    /// by another account or zero live objects → `INTERNAL_CORRUPT_STATE`.
+    pub fn refund_object(&mut self, credit: ObjectCredit) -> Result<(), SolError> {
+        if credit.account != self.id {
+            return Err(INTERNAL_CORRUPT_STATE.with_detail(credit.account.0 as u32));
+        }
+        let Some(next) = self.usage.objects.checked_sub(1) else {
+            return Err(INTERNAL_CORRUPT_STATE.with_detail(credit.account.0 as u32));
+        };
+        self.usage.objects = next;
+        Ok(())
     }
 }
 
@@ -186,12 +252,19 @@ impl MemoryAccount {
 mod tests {
     use super::*;
 
+    fn account_with_id(id: u64) -> MemoryAccount {
+        MemoryAccount::new(
+            AccountId(id),
+            AccountLimits {
+                frames: 100,
+                pinned_frames: 10,
+                objects: 4,
+            },
+        )
+    }
+
     fn account() -> MemoryAccount {
-        MemoryAccount::new(AccountLimits {
-            frames: 100,
-            pinned_frames: 10,
-            objects: 4,
-        })
+        account_with_id(1)
     }
 
     #[test]
@@ -215,7 +288,7 @@ mod tests {
         );
 
         // Refund restores, deterministically.
-        assert_eq!(a.refund_frames(c2), 40);
+        assert_eq!(a.refund_frames(c2), Ok(40));
         assert_eq!(a.usage().frames(), 60);
         let c3 = a.charge_frames(40).expect("restored ceiling");
         let _ = c1;
@@ -245,9 +318,9 @@ mod tests {
         assert_eq!(a.usage().frames(), 100);
         assert_eq!(a.usage().pinned(), 10);
         assert_eq!(a.usage().objects(), 1);
-        a.refund_frames(f);
-        a.refund_pinned(p);
-        a.refund_object(o);
+        a.refund_frames(f).unwrap();
+        a.refund_pinned(p).unwrap();
+        a.refund_object(o).unwrap();
         assert_eq!(a.usage(), Usage::default());
     }
 
@@ -262,7 +335,7 @@ mod tests {
         );
         // And vice versa: full frames don't block a 1-frame pin.
         let f = a.charge_frames(100).expect("frames ceiling independent");
-        a.refund_frames(f);
+        a.refund_frames(f).unwrap();
     }
 
     #[test]
@@ -277,9 +350,59 @@ mod tests {
             Some(RESOURCE_QUOTA_EXHAUSTED.with_detail(0))
         );
         // Refund one credit: a slot frees and one more charge fits.
-        a.refund_object(credits.pop().expect("credit exists"));
+        a.refund_object(credits.pop().expect("credit exists"))
+            .unwrap();
         a.charge_object().expect("freed slot");
         assert_eq!(a.usage().objects(), 4);
+    }
+
+    #[test]
+    fn cross_account_refunds_are_refused_without_corrupting_usage() {
+        let mut issuer = account_with_id(1);
+        let mut other = account_with_id(2);
+
+        let f = issuer.charge_frames(60).unwrap();
+        let p = issuer.charge_pinned(5).unwrap();
+        let o = issuer.charge_object().unwrap();
+        assert_eq!(f.account(), AccountId(1));
+        assert_eq!(p.account(), AccountId(1));
+        assert_eq!(o.account(), AccountId(1));
+
+        // Refunding into a fresh account (usage 0) refuses instead of underflowing.
+        assert_eq!(
+            other.refund_frames(f),
+            Err(INTERNAL_CORRUPT_STATE.with_detail(1))
+        );
+        assert_eq!(
+            other.refund_pinned(p),
+            Err(INTERNAL_CORRUPT_STATE.with_detail(1))
+        );
+        assert_eq!(
+            other.refund_object(o),
+            Err(INTERNAL_CORRUPT_STATE.with_detail(1))
+        );
+        assert_eq!(other.usage(), Usage::default());
+        assert_eq!(issuer.usage().frames(), 60);
+        assert_eq!(issuer.usage().pinned(), 5);
+        assert_eq!(issuer.usage().objects(), 1);
+
+        // Even when the other account has usage >= credit, foreign refunds are refused.
+        let _other_f = other.charge_frames(80).unwrap();
+        let foreign_f = issuer.charge_frames(10).unwrap();
+        assert_eq!(
+            other.refund_frames(foreign_f),
+            Err(INTERNAL_CORRUPT_STATE.with_detail(1))
+        );
+        assert_eq!(other.usage().frames(), 80);
+
+        // Even if two accounts mistakenly share an id, checked_sub prevents underflow.
+        let mut duplicate_id = account_with_id(1);
+        let dup_f = issuer.charge_frames(10).unwrap();
+        assert_eq!(
+            duplicate_id.refund_frames(dup_f),
+            Err(INTERNAL_CORRUPT_STATE.with_detail(10))
+        );
+        assert_eq!(duplicate_id.usage().frames(), 0);
     }
 
     #[test]
@@ -288,7 +411,7 @@ mod tests {
         let run = || {
             let mut a = account();
             let c = a.charge_frames(70).expect("fits");
-            a.refund_frames(c);
+            a.refund_frames(c).unwrap();
             let p = a.charge_pinned(5).expect("fits");
             let o = a.charge_object().expect("fits");
             let _token_pair = (p, o); // kept charged while usage is read
