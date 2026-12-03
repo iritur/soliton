@@ -325,7 +325,7 @@ impl MemoryObject {
     /// state machine transitions explicit at the call site.
     #[must_use]
     pub const fn forked_parent_state(&self, child_id: ObjectId) -> CowState {
-        debug_assert!(child_id != self.id, "an object cannot fork itself");
+        debug_assert!(child_id.0 != self.id.0, "an object cannot fork itself");
         self.state.fork(self.id).0
     }
 
