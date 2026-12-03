@@ -1,5 +1,5 @@
 [package]
-name = "sol-driver-bus-pci"
+name = "soliton-driver-bus-pci"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

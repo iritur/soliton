@@ -102,7 +102,7 @@ fn cmd_selftest(root: &Path) -> Result<(), String> {
             ));
         }
     }
-    println!("selftest: policy lints (7 negative fixtures + live tree)");
+    println!("selftest: policy lints (12 negative fixtures + live tree)");
     lint::run_selftest(root)?;
     println!("selftest: gen-errors (drift check + negative fixtures)");
     gen_errors::run_selftest(root)?;

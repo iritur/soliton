@@ -8,7 +8,7 @@
 //! steady-state scratch allocations (`R-UI-2`).
 //!
 //! Reproduction command:
-//!   `cargo run --release -p sol-render --bin render-bench`
+//!   `cargo run --release -p sol-render --bin soliton-render-bench`
 
 use std::env;
 use std::fs;
@@ -57,7 +57,9 @@ fn parse_args() -> Result<BenchOpts, String> {
                     .max(1);
             }
             "-h" | "--help" => {
-                println!("Usage: render-bench [--warmup N] [--full-frames N] [--inc-frames N]");
+                println!(
+                    "Usage: soliton-render-bench [--warmup N] [--full-frames N] [--inc-frames N]"
+                );
                 std::process::exit(0);
             }
             other => return Err(format!("unknown argument: {other}")),
@@ -89,7 +91,7 @@ fn main() -> ExitCode {
     let opts = match parse_args() {
         Ok(o) => o,
         Err(e) => {
-            eprintln!("render-bench: {e}");
+            eprintln!("soliton-render-bench: {e}");
             return ExitCode::from(2);
         }
     };
@@ -113,7 +115,7 @@ fn main() -> ExitCode {
         env::consts::ARCH
     );
     println!("build_profile: {profile}");
-    println!("reproduce:     cargo run --release -p sol-render --bin render-bench");
+    println!("reproduce:     cargo run --release -p sol-render --bin soliton-render-bench");
     println!(
         "samples:       warmup={} full_frames={} inc_frames={} matrix=2_res x 3_scale x 3_workloads x 2_modes (36 rows)",
         opts.warmup, opts.full_frames, opts.inc_frames

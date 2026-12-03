@@ -250,7 +250,7 @@ switches optional features:
 
 ```toml
 # kernel/profiles/desktop.toml
-scheduler   = "eevdf"          # the policy crate linked into sol-kernel
+scheduler   = "eevdf"          # the policy crate linked into soliton-kernel
 frames      = "buddy-percpu"
 iommu       = "required"       # required | optional | off
 smp         = { max_cpus = 256 }
@@ -410,20 +410,20 @@ modesetting, vblank and colour. There are no maintained Rust crates for most of 
   keyed exclusively by cryptographic **BLAKE3** on RedoxFS. A generation is a closed tree of
   fixed-width nodes (`tree.solgen`, adapted from F's `generation` crate, F A35) folding to
   one root hash. Rather than blitting hundreds of thousands of hardlinks (`moss` measured
-  6–74 s per transaction, study `17`), `sol-storage` projects the active `tree.solgen`
+  6–74 s per transaction, study `17`), `soliton-storage` projects the active `tree.solgen`
   directly as the read-only system view via kernel `Pager` with BLAKE3 verification on
   page-in (`composefs` semantics natively in user space). Activation is a barrier-sequenced
   O(1) pointer swap (`refs/active`); `generation::diff` restarts only changed non-kernel
   components live (`R-MOD-2`); a reboot is needed only when the kernel differs; rollback is
   selecting the previous root.
-* **Packages & builder (`.solpkg` / `.solidx`, `sol-pkg` + `sol-forge`)**: split-friendly
+* **Packages & builder (`.solpkg` / `.solidx`, `soliton-pkg` + `soliton-forge`)**: split-friendly
   signed container — Zstd binary `Head` (metadata, `R-MOD-4` interfaces, embedded compiled
   capability `Record` per F A26, UTF-8 `Layout`, `ChunkIndex`) → Ed25519 signature block →
   **FastCDC** chunks in **Seekable-Zstd** frames (HTTP Range deltas). Solved with `resolvo`
   (BSD-3-Clause) over a TUF-style signed binary `repo.solidx`. Sandboxed, network-free
   transaction hooks compile/verify manifests, enforce licence-isolation (F A33) and IOMMU
   (`R-SEC-2`), verify unique device bindings (F A41), and AOT-compile `.wasm` components
-  (`ADR-015`). `sol-forge` builds hermetic TOML recipes (`recipe.toml`) using adapted
+  (`ADR-015`). `soliton-forge` builds hermetic TOML recipes (`recipe.toml`) using adapted
   rootless Linux namespaces (`crates/container`) at M0–M4 and Soliton's native capability
   sandbox at M5.
 

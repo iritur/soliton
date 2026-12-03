@@ -5,6 +5,7 @@
 //!   3. `percpu-and-determinism`: no bare `static mut` in `kernel/`; no ambient clock/RNG in `kernel/` or `tools/sim/`
 //!   4. `adr-reversal`: every `## ADR-NNN` in `docs/plan/18-decisions.md` has `**What would reverse this.**`
 //!   5. `dir-hygiene`: root files <= 10, top-level dirs <= 10 (ADR-021)
+//!   6. `crate-naming`: `sol-*` for library crates, `soliton-*` (`soliton-driver-*` for drivers) for all binaries and manifests (ADR-021)
 
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -91,6 +92,100 @@ fn extract_path_deps(crate_toml: &str) -> Vec<String> {
         }
     }
     deps
+}
+
+fn extract_section_strs(toml: &str, section: &str, key: &str) -> Vec<String> {
+    let mut in_sec = false;
+    let mut out = Vec::new();
+    for raw in toml.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.starts_with('[') && line.ends_with(']') {
+            in_sec = line == section;
+            continue;
+        }
+        if in_sec
+            && let Some((lhs, rhs)) = line.split_once('=')
+            && lhs.trim() == key
+            && let Some(q) = rhs.trim().chars().next().filter(|&c| c == '"' || c == '\'')
+            && let Some(end) = rhs.trim()[1..].find(q)
+        {
+            out.push(rhs.trim()[1..1 + end].to_string());
+        }
+    }
+    out
+}
+
+fn expected_package_prefix(member: &str) -> Result<&'static str, String> {
+    if member.starts_with("system/drivers/") {
+        Ok("soliton-driver-")
+    } else if member.starts_with("system/services/")
+        || member == "ui/shell"
+        || member.starts_with("apps/")
+        || member.starts_with("tools/")
+    {
+        Ok("soliton-")
+    } else if member.starts_with("kernel/")
+        || member.starts_with("system/")
+        || member.starts_with("ui/")
+    {
+        Ok("sol-")
+    } else {
+        Err(format!("member `{member}` has no naming rule (ADR-021)"))
+    }
+}
+
+pub fn check_crate_naming(member: &str, cargo_toml: &str) -> Vec<String> {
+    let mut errs = Vec::new();
+    let pkg = extract_section_strs(cargo_toml, "[package]", "name")
+        .into_iter()
+        .next();
+    match (expected_package_prefix(member), pkg) {
+        (Err(e), _) => errs.push(e),
+        (Ok(_), None) => errs.push(format!("{member}/Cargo.toml: missing `[package] name`")),
+        (Ok(p), Some(n)) if !n.starts_with(p) => errs.push(format!(
+            "{member}/Cargo.toml: `{n}` must start with `{p}` (ADR-021)"
+        )),
+        _ => {}
+    }
+    for bin in extract_section_strs(cargo_toml, "[[bin]]", "name") {
+        if !bin.starts_with("soliton-") {
+            errs.push(format!(
+                "{member}/Cargo.toml: [[bin]] `{bin}` must start with `soliton-`"
+            ));
+        }
+    }
+    errs
+}
+
+pub fn check_component_manifest(
+    member: &str,
+    cargo_toml: &str,
+    manifest_toml: &str,
+) -> Vec<String> {
+    let Some(prog) = extract_section_strs(manifest_toml, "[component]", "program")
+        .into_iter()
+        .next()
+    else {
+        return Vec::new();
+    };
+    let mut errs = Vec::new();
+    if !prog.starts_with("soliton-") {
+        errs.push(format!(
+            "{member}/manifest.toml: program `{prog}` must start with `soliton-`"
+        ));
+    }
+    let bins = extract_section_strs(cargo_toml, "[[bin]]", "name");
+    let expected = if !bins.is_empty() {
+        bins
+    } else {
+        extract_section_strs(cargo_toml, "[package]", "name")
+    };
+    if !expected.iter().any(|b| b == &prog) {
+        errs.push(format!(
+            "{member}/manifest.toml: program `{prog}` != crate binary {expected:?}"
+        ));
+    }
+    errs
 }
 
 pub fn check_crate_manifest(member: &str, cargo_toml: &str) -> Vec<String> {
@@ -245,6 +340,14 @@ pub fn check_repo(repo_root: &Path) -> Result<(), String> {
         let cargo_raw = fs::read_to_string(&cargo_path)
             .map_err(|e| format!("read {}: {e}", cargo_path.display()))?;
         errs.extend(check_crate_manifest(member, &cargo_raw));
+        errs.extend(check_crate_naming(member, &cargo_raw));
+
+        let manifest_path = repo_root.join(member).join("manifest.toml");
+        if manifest_path.is_file() {
+            let manifest_raw = fs::read_to_string(&manifest_path)
+                .map_err(|e| format!("read {}: {e}", manifest_path.display()))?;
+            errs.extend(check_component_manifest(member, &cargo_raw, &manifest_raw));
+        }
 
         let mut rs_files = Vec::new();
         collect_rs_files(&repo_root.join(member).join("src"), &mut rs_files);
@@ -302,63 +405,115 @@ pub fn check_repo(repo_root: &Path) -> Result<(), String> {
         ));
     }
     println!(
-        "lint: OK ({} crates checked: unsafe-allowlist, zero-#![feature], layer-graph, percpu/determinism, ADR reversals, root={root_dirs} dirs/{root_files} files)",
+        "lint: OK ({} crates checked: unsafe-allowlist, zero-#![feature], layer-graph, crate-naming, percpu/determinism, ADR reversals, root={root_dirs} dirs/{root_files} files)",
         members.len()
     );
     Ok(())
 }
 
-pub fn run_selftest(repo_root: &Path) -> Result<(), String> {
+fn check_negative_fixtures() -> Result<usize, String> {
     // Every policy lint MUST fail on its negative fixture (ADR-020).
-    let bad_unsafe = check_crate_manifest("ui/render", "[lints.rust]\nunsafe_code = \"allow\"\n");
-    if bad_unsafe.is_empty() {
-        return Err("selftest: unsafe-allowlist fixture did not fail".into());
+    let cases: [(&str, Vec<String>, Option<&str>); 12] = [
+        (
+            "unsafe-allowlist",
+            check_crate_manifest("ui/render", "[lints.rust]\nunsafe_code = \"allow\"\n"),
+            None,
+        ),
+        (
+            "layer-graph upward",
+            check_crate_manifest(
+                "kernel/core",
+                "[dependencies]\nsol-render = { path = \"../../ui/render\" }\n[lints]\nworkspace = true\n",
+            ),
+            Some("upward dependency"),
+        ),
+        (
+            "tools isolation",
+            check_crate_manifest(
+                "system/runtime",
+                "[dependencies]\nsoliton-xtask = { path = \"../../tools/xtask\" }\n[lints]\nworkspace = true\n",
+            ),
+            Some("tools/"),
+        ),
+        (
+            "#![feature]",
+            check_rust_source("kernel/abi/src/lib.rs", "kernel/abi", "#![feature(x)]\n"),
+            None,
+        ),
+        (
+            "kernel static mut",
+            check_rust_source(
+                "kernel/core/src/x.rs",
+                "kernel/core",
+                "static mut B: u32 = 0;\n",
+            ),
+            None,
+        ),
+        (
+            "determinism",
+            check_rust_source(
+                "tools/sim/src/main.rs",
+                "tools/sim",
+                "let _ = Instant::now();\n",
+            ),
+            None,
+        ),
+        (
+            "ADR reversal",
+            check_adrs("## ADR-999 — Broken\n**Decision.** Yes.\n"),
+            None,
+        ),
+        (
+            "lib naming",
+            check_crate_naming("ui/render", "[package]\nname = \"soliton-render\"\n"),
+            None,
+        ),
+        (
+            "driver naming",
+            check_crate_naming(
+                "system/drivers/nvme",
+                "[package]\nname = \"sol-driver-nvme\"\n",
+            ),
+            None,
+        ),
+        (
+            "service naming",
+            check_crate_naming("system/services/pkg", "[package]\nname = \"sol-pkg\"\n"),
+            None,
+        ),
+        (
+            "[[bin]] naming",
+            check_crate_naming(
+                "ui/compositor",
+                "[package]\nname = \"sol-compositor\"\n[[bin]]\nname = \"sol-graphics\"\n",
+            ),
+            None,
+        ),
+        (
+            "manifest program",
+            check_component_manifest(
+                "system/drivers/virtio",
+                "[package]\nname = \"soliton-driver-virtio\"\n",
+                "[component]\nprogram = \"sol-driver-virtio\"\n",
+            ),
+            None,
+        ),
+    ];
+    for (label, errs, needle) in &cases {
+        let ok = match needle {
+            Some(s) => errs.iter().any(|e| e.contains(s)),
+            None => !errs.is_empty(),
+        };
+        if !ok {
+            return Err(format!("selftest: {label} fixture did not fail: {errs:?}"));
+        }
     }
-    let bad_layer = check_crate_manifest(
-        "kernel/core",
-        "[dependencies]\nsol-render = { path = \"../../ui/render\" }\n[lints]\nworkspace = true\n",
-    );
-    if !bad_layer.iter().any(|e| e.contains("upward dependency")) {
-        return Err(format!(
-            "selftest: layer-graph upward fixture did not fail: {bad_layer:?}"
-        ));
-    }
-    let bad_tools = check_crate_manifest(
-        "system/runtime",
-        "[dependencies]\nsoliton-xtask = { path = \"../../tools/xtask\" }\n[lints]\nworkspace = true\n",
-    );
-    if !bad_tools.iter().any(|e| e.contains("tools/")) {
-        return Err("selftest: tools isolation fixture did not fail".into());
-    }
-    let bad_feature = check_rust_source(
-        "kernel/abi/src/lib.rs",
-        "kernel/abi",
-        "#![feature(generic_const_exprs)]\n",
-    );
-    if bad_feature.is_empty() {
-        return Err("selftest: #![feature] fixture did not fail".into());
-    }
-    let bad_static = check_rust_source(
-        "kernel/core/src/x.rs",
-        "kernel/core",
-        "static mut BAD: u32 = 0;\n",
-    );
-    if bad_static.is_empty() {
-        return Err("selftest: kernel static mut fixture did not fail".into());
-    }
-    let bad_det = check_rust_source(
-        "tools/sim/src/main.rs",
-        "tools/sim",
-        "let t = SystemTime::now();\n",
-    );
-    if bad_det.is_empty() {
-        return Err("selftest: determinism fixture did not fail".into());
-    }
-    let bad_adr = check_adrs("## ADR-999 — Broken\n**Decision.** Yes.\n");
-    if bad_adr.is_empty() {
-        return Err("selftest: missing ADR reversal fixture did not fail".into());
-    }
-    println!("lint selftest: 7 negative fixtures refused cleanly");
+    Ok(cases.len())
+}
+
+pub fn run_selftest(repo_root: &Path) -> Result<(), String> {
+    let n = check_negative_fixtures()?;
+    println!("lint selftest: {n} negative fixtures refused cleanly");
     check_repo(repo_root)
 }
 
@@ -368,34 +523,6 @@ mod tests {
 
     #[test]
     fn negative_fixtures_all_fail() {
-        assert!(
-            !check_crate_manifest("ui/render", "[lints.rust]\nunsafe_code = \"allow\"\n")
-                .is_empty()
-        );
-        assert!(
-            !check_crate_manifest(
-                "kernel/core",
-                "[dependencies]\nx = { path = \"../../ui/render\" }\n[lints]\nworkspace = true\n"
-            )
-            .is_empty()
-        );
-        assert!(!check_rust_source("ui/app/src/lib.rs", "ui/app", "#![feature(foo)]\n").is_empty());
-        assert!(
-            !check_rust_source(
-                "kernel/core/src/a.rs",
-                "kernel/core",
-                "static mut X: usize = 0;\n"
-            )
-            .is_empty()
-        );
-        assert!(
-            !check_rust_source(
-                "tools/sim/src/a.rs",
-                "tools/sim",
-                "let _ = Instant::now();\n"
-            )
-            .is_empty()
-        );
-        assert!(!check_adrs("## ADR-099 — Missing\nNo reversal here.\n").is_empty());
+        check_negative_fixtures().expect("all negative fixtures must fail");
     }
 }

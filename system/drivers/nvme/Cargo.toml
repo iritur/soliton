@@ -1,5 +1,5 @@
 [package]
-name = "sol-driver-nvme"
+name = "soliton-driver-nvme"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

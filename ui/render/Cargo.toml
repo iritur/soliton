@@ -10,7 +10,7 @@ description = "The command-stream trait, frame-phase profiler, and CPU/GPU back 
 # The command stream is the seam: a back end can be replaced without touching a widget.
 
 [[bin]]
-name = "render-bench"
+name = "soliton-render-bench"
 path = "src/bin/render_bench.rs"
 
 [lints]

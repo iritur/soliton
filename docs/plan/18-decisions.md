@@ -540,6 +540,14 @@ dislikes clutter at the root.
 under `tools/`. Every crate's stub states what it owns, what it must not do, and when it
 arrives. The skeleton is 32 crates and compiles on a host with `cargo check --workspace`.
 
+**Consequences / refinement (2026-12-03).** Crate and binary naming follows a strict two-prefix
+rule enforced by `cargo xtask lint` (with negative fixtures): library crates (`kernel/*`,
+`system/{runtime,component,heap}`, `ui/{render,text,layout,widgets,app,compositor}`, plus
+planned libs such as `sol-diag` and `sol-pkg-format`) use **`sol-*`**; every runnable binary
+(`system/drivers/*` as `soliton-driver-*`, `system/services/*`, `ui/shell`, `apps/*`, `tools/*`,
+explicit `[[bin]]` targets such as `ui/compositor`'s `soliton-graphics`, and component manifest
+`program` fields) uses **`soliton-*`**.
+
 **What would reverse this.** A directory growing past about twelve entries is regrouped; the
 root gains a file only when no directory can honestly hold it.
 
@@ -610,7 +618,7 @@ is.
 
 ---
 
-## ADR-023 — Packaging and build system: `.solpkg` / `.solidx` / `.solgen`, `sol-pkg` on `resolvo` + zero-blit `Pager` generations, and `sol-forge`
+## ADR-023 — Packaging and build system: `.solpkg` / `.solidx` / `.solgen`, `soliton-pkg` on `resolvo` + zero-blit `Pager` generations, and `soliton-forge`
 
 **Context.** Study `17` audited Redox's `pkgar`/`pkgutils`/`cookbook` (MIT) and AerynOS's
 `stone`/`moss`/`boulder` (`os-tools`, MPL-2.0) directly from source, alongside Alpine `apk`
@@ -632,7 +640,7 @@ benchmark measures **5.6–8.3 s hot / 11.9–74.0 s cold** per single-package i
 |--------|----|----|----|----|----|----|----|----------|
 | A. Adopt Redox `pkgar` + add repository format | 3 | 3 | 4 | 2 | 3 | 3 | 3 | 2.90 |
 | B. Adopt AerynOS `stone`/`moss`/`boulder` | 2 | 2 | 4 | 2 | 3 | 2 | 3 | 2.35 |
-| **C. Own `.solpkg`/`.solidx`/`.solgen` on `resolvo` + FastCDC/Seekable-Zstd + zero-blit `Pager` generations + `sol-forge`** | 4 | 3 | 5 | 4 | 5 | 4 | 4 | **4.15** |
+| **C. Own `.solpkg`/`.solidx`/`.solgen` on `resolvo` + FastCDC/Seekable-Zstd + zero-blit `Pager` generations + `soliton-forge`** | 4 | 3 | 5 | 4 | 5 | 4 | 4 | **4.15** |
 
 **Decision.** C, amending ADR-013 and `20-reuse-map.md`:
 
@@ -644,11 +652,11 @@ benchmark measures **5.6–8.3 s hot / 11.9–74.0 s cold** per single-package i
    frames (`0x8F92EAB1` seek table) for single-stream installs *and* HTTP Range deltas.
    **BLAKE3** everywhere cryptographic. Repository index (`repo.solidx`) is a TUF-style
    signed compact binary index (per ADR-022's refinement).
-2. **Manager (`sol-pkg`, `system/services/pkg`, M4).** CDCL SAT solving via **`resolvo`**
+2. **Manager (`soliton-pkg`, `system/services/pkg`, M4).** CDCL SAT solving via **`resolvo`**
    (BSD-3-Clause), modeling `R-MOD-4` versioned interfaces (`floor`/`ceiling`/`features`) as
    `VersionSetUnion` and hardware/optional companions (`install_if`) as
    `ConditionalRequirement`. Store chunks, compiled manifests and AOT `.cwasm` artefacts on
-   RedoxFS. **Zero-blit activation** (`composefs` semantics natively in `sol-storage`): the
+   RedoxFS. **Zero-blit activation** (`composefs` semantics natively in `soliton-storage`): the
    storage domain projects the active canonical `tree.solgen` (adapted from F's `generation`
    crate) directly via kernel `Pager` with BLAKE3 check on page-in — O(1) atomic pointer flip
    with barrier-sequenced power-cut tests (F A38, `R-STOR-2`). Non-kernel changes compute
@@ -658,7 +666,7 @@ benchmark measures **5.6–8.3 s hot / 11.9–74.0 s cold** per single-package i
    IOMMU rules (`R-SEC-2`), verify unique device bindings (F A41), and AOT-compile `.wasm`
    components (`ADR-015`). Mark-and-sweep GC honours active, boot, pinned and live-supervisor
    roots.
-3. **Builder (`sol-forge`, `tools/forge`, M2–M5).** Declarative **TOML** `recipe.toml`
+3. **Builder (`soliton-forge`, `tools/forge`, M2–M5).** Declarative **TOML** `recipe.toml`
    (ADR-022) with explicit `host_deps`/`target_deps` split; adapts AerynOS `crates/container`
    (680 lines, MPL-2.0 — host build tool only, never linked into OS) for rootless hermetic
    Linux cross-builds (M0–M4) and Soliton's native capability sandbox for M5 self-hosting;
@@ -672,7 +680,7 @@ container are all reused.
 **Refinement (2026-12-01, after auditing Elpe `pmeunier/elpe` & `elpe/elpe`, study `17` §5.1).**
 Elpe's Rust backend (`pmeunier/elpe/Cargo.toml`) is `AGPL-3.0-or-later` and its OCaml
 bytecode recipe VM + `.deb`/`elfedit` + gRPC split are rejected for Soliton. Five of Elpe's
-mechanisms strengthen `sol-pkg` and `sol-forge` cleanly: (1) **dual input→output hash
+mechanisms strengthen `soliton-pkg` and `soliton-forge` cleanly: (1) **dual input→output hash
 pinning (`forge.outputs.lock`)** for early cutoff and incremental non-determinism detection;
 (2) **CycloneDX SBOM** derived directly from `Cargo.lock`/`recipe.toml` plus optional
 **ISO/IEC 18670 SWHID** source-tree archival fallback for dead upstream URLs; (3) **zero
@@ -680,10 +688,10 @@ arbitrary maintainer/install scripts** — users, service records and `/var` ske
 declarative build data only; (4) **ephemeral `sol pkg shell <pkgs...>`** via temporary
 zero-blit `.solgen` overlays without mutating `refs/active`; and (5) **stage-0 QEMU
 `-snapshot` double-build bootstrap** plus optional cgroup-v2 NUMA/L3 job placement for
-parallel `sol-forge` builds.
+parallel `soliton-forge` builds.
 
 **What would reverse this.** If AerynOS ships a signed, cryptographic-CAS `stone` v2 with
-SAT version constraints and zero-blit mounts — or if `sol-storage` Pager projection cannot
+SAT version constraints and zero-blit mounts — or if `soliton-storage` Pager projection cannot
 match direct RedoxFS read throughput within 5 % at M4, forcing a materialized-generation
 fallback.
 

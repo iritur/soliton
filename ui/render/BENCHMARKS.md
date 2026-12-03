@@ -5,7 +5,7 @@
 | Milestone | M0.3 (`docs/plan/21-roadmap.md`, `docs/plan/19-ui-library.md` §9) |
 | Decisions | ADR-001 (`unsafe_code = "forbid"`), ADR-011 (CPU rendering first), ADR-019 (measured, named machine), ADR-020 (declared gaps), ADR-027 (`render_scale` telemetry) |
 | Measured commit | `0c44675` (`zcode/task/m0-3-frame-profiler`) |
-| Reproduction command | `cargo run --release -p sol-render --bin render-bench` |
+| Reproduction command | `cargo run --release -p sol-render --bin soliton-render-bench` |
 
 ---
 
@@ -24,9 +24,9 @@
 
 ---
 
-## 2. Measured Pure-Rust Host Baseline (`render-bench` Output)
+## 2. Measured Pure-Rust Host Baseline (`soliton-render-bench` Output)
 
-Measured directly on this host via `cargo run --release -p sol-render --bin render-bench` at commit `0c44675`. All times are in **milliseconds (ms)**. Phase columns report `p50` across the five canonical phases (`layout`, `shaping`, `raster`, `composite`, `present`); total columns report the full frame distribution (`min / p50 / p95 / p99 / max`); `allocs = 0/ok` confirms zero tracked `FrameScratch` allocations/reallocations/byte growths and 100% capacity stability across all warmed frames (`R-UI-2`).
+Measured directly on this host via `cargo run --release -p sol-render --bin soliton-render-bench` at commit `0c44675`. All times are in **milliseconds (ms)**. Phase columns report `p50` across the five canonical phases (`layout`, `shaping`, `raster`, `composite`, `present`); total columns report the full frame distribution (`min / p50 / p95 / p99 / max`); `allocs = 0/ok` confirms zero tracked `FrameScratch` allocations/reallocations/byte growths and 100% capacity stability across all warmed frames (`R-UI-2`).
 
 ### 2.1 Full Redraw (`100.00%` damage, 20 measured frames per cell)
 
@@ -142,13 +142,13 @@ The following external-library figures are cited verbatim from `docs/research/14
   1. Add a damage-region wide-tile culling entry point over `vello_cpu` (`14` gap 1) so rasterization never packs undamaged `256x4` wide tiles.
   2. Fuse composite + scanout format conversion where possible on the CPU path to cut the measured `6.08 ms` 1440p `present` pass.
   3. Build a dedicated SIMD glyph atlas/cache (`14` gap 3) because `vello_cpu` is weakest below `32 px` and text dominates flat UI.
-* **What would reverse this (ADR-011):** When external dependencies unlock at M3 and the identical 18-cell `render-bench` matrix is executed through `vello_cpu`, if `vello_cpu` with damage-culled wide tiles fails to beat the pure-Rust M0.3 baseline or misses the `≤ 16 ms` full 1440p / `≤ 0.8 ms` `≤ 5%` damage budgets on Ref Bare Metal A, `CommandBackend` allows swapping the CPU rasterizer (or advancing the GPU rung order) without changing a single widget or command-stream caller.
+* **What would reverse this (ADR-011):** When external dependencies unlock at M3 and the identical 18-cell `soliton-render-bench` matrix is executed through `vello_cpu`, if `vello_cpu` with damage-culled wide tiles fails to beat the pure-Rust M0.3 baseline or misses the `≤ 16 ms` full 1440p / `≤ 0.8 ms` `≤ 5%` damage budgets on Ref Bare Metal A, `CommandBackend` allows swapping the CPU rasterizer (or advancing the GPU rung order) without changing a single widget or command-stream caller.
 
 ---
 
 ## 5. Declared M0.3 Gaps (ADR-020)
 
-Both gaps are encoded as code constants in `sol_render::M0_DECLARED_GAPS` (`ui/render/src/lib.rs`) and printed by `render-bench`:
+Both gaps are encoded as code constants in `sol_render::M0_DECLARED_GAPS` (`ui/render/src/lib.rs`) and printed by `soliton-render-bench`:
 
 1. **`M0.3-GAP-1` (closes M3) — External comparative rasterizer benchmarks (`vello_cpu`, `tiny-skia`, Skia CPU, Blend2D):**
    M0.3 operates with zero external crates and zero `Cargo.lock` changes. Whole-frame comparative runs against `vello_cpu`, `tiny-skia`, Skia CPU, and Blend2D await external dependency unlock at M3. Until then, external ratios are cited strictly as Study 14 literature and never mixed into M0.3 measured tables.
