@@ -17,18 +17,24 @@
 
 use crate::object::{ObjType, Rights};
 
-/// How a syscall touches its handle operand (§3.3: "handle ownership is in
-/// the type" — the compiler enforces what Zircon enforces by annotation).
+/// How the call changes the caller's handle state — one class per syscall,
+/// describing its handle-bearing *result* (§3.3: "handle ownership is in the
+/// type" — per-operand borrow/consume/produce is spelled in the signature
+/// itself, so a call that borrows one handle and produces another
+/// (`channel_recv`, `handle_duplicate`, `thread_create`, `process_create`)
+/// classifies as `Produced`, the handle-bearing result, and its borrowed
+/// input stays a `&Handle` operand checked through `requirements`).
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Ownership {
-    /// `&Handle`: the call reads the handle without changing it.
+    /// `&Handle`: the call reads handle operands and writes none.
     Borrowed,
     /// `Handle` by value: the call consumes it; the value is dead afterwards
     /// (a generation-carrying value can never name a new object, §3.3).
     Consumed,
-    /// `&mut Handle`: the call writes a produced handle into the caller's
-    /// slot (`channel_create`, `channel_recv`, `handle_duplicate` out-params).
+    /// `&mut Handle` out-params: the call writes at least one kernel-produced
+    /// handle into the caller's slot (`channel_create`, `handle_duplicate`,
+    /// `thread_create`, `process_create`, `channel_recv`).
     Produced,
     /// The call has no handle operand (`thread_exit` acts on the caller).
     NoHandle,
@@ -266,16 +272,18 @@ sol_syscall! {
         doc: "Duplicate a handle into a child handle; rights can only narrow \
               (§3.2), and the child is revoked with its ancestor.",
         signature: "handle_duplicate(src: &Handle, out: &mut Handle) -> SolError",
-        ownership: Borrowed,
+        ownership: Produced,
         rights: [RightsRequirement::any(Rights::DUPLICATE)],
         ring: required("lifecycle op preceding every transfer; the derived \
               child is how narrowed rights propagate"),
     },
     process_create {
         id: 3,
-        doc: "Create a process in a job with an address space to map into.",
-        signature: "process_create(job: &Handle, vmar: &Handle, out: &mut Handle) -> SolError",
-        ownership: Borrowed,
+        doc: "Create a process in a job; the kernel returns the process \
+              handle and the root VMAR of its fresh address space.",
+        signature: "process_create(job: &Handle, out_process: &mut Handle, \
+              out_vmar: &mut Handle) -> SolError",
+        ownership: Produced,
         rights: [RightsRequirement::on(ObjType::JOB, Rights::JOB_CREATE_PROCESS)],
         ring: required("component start is one-shot control-plane work"),
     },
@@ -283,7 +291,7 @@ sol_syscall! {
         id: 4,
         doc: "Create a 1:1 kernel thread in a process, not yet running.",
         signature: "thread_create(process: &Handle, out: &mut Handle) -> SolError",
-        ownership: Borrowed,
+        ownership: Produced,
         rights: [RightsRequirement::on(ObjType::PROCESS, Rights::PROCESS_CREATE_THREAD)],
         ring: required("thread start is control-plane work"),
     },
@@ -423,7 +431,7 @@ mod tests {
         assert_eq!(handle_close::OWNERSHIP, Ownership::Consumed);
         assert_eq!(handle_close::info(), syscall_at(1).unwrap());
 
-        assert_eq!(handle_duplicate::OWNERSHIP, Ownership::Borrowed);
+        assert_eq!(handle_duplicate::OWNERSHIP, Ownership::Produced);
         assert_eq!(channel_create::OWNERSHIP, Ownership::Produced);
         assert_eq!(channel_recv::OWNERSHIP, Ownership::Produced);
         assert_eq!(thread_exit::OWNERSHIP, Ownership::NoHandle);
@@ -432,14 +440,17 @@ mod tests {
 
     #[test]
     fn ownership_classes_cover_the_third_section_rules() {
-        // handle_close consumes, handle_duplicate borrows, the channel
-        // out-params are produced, thread_exit has no handle at all — all
-        // four classes exercised by the declaration.
+        // handle_close consumes; the out-param calls (duplicate, create,
+        // recv) are produced; the rest read their operands only; thread_exit
+        // has no handle at all. Every call that writes a produced handle into
+        // the caller's slot is Produced regardless of borrowed inputs — the
+        // handle-bearing result is the class, so multi-handle calls cannot
+        // disagree about what they are.
         let classes = [
             (handle_close::OWNERSHIP, Ownership::Consumed),
-            (handle_duplicate::OWNERSHIP, Ownership::Borrowed),
-            (process_create::OWNERSHIP, Ownership::Borrowed),
-            (thread_create::OWNERSHIP, Ownership::Borrowed),
+            (handle_duplicate::OWNERSHIP, Ownership::Produced),
+            (process_create::OWNERSHIP, Ownership::Produced),
+            (thread_create::OWNERSHIP, Ownership::Produced),
             (thread_exit::OWNERSHIP, Ownership::NoHandle),
             (channel_create::OWNERSHIP, Ownership::Produced),
             (channel_send::OWNERSHIP, Ownership::Borrowed),
@@ -451,6 +462,17 @@ mod tests {
         ];
         for (actual, expected) in classes {
             assert_eq!(actual, expected);
+        }
+        // The produced class and the signature agree: every Produced call
+        // spells an out-handle in its signature, and no Borrowed one does.
+        for info in TABLE {
+            let produces = info.signature.contains("&mut Handle");
+            let is_produced = info.ownership == Ownership::Produced;
+            assert_eq!(
+                produces, is_produced,
+                "{}: ownership class must agree with the signature's out-handle",
+                info.name
+            );
         }
     }
 
