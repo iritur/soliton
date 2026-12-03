@@ -20,6 +20,9 @@ dependencies = [
 [[package]]
 name = "sol-arch"
 version = "0.0.0"
+dependencies = [
+ "sol-abi",
+]
 
 [[package]]
 name = "sol-component"

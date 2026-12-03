@@ -29,6 +29,7 @@ pub mod diag;
 pub mod error;
 pub mod error_gen;
 pub mod object;
+pub mod reference;
 pub mod syscall;
 pub mod wire;
 

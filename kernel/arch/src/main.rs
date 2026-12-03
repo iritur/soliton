@@ -14,6 +14,7 @@ fn main() {}
 mod kernel_entry {
     use core::fmt::Write as _;
     use core::sync::atomic::{Ordering, fence};
+    use sol_abi::reference;
     #[cfg(feature = "qemu-exit")]
     use sol_arch::QEMU_DEBUG_EXIT_PORT;
     use sol_arch::apic;
@@ -111,6 +112,22 @@ mod kernel_entry {
             Ok(lapic_id) => {
                 let _ = writeln!(serial, "arch: lapic id {lapic_id}");
                 let _ = writeln!(serial, "M1 arch ok");
+
+                // M1.1 ABI smoke: the syscall reference table generated from
+                // the one `sol_syscall!` declaration must be dense,
+                // ownership-consistent, and requirement-complete before the
+                // kernel is trusted to dispatch. `M0 ok` and `M1 arch ok`
+                // above stay unconditional; `M1 abi ok` follows only when
+                // every invariant held, and the T3 boot harness asserts it.
+                match reference::reference_table_self_check() {
+                    Ok(()) => {
+                        let _ = writeln!(serial, "M1 abi ok");
+                    }
+                    Err(reason) => {
+                        let _ = writeln!(serial, "M1 abi FAIL: {reason}");
+                        exit_or_halt(QEMU_DEBUG_EXIT_FAILURE);
+                    }
+                }
             }
             Err(reason) => {
                 let _ = writeln!(serial, "Soliton M1 arch failure: {reason}");
