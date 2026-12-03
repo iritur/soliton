@@ -7,6 +7,23 @@
 //! Must not: touch page tables or the TLB — that is `sol-arch`. Device and user
 //! memory is untyped and reachable only through cursor types that never form a
 //! reference (ADR-008).
-//! Status: stub — M1 (`docs/plan/21-roadmap.md`).
+//! Status: M1 1.4 in progress — the allocator (region map, per-node buddies,
+//! per-CPU caches) is implemented as pure logic over frame numbers; page-table
+//! integration, the pager protocol and huge-page promotion arrive with the
+//! `sol-arch` wave (`docs/plan/21-roadmap.md`).
 
 #![no_std]
+
+// Tests format assert messages; the crate itself stays `core`-only.
+#[cfg(test)]
+extern crate std;
+
+mod buddy;
+mod cache;
+mod region;
+
+pub use buddy::NodeBuddy;
+pub use cache::{CacheStats, MemArena};
+pub use region::{
+    FRAME_BYTES, FRAME_SHIFT, NodeId, NodeSpan, RegionEntry, RegionKind, RegionMap, RegionPlan,
+};
