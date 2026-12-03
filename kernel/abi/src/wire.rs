@@ -51,7 +51,26 @@ pub const MAX_ENTRY_BYTES_POW2: u32 = 16;
 /// masking happens at use time ([`RingLayout::slot_of`]), never in storage —
 /// a stored masked index cannot distinguish laps.
 #[repr(C, align(64))]
-pub struct Cursor(AtomicU64);
+pub struct Cursor {
+    /// The raw entry index, monotonically increasing over `u64`.
+    count: AtomicU64,
+    /// Zero padding out to the full cache line, declared so every wire byte
+    /// is defined — a stack-constructed cursor copied into shared memory can
+    /// never leak uninitialised interior bytes (cf. the explicit padding of
+    /// `error.rs` and `diag.rs`).
+    _pad: [u8; 56],
+}
+
+// Wire layout is a real-build guarantee: loom's modelled atomics carry extra
+// per-access state and have a different size/offset profile, and the litmus
+// verifies orderings, not bytes.
+#[cfg(not(feature = "loom"))]
+const _: () = assert!(core::mem::size_of::<Cursor>() == 64);
+#[cfg(not(feature = "loom"))]
+const _: () = assert!(core::mem::align_of::<Cursor>() == 64);
+// Full-coverage proof: count at 0..8, padding 8..64, nothing implicit left.
+#[cfg(not(feature = "loom"))]
+const _: () = assert!(core::mem::offset_of!(Cursor, _pad) == 8);
 
 // Wire layout is a real-build guarantee: loom's modelled atomics carry extra
 // per-access state and have a different size/offset profile, and the litmus
@@ -70,14 +89,20 @@ impl Cursor {
     #[cfg(not(feature = "loom"))]
     #[must_use]
     pub const fn new() -> Self {
-        Self(AtomicU64::new(0))
+        Self {
+            count: AtomicU64::new(0),
+            _pad: [0; 56],
+        }
     }
 
     /// A zeroed cursor (ring construction); litmus-feature twin of [`Cursor::new`].
     #[cfg(feature = "loom")]
     #[must_use]
     pub fn new() -> Self {
-        Self(AtomicU64::new(0))
+        Self {
+            count: AtomicU64::new(0),
+            _pad: [0; 56],
+        }
     }
 
     /// Observe the cursor. The consumer reads the producer cursor with
@@ -85,14 +110,14 @@ impl Cursor {
     /// reads the consumer cursor with `Acquire` symmetrically.
     #[must_use]
     pub fn load(&self, ordering: Ordering) -> u64 {
-        self.0.load(ordering)
+        self.count.load(ordering)
     }
 
     /// Move the cursor. The producer publishes with `Release` so entry bytes
     /// land before the index that advertises them; the consumer retires with
     /// `Release` so freed slots are visible before the count that frees them.
     pub fn store(&self, value: u64, ordering: Ordering) {
-        self.0.store(value, ordering);
+        self.count.store(value, ordering);
     }
 }
 
@@ -124,12 +149,20 @@ pub struct RingHeader {
     pub epoch: AtomicU32,
     /// Doorbell flags; [`NEED_WAKEUP`] is the only ABI-defined bit.
     pub flags: AtomicU32,
+    /// Zero padding up to the producer cursor's cache line, declared so every
+    /// wire byte is defined — the 192-byte header is constructed on private
+    /// storage before it is ever mapped, and uninitialised compiler padding
+    /// copied there would leak stack bytes to the peer.
+    _pad0: [u8; 44],
     /// Producer cursor, cache line 1.
     pub producer: Cursor,
     /// Consumer cursor, cache line 2.
     pub consumer: Cursor,
 }
 
+// Full-coverage proof: every byte of the 192-byte header is named —
+// 0..4 magic, 4..8 capacity, 8..12 entry size, 12..16 epoch, 16..20 flags,
+// 20..64 `_pad0`, 64..128 producer, 128..192 consumer.
 #[cfg(not(feature = "loom"))]
 const _: () = assert!(core::mem::size_of::<RingHeader>() == 192);
 #[cfg(not(feature = "loom"))]
@@ -138,6 +171,8 @@ const _: () = assert!(core::mem::align_of::<RingHeader>() == 64);
 const _: () = assert!(core::mem::offset_of!(RingHeader, epoch) == 12);
 #[cfg(not(feature = "loom"))]
 const _: () = assert!(core::mem::offset_of!(RingHeader, flags) == 16);
+#[cfg(not(feature = "loom"))]
+const _: () = assert!(core::mem::offset_of!(RingHeader, _pad0) == 20);
 #[cfg(not(feature = "loom"))]
 const _: () = assert!(core::mem::offset_of!(RingHeader, producer) == 64);
 #[cfg(not(feature = "loom"))]
@@ -170,6 +205,7 @@ impl RingHeader {
             entry_bytes_pow2: AtomicU32::new(entry_bytes_pow2),
             epoch: AtomicU32::new(epoch),
             flags: AtomicU32::new(0),
+            _pad0: [0; 44],
             producer: Cursor::new(),
             consumer: Cursor::new(),
         }
@@ -191,6 +227,7 @@ impl RingHeader {
             entry_bytes_pow2: AtomicU32::new(entry_bytes_pow2),
             epoch: AtomicU32::new(epoch),
             flags: AtomicU32::new(0),
+            _pad0: [0; 44],
             producer: Cursor::new(),
             consumer: Cursor::new(),
         }
@@ -456,6 +493,13 @@ mod tests {
         assert_eq!(core::mem::offset_of!(RingHeader, flags), 16);
         assert_eq!(core::mem::offset_of!(RingHeader, producer), 64);
         assert_eq!(core::mem::offset_of!(RingHeader, consumer), 128);
+        // Padding is declared, not compiler-inferred: the const asserts pin
+        // full coverage, and construction zeroes it so no interior byte can
+        // ever carry private stack bytes into the shared mapping.
+        let header = RingHeader::new(1, 5, 7);
+        assert!(header._pad0.iter().all(|b| *b == 0));
+        let cursor = Cursor::new();
+        assert!(cursor._pad.iter().all(|b| *b == 0));
     }
 
     #[test]
