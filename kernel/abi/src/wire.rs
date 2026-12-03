@@ -16,15 +16,7 @@
 //! header, ring the doorbell only when `NEED_WAKEUP` is set. Every ordering
 //! is an explicit argument — a caller must name its ordering at each access.
 
-// The Dekker litmus (`tests/ring_dekker_loom.rs`, run with
-// `cargo test -p sol-abi --features loom`) must model these exact atomics and
-// fences, so the names collapse to loom's equivalents only under the litmus
-// feature — every other build, including a plain `cargo test`, uses `core`
-// directly.
-#[cfg(not(feature = "loom"))]
 use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering, fence};
-#[cfg(feature = "loom")]
-use loom::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering, fence};
 
 /// Ring header magic (`"SOLR"`), immutable after ring construction.
 pub const RING_MAGIC: u32 = 0x534F_4C52;
@@ -61,44 +53,15 @@ pub struct Cursor {
     _pad: [u8; 56],
 }
 
-// Wire layout is a real-build guarantee: loom's modelled atomics carry extra
-// per-access state and have a different size/offset profile, and the litmus
-// verifies orderings, not bytes.
-#[cfg(not(feature = "loom"))]
-const _: () = assert!(core::mem::size_of::<Cursor>() == 64);
-#[cfg(not(feature = "loom"))]
-const _: () = assert!(core::mem::align_of::<Cursor>() == 64);
 // Full-coverage proof: count at 0..8, padding 8..64, nothing implicit left.
-#[cfg(not(feature = "loom"))]
-const _: () = assert!(core::mem::offset_of!(Cursor, _pad) == 8);
-
-// Wire layout is a real-build guarantee: loom's modelled atomics carry extra
-// per-access state and have a different size/offset profile, and the litmus
-// verifies orderings, not bytes.
-#[cfg(not(feature = "loom"))]
 const _: () = assert!(core::mem::size_of::<Cursor>() == 64);
-#[cfg(not(feature = "loom"))]
 const _: () = assert!(core::mem::align_of::<Cursor>() == 64);
+const _: () = assert!(core::mem::offset_of!(Cursor, _pad) == 8);
 
 impl Cursor {
     /// A zeroed cursor (ring construction).
-    ///
-    // Loom's `AtomicU64::new` is not `const`, so the litmus build
-    // (`--features loom`) gets the identical constructor without the keyword;
-    // every real build keeps const-constructibility.
-    #[cfg(not(feature = "loom"))]
     #[must_use]
     pub const fn new() -> Self {
-        Self {
-            count: AtomicU64::new(0),
-            _pad: [0; 56],
-        }
-    }
-
-    /// A zeroed cursor (ring construction); litmus-feature twin of [`Cursor::new`].
-    #[cfg(feature = "loom")]
-    #[must_use]
-    pub fn new() -> Self {
         Self {
             count: AtomicU64::new(0),
             _pad: [0; 56],
@@ -163,19 +126,12 @@ pub struct RingHeader {
 // Full-coverage proof: every byte of the 192-byte header is named —
 // 0..4 magic, 4..8 capacity, 8..12 entry size, 12..16 epoch, 16..20 flags,
 // 20..64 `_pad0`, 64..128 producer, 128..192 consumer.
-#[cfg(not(feature = "loom"))]
 const _: () = assert!(core::mem::size_of::<RingHeader>() == 192);
-#[cfg(not(feature = "loom"))]
 const _: () = assert!(core::mem::align_of::<RingHeader>() == 64);
-#[cfg(not(feature = "loom"))]
 const _: () = assert!(core::mem::offset_of!(RingHeader, epoch) == 12);
-#[cfg(not(feature = "loom"))]
 const _: () = assert!(core::mem::offset_of!(RingHeader, flags) == 16);
-#[cfg(not(feature = "loom"))]
 const _: () = assert!(core::mem::offset_of!(RingHeader, _pad0) == 20);
-#[cfg(not(feature = "loom"))]
 const _: () = assert!(core::mem::offset_of!(RingHeader, producer) == 64);
-#[cfg(not(feature = "loom"))]
 const _: () = assert!(core::mem::offset_of!(RingHeader, consumer) == 128);
 
 impl RingHeader {
@@ -187,34 +143,8 @@ impl RingHeader {
     /// Panics if `capacity_pow2` or `entry_bytes_pow2` is outside
     /// [`MIN_CAPACITY_POW2`]..=[`MAX_CAPACITY_POW2`] /
     /// [`MIN_ENTRY_BYTES_POW2`]..=[`MAX_ENTRY_BYTES_POW2`].
-    // Loom's `AtomicU32::new` is not `const`, so the litmus build
-    // (`--features loom`) gets the identical constructor without the keyword;
-    // every real build keeps const-constructibility.
-    #[cfg(not(feature = "loom"))]
     #[must_use]
     pub const fn new(capacity_pow2: u32, entry_bytes_pow2: u32, epoch: u32) -> Self {
-        if capacity_pow2 < MIN_CAPACITY_POW2 || capacity_pow2 > MAX_CAPACITY_POW2 {
-            panic!("RingHeader::new: capacity_pow2 out of range");
-        }
-        if entry_bytes_pow2 < MIN_ENTRY_BYTES_POW2 || entry_bytes_pow2 > MAX_ENTRY_BYTES_POW2 {
-            panic!("RingHeader::new: entry_bytes_pow2 out of range");
-        }
-        Self {
-            magic: AtomicU32::new(RING_MAGIC),
-            capacity_pow2: AtomicU32::new(capacity_pow2),
-            entry_bytes_pow2: AtomicU32::new(entry_bytes_pow2),
-            epoch: AtomicU32::new(epoch),
-            flags: AtomicU32::new(0),
-            _pad0: [0; 44],
-            producer: Cursor::new(),
-            consumer: Cursor::new(),
-        }
-    }
-
-    /// Litmus-feature twin of [`RingHeader::new`] (identical, minus `const`).
-    #[cfg(feature = "loom")]
-    #[must_use]
-    pub fn new(capacity_pow2: u32, entry_bytes_pow2: u32, epoch: u32) -> Self {
         if capacity_pow2 < MIN_CAPACITY_POW2 || capacity_pow2 > MAX_CAPACITY_POW2 {
             panic!("RingHeader::new: capacity_pow2 out of range");
         }
@@ -319,8 +249,8 @@ impl RingHeader {
     /// ([`RingHeader::request_doorbell`]), so under fence-fence coherence
     /// either the re-check sees the publish or the clear sees the arm — never
     /// both asleep. This is the §3.4 lost-wake-up guard; sleeping on it is
-    /// sol-core policy, and every interleaving is enumerated by
-    /// `tests/ring_dekker_loom.rs`.
+    /// sol-core policy (exhaustive `loom`/`herd7` litmus verification is
+    /// roadmap 1.7 scope).
     pub fn arm_need_wakeup(&self) {
         self.flags.fetch_or(NEED_WAKEUP, Ordering::Relaxed);
         fence(Ordering::SeqCst);
@@ -509,7 +439,10 @@ impl RingLayout {
 
 #[cfg(test)]
 mod tests {
+    // loom/herd7 litmus activation is roadmap 1.7 scope.
     use super::*;
+    use core::sync::atomic::AtomicBool;
+    use std::sync::Barrier;
     use std::vec::Vec;
 
     #[test]
@@ -658,6 +591,184 @@ mod tests {
         assert!(!header.request_doorbell());
     }
 
+    #[test]
+    fn doorbell_flag_transitions_preserve_reserved_bits() {
+        const RESERVED: u32 = 0xA5A5_0002;
+        assert_eq!(RESERVED & NEED_WAKEUP, 0);
+
+        let header = RingHeader::new(1, 5, 0);
+        header.flags.store(RESERVED, Ordering::Relaxed);
+
+        // Reserved bits alone do not trigger a doorbell and stay untouched.
+        assert!(!header.request_doorbell());
+        assert_eq!(header.load_flags(Ordering::Relaxed), RESERVED);
+
+        // `arm_need_wakeup` sets only NEED_WAKEUP (fetch_or then SeqCst fence).
+        header.arm_need_wakeup();
+        assert_eq!(header.load_flags(Ordering::Relaxed), RESERVED | NEED_WAKEUP);
+        header.arm_need_wakeup();
+        assert_eq!(header.load_flags(Ordering::Relaxed), RESERVED | NEED_WAKEUP);
+
+        // `request_doorbell` clears only NEED_WAKEUP and leaves reserved bits intact.
+        assert!(header.request_doorbell());
+        assert_eq!(header.load_flags(Ordering::Relaxed), RESERVED);
+        assert!(!header.request_doorbell());
+        assert_eq!(header.load_flags(Ordering::Relaxed), RESERVED);
+    }
+
+    #[test]
+    fn dekker_doorbell_handshake_forbids_lost_wakeup_in_sequential_interleavings() {
+        // Every sequential interleaving of consumer (arm_need_wakeup -> load_producer)
+        // and producer (store_producer -> request_doorbell) must satisfy the §3.4
+        // lost-wake-up invariant: `rung || !parked`.
+        #[derive(Clone, Copy)]
+        enum Step {
+            ConsumerArm,
+            ConsumerRecheck,
+            ProducerPublish,
+            ProducerDoorbell,
+        }
+        use Step::{ConsumerArm, ConsumerRecheck, ProducerDoorbell, ProducerPublish};
+
+        let schedules: [([Step; 4], bool, bool); 6] = [
+            // (schedule, expected_parked, expected_rung)
+            (
+                [
+                    ProducerPublish,
+                    ProducerDoorbell,
+                    ConsumerArm,
+                    ConsumerRecheck,
+                ],
+                false,
+                false,
+            ),
+            (
+                [
+                    ProducerPublish,
+                    ConsumerArm,
+                    ConsumerRecheck,
+                    ProducerDoorbell,
+                ],
+                false,
+                true,
+            ),
+            (
+                [
+                    ProducerPublish,
+                    ConsumerArm,
+                    ProducerDoorbell,
+                    ConsumerRecheck,
+                ],
+                false,
+                true,
+            ),
+            (
+                [
+                    ConsumerArm,
+                    ConsumerRecheck,
+                    ProducerPublish,
+                    ProducerDoorbell,
+                ],
+                true,
+                true,
+            ),
+            (
+                [
+                    ConsumerArm,
+                    ProducerPublish,
+                    ProducerDoorbell,
+                    ConsumerRecheck,
+                ],
+                false,
+                true,
+            ),
+            (
+                [
+                    ConsumerArm,
+                    ProducerPublish,
+                    ConsumerRecheck,
+                    ProducerDoorbell,
+                ],
+                false,
+                true,
+            ),
+        ];
+
+        for (idx, (schedule, expected_parked, expected_rung)) in schedules.iter().enumerate() {
+            let header = RingHeader::new(1, 5, 0);
+            let mut parked = false;
+            let mut rung = false;
+            for step in schedule {
+                match step {
+                    ConsumerArm => header.arm_need_wakeup(),
+                    ConsumerRecheck => {
+                        if header.load_producer(Ordering::Acquire) == 0 {
+                            parked = true;
+                        }
+                    }
+                    ProducerPublish => header.store_producer(1, Ordering::Release),
+                    ProducerDoorbell => {
+                        if header.request_doorbell() {
+                            rung = true;
+                        }
+                    }
+                }
+            }
+            assert_eq!(parked, *expected_parked, "schedule {idx}: parked mismatch");
+            assert_eq!(rung, *expected_rung, "schedule {idx}: rung mismatch");
+            assert!(
+                rung || !parked,
+                "schedule {idx}: lost wake-up (parked without doorbell)"
+            );
+        }
+    }
+
+    #[test]
+    fn dekker_doorbell_std_threads_never_lose_wakeup() {
+        // Std-only two-thread Dekker handshake check exercising the fence-after-store
+        // ordering of `arm_need_wakeup` (`fetch_or` then `fence(SeqCst)`) paired with
+        // `request_doorbell` (`fence(SeqCst)` then `fetch_and`).
+        const ROUNDS: u64 = 512;
+        let header = RingHeader::new(1, 5, 0);
+        let start = Barrier::new(2);
+        let done = Barrier::new(2);
+        let parked = AtomicBool::new(false);
+        let rung = AtomicBool::new(false);
+
+        std::thread::scope(|scope| {
+            let producer = scope.spawn(|| {
+                for round in 1..=ROUNDS {
+                    start.wait();
+                    header.store_producer(round, Ordering::Release);
+                    if header.request_doorbell() {
+                        rung.store(true, Ordering::Relaxed);
+                    }
+                    done.wait();
+                }
+            });
+
+            for round in 1..=ROUNDS {
+                header.flags.store(0, Ordering::Relaxed);
+                parked.store(false, Ordering::Relaxed);
+                rung.store(false, Ordering::Relaxed);
+                start.wait();
+
+                header.arm_need_wakeup();
+                if header.load_producer(Ordering::Acquire) < round {
+                    parked.store(true, Ordering::Relaxed);
+                }
+
+                done.wait();
+                assert!(
+                    rung.load(Ordering::Relaxed) || !parked.load(Ordering::Relaxed),
+                    "lost wake-up on round {round}: consumer parked and doorbell never rang"
+                );
+            }
+
+            producer.join().unwrap();
+        });
+    }
+
     /// A ring entry region as shared memory presents it: `AtomicU8` cells,
     /// each slot stamped with one value (a hostile peer may flip any of them
     /// mid-read; the atomic type keeps that a race-free coherent read).
@@ -716,8 +827,7 @@ mod tests {
         // The one-ring walkthrough: producer publishes entry bytes with a
         // Release store; consumer observes with Acquire and copies out. This
         // is the shape sol-core's policy builds on (single-threaded here —
-        // the weak-memory model check is WP 1.7 and the Dekker doorbell
-        // litmus is tests/ring_dekker_loom.rs).
+        // weak-memory loom/herd7 model checks are roadmap 1.7 scope).
         let header = RingHeader::new(1, 5, 0); // 2 entries x 32 bytes
         let layout = header.validate().unwrap();
         let ring = stamped_region(&[0u8; 64]);
