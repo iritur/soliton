@@ -16,12 +16,16 @@
 
 mod eevdf;
 mod env;
+mod policy;
 mod queue;
 mod rt;
+mod steal;
 mod task;
 
 pub use eevdf::{EevdfKey, deadline_increment, is_eligible, key, lag_units, weighted_avg};
 pub use env::{FixedEnv, SchedEnv};
+pub use policy::{EevdfPolicy, Policy};
 pub use queue::{AdvanceOutcome, RunQueue};
 pub use rt::{RtAdmission, RtRequest, inherit_deadline};
+pub use steal::{StealOutcome, steal_between};
 pub use task::{Class, RtGrant, SchedTask, TaskId};

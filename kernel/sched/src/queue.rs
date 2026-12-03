@@ -102,6 +102,37 @@ impl<const CAP: usize> RunQueue<CAP> {
         eevdf::weighted_avg(&acc[..n])
     }
 
+    /// Sum of the queued tasks' weights (the imbalance signal for stealing).
+    #[must_use]
+    pub fn total_weight(&self) -> u64 {
+        let mut total = 0u64;
+        for t in self.entries.iter().flatten() {
+            total += u64::from(t.weight());
+        }
+        total
+    }
+
+    /// Remove and return the queued task with the largest EEVDF key — the
+    /// least urgent — skipping real-time tasks (pinned to their CPU by their
+    /// reservation). `None` when only real-time tasks are queued.
+    pub fn pop_least_urgent(&mut self) -> Option<SchedTask> {
+        let mut worst: Option<(eevdf::EevdfKey, usize)> = None;
+        for i in 0..self.len {
+            let t = self.slot(i);
+            if matches!(t.class(), Class::RealTime) {
+                continue;
+            }
+            let k = eevdf::key(t.vruntime(), t.slice(), t.weight(), t.id().0);
+            if worst.map(|(wk, _)| k > wk).unwrap_or(true) {
+                worst = Some((k, i));
+            }
+        }
+        let (_, i) = worst?;
+        let task = self.entries[i].take().expect("dense below len");
+        self.compact_after(i);
+        Some(task)
+    }
+
     // ---- mutators ---------------------------------------------------------
 
     /// Enqueue a task.
