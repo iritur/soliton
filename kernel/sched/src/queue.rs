@@ -13,7 +13,10 @@
 
 use crate::eevdf;
 use crate::task::{Class, SchedTask, TaskId};
-use sol_abi::{ADMISSION_NOT_HELD, ARGUMENT_INVALID_FIELD, RESOURCE_RING_FULL, SolError};
+use sol_abi::{
+    ADMISSION_NOT_HELD, ARGUMENT_INVALID_FIELD, INTERNAL_CORRUPT_STATE, RESOURCE_RING_FULL,
+    SolError,
+};
 
 /// What happened to the CPU's current task after time advanced.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,7 +60,7 @@ impl<const CAP: usize> RunQueue<CAP> {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            entries: [None; CAP],
+            entries: [const { None }; CAP],
             len: 0,
             current: None,
             picked_at: 0,
@@ -89,10 +92,24 @@ impl<const CAP: usize> RunQueue<CAP> {
     /// The task holding the CPU, if any.
     #[must_use]
     pub const fn current_id(&self) -> Option<TaskId> {
-        match self.current {
+        match &self.current {
             Some(t) => Some(t.id()),
             None => None,
         }
+    }
+
+    /// Whether a task with `id` is currently queued or running on this CPU.
+    #[must_use]
+    pub fn contains(&self, id: TaskId) -> bool {
+        if let Some(t) = &self.current
+            && t.id() == id
+        {
+            return true;
+        }
+        self.entries[..self.len]
+            .iter()
+            .flatten()
+            .any(|t| t.id() == id)
     }
 
     /// Weighted-average virtual time over every runnable task (queued plus
@@ -104,7 +121,7 @@ impl<const CAP: usize> RunQueue<CAP> {
             acc[n] = (t.vruntime(), t.weight());
             n += 1;
         }
-        if let Some(t) = self.current {
+        if let Some(t) = &self.current {
             acc[n] = (t.vruntime(), t.weight());
             n += 1;
         }
@@ -119,6 +136,24 @@ impl<const CAP: usize> RunQueue<CAP> {
             total += u64::from(t.weight());
         }
         total
+    }
+
+    /// Identity of the queued non-real-time task with the largest EEVDF key, if
+    /// any. Lets [`crate::steal::steal_between`] pre-check thief state before
+    /// popping a linear [`SchedTask`].
+    pub(crate) fn least_urgent_id(&self) -> Option<TaskId> {
+        let mut worst: Option<(eevdf::EevdfKey, TaskId)> = None;
+        for i in 0..self.len {
+            let t = self.slot(i);
+            if matches!(t.class(), Class::RealTime) {
+                continue;
+            }
+            let k = eevdf::key(t.vruntime(), t.slice(), t.weight(), t.id().0);
+            if worst.map(|(wk, _)| k > wk).unwrap_or(true) {
+                worst = Some((k, t.id()));
+            }
+        }
+        worst.map(|(_, id)| id)
     }
 
     /// Remove and return the queued task with the largest EEVDF key — the
@@ -146,22 +181,30 @@ impl<const CAP: usize> RunQueue<CAP> {
 
     /// Enqueue a task.
     ///
-    /// Refusals: a full queue (queued plus current reaches `CAP`, so the
-    /// running task always has a slot to requeue into on slice expiry or
-    /// preemption) → `RESOURCE_RING_FULL` (detail: the capacity);
-    /// a real-time task without an admission grant → `ADMISSION_NOT_HELD`
-    /// (detail: the task id) — the run queue is the boundary that keeps
-    /// un-admitted RT out, because `RtGrant` cannot be forged outside the
-    /// crate. The wake-up credit is clamped: a waking task may credit itself
-    /// at most one slice of virtual-runtime catch-up
-    /// (`v = max(v, avg - slice*W/w)`), the Linux `place_entity` rule, so a
-    /// long sleeper cannot demand unbounded service.
+    /// Refusals:
+    /// - a real-time task without an admission grant → `ADMISSION_NOT_HELD`
+    ///   (detail: the task id) — the run queue is the boundary that keeps
+    ///   un-admitted RT out, because `RtGrant` cannot be forged outside the
+    ///   crate;
+    /// - a duplicate `TaskId` already queued or running on this CPU →
+    ///   `INTERNAL_CORRUPT_STATE` (detail: the task id);
+    /// - a full queue (queued plus current reaches `CAP`, so the running task
+    ///   always has a slot to requeue into on slice expiry or preemption) →
+    ///   `RESOURCE_RING_FULL` (detail: the capacity).
+    ///
+    /// The wake-up credit is clamped: a waking task may credit itself at most
+    /// one slice of virtual-runtime catch-up (`v = max(v, avg - slice*W/w)`),
+    /// the Linux `place_entity` rule, so a long sleeper cannot demand
+    /// unbounded service.
     pub fn insert(&mut self, task: SchedTask) -> Result<(), SolError> {
-        if self.is_full() {
-            return Err(RESOURCE_RING_FULL.with_detail(CAP as u32));
-        }
         if matches!(task.class(), Class::RealTime) && !task.is_admitted_rt() {
             return Err(ADMISSION_NOT_HELD.with_detail(task.id().0 as u32));
+        }
+        if self.contains(task.id()) {
+            return Err(INTERNAL_CORRUPT_STATE.with_detail(task.id().0 as u32));
+        }
+        if self.is_full() {
+            return Err(RESOURCE_RING_FULL.with_detail(CAP as u32));
         }
         let avg = self.avg_vruntime();
         let credit = eevdf::deadline_increment(task.slice(), task.weight());
@@ -180,13 +223,13 @@ impl<const CAP: usize> RunQueue<CAP> {
     /// the id, truncated).
     pub fn dequeue(&mut self, id: TaskId) -> Result<SchedTask, SolError> {
         for i in 0..self.len {
-            if self.entries[i].map(|t| t.id()) == Some(id) {
+            if self.entries[i].as_ref().map(|t| t.id()) == Some(id) {
                 let task = self.entries[i].take().expect("matched id");
                 self.compact_after(i);
                 return Ok(task);
             }
         }
-        if self.current.map(|t| t.id()) == Some(id) {
+        if self.current.as_ref().map(|t| t.id()) == Some(id) {
             let task = self.current.take().expect("matched id");
             self.picked_at = 0;
             self.ran_ticks = 0;
@@ -199,7 +242,7 @@ impl<const CAP: usize> RunQueue<CAP> {
     /// runtime for the ticks since pick, and requeue the task once its slice
     /// expires. Refusal: no current task → `ARGUMENT_INVALID_FIELD`.
     pub fn advance(&mut self, env: &impl crate::env::SchedEnv) -> Result<AdvanceOutcome, SolError> {
-        let Some(task) = self.current else {
+        let Some(task) = self.current.take() else {
             return Err(ARGUMENT_INVALID_FIELD.with_detail(0));
         };
         let now = env.ticks();
@@ -214,13 +257,12 @@ impl<const CAP: usize> RunQueue<CAP> {
         let id = task.id();
         if self.ran_ticks >= task.slice() {
             self.sorted_insert(task);
-            self.current = None;
             self.picked_at = 0;
             self.ran_ticks = 0;
             Ok(AdvanceOutcome::SliceExpired { task: id })
         } else {
-            self.current = Some(task);
             let remaining = task.slice() - self.ran_ticks;
+            self.current = Some(task);
             Ok(AdvanceOutcome::Running {
                 task: id,
                 remaining,
@@ -363,11 +405,12 @@ impl<const CAP: usize> RunQueue<CAP> {
     /// Install slot `i`'s task as current at `env`'s now, compacting the slot.
     fn install(&mut self, i: usize, env: &impl crate::env::SchedEnv) -> TaskId {
         let task = self.entries[i].take().expect("dense below len");
+        let id = task.id();
         self.compact_after(i);
         self.picked_at = env.ticks();
         self.ran_ticks = 0;
         self.current = Some(task);
-        task.id()
+        id
     }
 
     /// Keep `entries[0..len]` dense and sorted after removing slot `i`.
@@ -687,10 +730,33 @@ mod tests {
         let _ = weight::BASE;
     }
 
+    #[test]
+    fn duplicate_task_id_is_refused_whether_queued_or_running() {
+        let mut q = Q::new();
+        q.insert(SchedTask::default_class(A, 10)).unwrap();
+        // Duplicate while queued.
+        assert_eq!(
+            q.insert(SchedTask::default_class(A, 10)).err(),
+            Some(INTERNAL_CORRUPT_STATE.with_detail(1))
+        );
+        assert_eq!(q.len(), 1);
+        // Duplicate while running as `current`.
+        assert_eq!(q.pick(&env(0)), Some(A));
+        assert_eq!(
+            q.insert(SchedTask::default_class(A, 10)).err(),
+            Some(INTERNAL_CORRUPT_STATE.with_detail(1))
+        );
+        assert_eq!(q.len(), 0);
+        // Once dequeued, the id may be inserted again.
+        let removed = q.dequeue(A).unwrap();
+        q.insert(removed).unwrap();
+        assert_eq!(q.len(), 1);
+    }
+
     impl Q {
         // Test-only: the slice of the task with `id` (crate-internal state).
         fn slice_of(&self, id: TaskId) -> u64 {
-            if let Some(t) = self.current
+            if let Some(t) = &self.current
                 && t.id() == id
             {
                 return t.slice();

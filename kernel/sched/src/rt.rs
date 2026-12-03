@@ -278,9 +278,9 @@ mod tests {
         assert_eq!(admission.used_bp(), 4_000);
         admission.release(midi_grant).expect("single release");
         assert_eq!(admission.used_bp(), 0);
-        // Double release is a kernel bug.
+        // Double release (even with a synthetic crate-internal token) is a kernel bug.
         assert_eq!(
-            admission.release(audio_grant).err(),
+            admission.release(RtGrant { token: 5_000 }).err(),
             Some(INTERNAL_CORRUPT_STATE.with_detail(5_000))
         );
         let _ = AUDIO;

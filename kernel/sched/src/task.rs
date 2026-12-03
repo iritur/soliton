@@ -43,7 +43,10 @@ pub mod weight {
 }
 
 /// A schedulable task, as sol-core presents it to the scheduler.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+///
+/// Non-`Copy`/non-`Clone` so a task (and any real-time admission grant it
+/// carries) has a single live owner and cannot be duplicated across CPUs.
+#[derive(Debug, PartialEq, Eq)]
 pub struct SchedTask {
     /// Identity (ties break by id).
     id: TaskId,
@@ -64,8 +67,11 @@ pub struct SchedTask {
     grant: Option<RtGrant>,
 }
 
-/// Real-time admission proof; minted only by `RtAdmission::admit`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Linear real-time admission proof; minted only by `RtAdmission::admit`.
+/// No `Copy`/`Clone`: one admitted reservation backs at most one task at a time
+/// and is returned to `RtAdmission::release` via [`SchedTask::into_rt_grant`]
+/// once the task exits.
+#[derive(Debug, PartialEq, Eq)]
 pub struct RtGrant {
     /// Admission state; opaque to everyone but `rt.rs`.
     pub(crate) token: u64,
@@ -207,9 +213,17 @@ impl SchedTask {
         self.vruntime
     }
 
+    /// Consume the task and extract its linear real-time admission grant (if
+    /// any) so the caller can return it to `RtAdmission::release` after
+    /// dequeuing the exiting task.
+    #[must_use]
+    pub const fn into_rt_grant(self) -> Option<RtGrant> {
+        self.grant
+    }
+
     /// Set the absolute deadline (crate-only: inheritance in `rt.rs`; the
     /// admitted RT constructor derives it from the grant instead).
-    pub const fn set_deadline_for_inheritance(&mut self, deadline: u64) {
+    pub(crate) const fn set_deadline_for_inheritance(&mut self, deadline: u64) {
         self.deadline = Some(deadline);
     }
 
@@ -296,7 +310,9 @@ mod tests {
     fn vruntime_advances_and_saturates_instead_of_wrapping() {
         let t = SchedTask::default_class(T1, 10);
         assert_eq!(t.advance_vruntime(500).vruntime(), 500);
-        let saturated = t.with_vruntime(i64::MAX - 1).advance_vruntime(10);
+        let saturated = SchedTask::default_class(T1, 10)
+            .with_vruntime(i64::MAX - 1)
+            .advance_vruntime(10);
         assert_eq!(saturated.vruntime(), i64::MAX, "saturation, not wraparound");
     }
 

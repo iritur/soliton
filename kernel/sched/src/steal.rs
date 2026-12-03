@@ -40,22 +40,28 @@ pub fn steal_between<const CAP: usize>(
     if victim_weight <= thief_weight.saturating_mul(2) {
         return StealOutcome::Balanced;
     }
-    match victim.pop_least_urgent() {
-        Some(task) => match thief.insert(task) {
-            // Insert re-clamps the credit to the thief's average — a stolen
-            // task cannot smuggle credit across queues.
-            Ok(()) => StealOutcome::Stole(task.id()),
-            Err(_) => {
-                // Queue full on the "empty-ish" thief: only possible if the
-                // imbalance gate passed with CAP entries already queued on the
-                // thief; the steal is abandoned with state intact.
-                victim.insert(task).expect("the task came from this queue");
-                StealOutcome::Balanced
-            }
-        },
-        // Only real-time tasks queued: they are pinned by their reservations.
-        None => StealOutcome::Balanced,
+    if thief.is_full() {
+        return StealOutcome::Balanced;
     }
+    // Pre-check candidate identity before popping so a full thief or duplicate
+    // id leaves both queues untouched with linear `SchedTask` ownership.
+    let Some(candidate_id) = victim.least_urgent_id() else {
+        // Only real-time tasks queued: they are pinned by their reservations.
+        return StealOutcome::Balanced;
+    };
+    if thief.contains(candidate_id) {
+        return StealOutcome::Balanced;
+    }
+    let task = victim
+        .pop_least_urgent()
+        .expect("least_urgent_id just located a stealable task");
+    let id = task.id();
+    // Insert re-clamps the credit to the thief's average — a stolen task cannot
+    // smuggle credit across queues.
+    thief
+        .insert(task)
+        .expect("thief has capacity, lacks this id, and popped tasks are non-RT");
+    StealOutcome::Stole(id)
 }
 
 #[cfg(test)]

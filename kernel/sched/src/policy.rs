@@ -13,7 +13,7 @@ use crate::queue::{AdvanceOutcome, RunQueue};
 use crate::rt::{RtAdmission, RtRequest};
 use crate::steal::{StealOutcome, steal_between};
 use crate::task::{RtGrant, SchedTask, TaskId};
-use sol_abi::{ARGUMENT_INVALID_FIELD, SolError};
+use sol_abi::{ARGUMENT_INVALID_FIELD, INTERNAL_CORRUPT_STATE, SolError};
 
 /// Exactly two CPUs' worth of queues — the steal domain's size.
 const QUEUES: usize = 2;
@@ -65,6 +65,9 @@ impl<const CAP: usize> Policy for EevdfPolicy<CAP> {
     fn enqueue(&mut self, cpu: usize, task: SchedTask) -> Result<(), SolError> {
         if cpu >= QUEUES {
             return Err(ARGUMENT_INVALID_FIELD.with_detail(cpu as u32));
+        }
+        if self.queues.iter().any(|q| q.contains(task.id())) {
+            return Err(INTERNAL_CORRUPT_STATE.with_detail(task.id().0 as u32));
         }
         self.queues[cpu].insert(task)
     }
@@ -204,9 +207,36 @@ mod tests {
         // …and cpu 1 never touches another CPU's reservation.
         policy.enqueue(1, SchedTask::default_class(A, 10)).unwrap();
         assert_eq!(policy.pick_next(1, &env(0)), Some(A));
-        policy.release_rt(grant).unwrap();
+        // Linear lifecycle: dequeue the exiting RT task to recover its grant,
+        // then release the reservation back to the policy.
+        let retired = policy.dequeue(0, RT).unwrap();
+        let returned_grant = retired
+            .into_rt_grant()
+            .expect("admitted RT task owns its grant");
+        policy.release_rt(returned_grant).unwrap();
         let (grant2, _) = policy.admit_rt(RtRequest::new(10, 5).unwrap(), 0).unwrap();
         let _ = grant2;
+    }
+
+    #[test]
+    fn duplicate_task_id_across_cpus_is_refused() {
+        let mut policy = EevdfPolicy::<8>::new();
+        policy.enqueue(0, SchedTask::default_class(A, 10)).unwrap();
+        // Same id on the other CPU while queued on cpu 0 is refused.
+        assert_eq!(
+            policy.enqueue(1, SchedTask::default_class(A, 10)).err(),
+            Some(INTERNAL_CORRUPT_STATE.with_detail(1))
+        );
+        // Same id on the other CPU while running as current on cpu 0 is refused.
+        assert_eq!(policy.pick_next(0, &env(0)), Some(A));
+        assert_eq!(
+            policy.enqueue(1, SchedTask::default_class(A, 10)).err(),
+            Some(INTERNAL_CORRUPT_STATE.with_detail(1))
+        );
+        // After dequeue from cpu 0, cpu 1 may accept it.
+        let task = policy.dequeue(0, A).unwrap();
+        policy.enqueue(1, task).unwrap();
+        assert_eq!(policy.pick_next(1, &env(0)), Some(A));
     }
 
     #[test]
