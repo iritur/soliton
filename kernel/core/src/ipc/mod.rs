@@ -31,6 +31,7 @@ mod arena;
 
 pub mod channel;
 pub mod event;
+pub mod futex;
 
 pub mod port;
 
@@ -38,6 +39,7 @@ pub mod wait;
 
 pub use channel::{ChannelPair, MAX_MSG_BYTES, MAX_MSG_HANDLES, Message, Side};
 pub use event::{Event, USER_SIGNAL_ALL};
+pub use futex::Futex;
 pub use port::{Observer, ObserverSet, Packet, PacketQueue, PacketStatus};
 pub use wait::WaitQueue;
 
