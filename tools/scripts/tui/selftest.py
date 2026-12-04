@@ -58,8 +58,8 @@ from tui import (
     form,
     input_line,
     menu,
-    missing_tools,
     multiselect,
+    prerequisite_gaps,
     render_table,
     run_step,
     run_steps,
@@ -540,12 +540,15 @@ def _t_steps() -> None:
     assert Step("s", ["echo", "a b"]).preview() == "echo 'a b'"
     assert Step("s", lambda: ["x", "1"]).command() == ["x", "1"], "argv may be resolved late"
     ghost = "soliton-no-such-tool-xyz"
-    fake = Step("needs a ghost", ["true"], tools=(ghost, "true"), hint="install the ghost pack")
-    assert missing_tools([fake]) == [f"`{ghost}` is not installed (needed for: needs a ghost) — install the ghost pack"]
-    assert missing_tools([]) == [] and missing_tools([fake, fake]) == missing_tools([fake]), "notes are de-duplicated"
+    fake = Step("needs a ghost", ["true"], tools=(ghost, "true"))
+    gaps = prerequisite_gaps([fake])
+    assert len(gaps) == 1 and gaps[0].subject == f"`{ghost}`" and gaps[0].affects == "needs a ghost"
+    assert "not in the tool catalog" in gaps[0].note
+    assert prerequisite_gaps([fake, fake]) == gaps, "gaps are de-duplicated"
+    assert prerequisite_gaps([]) == []
     present = Path(sys.executable).name
     if shutil.which(present):
-        assert missing_tools([Step("ok", ["true"], tools=(present,))]) == []
+        assert prerequisite_gaps([Step("ok", ["true"], tools=(present,))]) == []
 
     seen: list[str] = []
     with tempfile.TemporaryDirectory(prefix="soliton-tui-steps-") as td:
@@ -611,6 +614,100 @@ def _t_steps() -> None:
         printed: list[str] = []
         results = run_steps_plain([bad], cwd=root, echo=False, out=printed.append)
         assert not results[0].ok and any("exit 3" in line for line in printed)
+        printed = []
+        results = run_steps_plain([fake], cwd=root, echo=False, out=printed.append)
+        assert results[0].skipped and any(ghost in line and "needs a ghost" in line for line in printed), printed
+
+
+# ---------- 8b. host prerequisites ----------
+
+
+def _t_host() -> None:
+    from tui import host
+
+    assert host.platform_id() in {
+        "arch",
+        "ubuntu",
+        "debian",
+        "fedora",
+        "opensuse",
+        "alpine",
+        "macos",
+        "windows",
+        "freebsd",
+        "generic",
+    }
+    assert host.install_command("pkg", "arch") == "sudo pacman -S pkg"
+    assert host.install_command("pkg", "ubuntu") == "sudo apt install pkg"
+    assert host.install_command("pkg", "debian") == "sudo apt install pkg"
+    assert host.install_command("pkg", "fedora") == "sudo dnf install pkg"
+    assert host.install_command("pkg", "opensuse") == "sudo zypper install pkg"
+    assert host.install_command("pkg", "alpine") == "sudo apk add pkg"
+    assert host.install_command("pkg", "macos") == "brew install pkg"
+    assert "package manager" in host.install_command("pkg", "generic")
+
+    # Package names mirror the setup catalogs: Arch from toolchain-pins.toml, Ubuntu from setup-platforms.toml.
+    assert host.describe_tool("qemu-img", "x", "arch").install == "sudo pacman -S qemu-img"
+    assert host.describe_tool("qemu-img", "x", "ubuntu").install == "sudo apt install qemu-utils"
+    assert host.describe_tool("qemu-img", "x", "debian").install == "sudo apt install qemu-utils"
+    assert host.describe_tool("sgdisk", "x", "arch").install == "sudo pacman -S gptfdisk"
+    assert host.describe_tool("sgdisk", "x", "ubuntu").install == "sudo apt install gdisk"
+    assert host.describe_tool("xorriso", "x", "arch").install == "sudo pacman -S libisoburn"
+    assert host.describe_tool("mcopy", "x", "opensuse").install == "sudo zypper install mtools"
+    assert host.describe_tool("valgrind", "x", "fedora").install == "sudo dnf install valgrind"
+    cargo = host.describe_tool("cargo", "compile", "arch")
+    assert (
+        cargo.install == "sudo pacman -S rustup"
+        and cargo.solution == host.SETUP_BUILD
+        and cargo.purpose.startswith("compile")
+    )
+    unknown = host.describe_tool("no-such-binary-xyz", "step x", "arch")
+    assert unknown.subject == "`no-such-binary-xyz`" and "not in the tool catalog" in unknown.note
+    vmware = host.describe_tool("vmware", "launch", "arch")
+    assert (
+        vmware.install == "" and "AUR" in vmware.note and "copy the prepared" in vmware.note and vmware.solution == ""
+    )
+
+    ovmf = host.describe_file("ovmf", "boot", "arch")
+    assert ovmf.install == "sudo pacman -S edk2-ovmf" and ovmf.solution == host.SETUP_M0 and "/usr/share/" in ovmf.note
+    assert host.describe_file("ovmf", "boot", "ubuntu").install == "sudo apt install ovmf"
+    limine = host.describe_file("limine-cd", "iso", "ubuntu")
+    assert limine.install == "" and "no Limine package" in limine.note, "Ubuntu has no Limine package: say so"
+    assert "unknown file key" in host.describe_file("no-such-file-key", "x", "arch").note
+
+    # The warning names what, why, and how to fix it; the one-line note does the same for a skipped step.
+    gap = host.describe_tool("qemu-img", "VMware .vmdk disks", "arch")
+    rows = [row[0] for row in gap.lines()]
+    assert rows[0].startswith("  ! Missing `qemu-img` — convert") and rows[1].endswith(
+        "needed for : VMware .vmdk disks"
+    )
+    text = "\n".join(rows)
+    assert "install    : sudo pacman -S qemu-img" in text and "or run     : " + host.SETUP_M0 in text, text
+    assert gap.short == "missing `qemu-img` — needed for VMware .vmdk disks; fix: sudo pacman -S qemu-img"
+    assert gap.console().splitlines()[0].endswith(".vmdk disk.")
+    block = host.gaps_lines([gap, host.describe_tool("sgdisk", "gpt", "arch")])
+    assert block[0][0].startswith("  ! Missing prerequisites — 2 step(s)") and block[0][1] == A_ERR
+    assert host.gaps_lines([]) == []
+    # A tool without a distro package offers the repo-side solution first and keeps its manual instructions.
+    no_pkg = host.describe_tool("vmware", "launch", "ubuntu")
+    rows = [row[0] for row in no_pkg.lines()]
+    assert not any("install    :" in row for row in rows) and "or run" not in " ".join(rows)
+    assert any("note       :" in row and "copy the prepared" in row for row in rows)
+
+    # Live checks: a present tool is no gap; an absent one is, with this host's package manager.
+    present = Path(sys.executable).name
+    if shutil.which(present):
+        assert host.tool_gap(present, "x") is None
+    ghost = "soliton-no-such-tool-xyz"
+    live = host.tool_gap(ghost, "y")
+    assert live is not None and live.subject == f"`{ghost}`"
+    assert host.describe_tool(ghost, "y", host.platform_id()) == live
+    assert host.file_gap("no-such-file-key", "x") is not None
+    kvm = host.kvm_gap("x")
+    assert kvm is None or "kvm" in kvm.subject.lower()
+    assert host.step_gaps((), ("no-such-file-key",), "iso") == [
+        host.describe_file("no-such-file-key", "iso", host.platform_id())
+    ]
 
 
 # ---------- 9. real curses over a pseudo-terminal ----------
@@ -789,6 +886,7 @@ def run_selftest(*, pty_test: bool = True) -> int:
     _t_viewer()
     _t_plain()
     _t_steps()
+    _t_host()
     ran_pty = False
     if pty_test and sys.platform not in ("win32",) and App.available():
         try:
@@ -803,7 +901,7 @@ def run_selftest(*, pty_test: bool = True) -> int:
     suffix = " + real curses over a pty" if ran_pty else ""
     print(
         "tui selftest: OK (text metrics + canvas + menu/multiselect/form/confirm/table/viewer "
-        f"on scripted input + plain prompts + step runner{suffix})"
+        f"on scripted input + plain prompts + step runner + host prerequisites{suffix})"
     )
     return 0
 

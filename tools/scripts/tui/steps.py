@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0 OR MIT
 """Plan steps and their execution, shared by build.py / run.py / test.py / bench.py.
 
-A `Step` is one argv-only command plus what it needs: tools on PATH, a working directory,
-environment overrides, a timeout. Steps run in order; a missing tool skips its step with the
-install hint, a failed required step stops the plan, and cancelling terminates the whole
+A `Step` is one argv-only command plus what it needs: tools on PATH, firmware files, a
+working directory, environment overrides, a timeout. Steps run in order; a missing
+prerequisite skips its step with the install instruction and the setup.py solution
+(`host.Gap`), a failed required step stops the plan, and cancelling terminates the whole
 child process group. Progress is the caller's business: `echo=True` hands the terminal to
 the child, `run_steps_live` feeds the `on_line`/`on_poll` callbacks into its log window.
 
@@ -26,6 +27,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import cast
 
+from . import host
 from .core import (
     A_CURSOR,
     A_DIM,
@@ -55,6 +57,7 @@ MIN_COLS = 44
 
 PollFn = Callable[[], str | None]
 LineFn = Callable[[int, str], None]
+Gap = host.Gap
 
 
 @dataclass(frozen=True)
@@ -66,8 +69,8 @@ class Step:
     cwd: Path | None = None
     env: dict[str, str] = field(default_factory=dict)
     timeout: float | None = None
-    tools: tuple[str, ...] = ()  # binaries that must be on PATH
-    hint: str = ""  # install hint shown when a tool is missing
+    tools: tuple[str, ...] = ()  # binaries that must be on PATH (see host.TOOLS)
+    files: tuple[str, ...] = ()  # named firmware/bootloader files (see host.FILES)
     optional: bool = False  # a failure here is reported but does not stop the plan
 
     def command(self) -> list[str]:
@@ -97,19 +100,23 @@ def has_tool(name: str) -> bool:
     return shutil.which(name) is not None
 
 
-def missing_tools(steps: Sequence[Step]) -> list[str]:
-    """One note per absent tool, so a plan can warn before anything runs."""
-    notes: list[str] = []
-    seen: set[str] = set()
+def step_gaps(step: Step) -> list[Gap]:
+    """What the host lacks for this one step: absent binaries, then absent files."""
+    return host.step_gaps(step.tools, step.files, step.label)
+
+
+def prerequisite_gaps(steps: Sequence[Step]) -> list[Gap]:
+    """Every gap that keeps a step of the plan from running (de-duplicated), so the plan
+    can warn with install instructions before anything starts."""
+    gaps: list[Gap] = []
+    seen: set[tuple[str, str]] = set()
     for step in steps:
-        for tool in step.tools:
-            if tool in seen:
-                continue
-            seen.add(tool)
-            if shutil.which(tool) is None:
-                hint = f" — {step.hint}" if step.hint else ""
-                notes.append(f"`{tool}` is not installed (needed for: {step.label}){hint}")
-    return notes
+        for gap in step_gaps(step):
+            key = (gap.subject, gap.affects)
+            if key not in seen:
+                seen.add(key)
+                gaps.append(gap)
+    return gaps
 
 
 def all_ok(results: Sequence[StepResult]) -> bool:
@@ -148,10 +155,10 @@ def run_step(
 ) -> StepResult:
     """Run one step. Without `echo` the output is captured (tail kept, every line reported)."""
     result = StepResult(index=index, label=step.label)
-    missing = [tool for tool in step.tools if shutil.which(tool) is None]
-    if missing:
+    gaps = step_gaps(step)
+    if gaps:  # skipped, not failed: the note says what is missing and how to fix it
         result.skipped = True
-        result.note = f"missing {', '.join(missing)}" + (f" — {step.hint}" if step.hint else "")
+        result.note = "; ".join(gap.short for gap in gaps)
         return result
     argv = step.command()
     env = dict(os.environ)
@@ -174,7 +181,7 @@ def run_step(
         )
     except (FileNotFoundError, PermissionError, NotADirectoryError) as exc:
         result.skipped = True
-        result.note = f"cannot start `{argv[0]}`: {exc}" + (f" — {step.hint}" if step.hint else "")
+        result.note = f"cannot start `{argv[0]}`: {exc}"
         return result
 
     timed_out = False
