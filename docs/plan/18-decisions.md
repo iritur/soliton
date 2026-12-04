@@ -942,3 +942,76 @@ Metal A still exceeds the 4 ms 120 Hz p95 budget at 5 % damage under non-integer
 `render_scale`, restrict non-integer `render_scale` on the CPU rung (allowing exact integer
 $2\times$ on CPU and arbitrary fractional ratios on the GPU rung) rather than degrading the
 area filter to bilinear.
+
+---
+
+## ADR-028 — Capability negative suite: ten named escapes and one control, host first and guest second, each pinned by a mutation
+
+**Context.** The M1.3 exit criterion is "eleven negative boots: a process that tries each
+escape is refused; mutation builds go red" (`21-roadmap.md` §3, M1 1.3), and T3 requires
+"11 cap escapes + … + positive control" (`22-dev-workflow.md` §3); neither names the eleven.
+The research names them exactly once — F's `cap` boots: *unowned, forge, stale, rights, type,
+unmap, flood, quota, beyond, state, control*, with "`mutate-unchecked-index` must go red; Kani
+proves 5 properties over arbitrary handles" (`06-f-decisions.md`, "Capabilities" row) [DOC].
+F's A20 states the failure the suite exists to prevent: "A revoke that a copy escapes … the
+authority is still out there and the log says it was withdrawn" [DOC]. Soliton has a
+generation-carrying handle table with narrowed derivation and iterative revoke, host-tested
+(`kernel/core/src/handle.rs`, M1 wave 1) [CODE], per-call `RightsRequirement`s in the one
+`sol_syscall!` declaration (`kernel/abi/src/syscall.rs`) [CODE], and no user mode, so no
+process can yet be booted to *try* an escape [CODE].
+
+| Option | C1 | C2 | C3 | C4 | C5 | C6 | C7 | Weighted |
+|--------|----|----|----|----|----|----|----|----------|
+| A. Ad-hoc negative tests, written as bugs are found | 2 | 4 | 4 | 5 | 2 | 2 | 2 | 3.25 |
+| **B. A named suite of ten escapes + one control, run against the host kernel first and as guest boots second, each escape pinned by a source mutation** | 5 | 4 | 5 | 5 | 5 | 4 | 4 | **4.70** |
+| C. Mutation testing only (`cargo-mutants`), no named suite | 4 | 3 | 4 | 5 | 3 | 3 | 3 | 3.80 |
+| D. Prove the capability model first (Kani/Verus) before any suite | 5 | 1 | 3 | 5 | 4 | 2 | 2 | 3.60 |
+
+**Decision.** B (`06-f-decisions.md` "Capabilities" row; `11` §3.4; `18-notes` row 6):
+
+1. **Eleven named cases — ten escapes and one control** — carrying F's names, so a list the
+   research verified against a working kernel is not re-invented.
+2. **Each case names its refusal** (ADR-026 codes) and the mechanism that enforces it:
+
+| # | Case | The attempt | The refusal | Enforced by |
+|---|------|-------------|-------------|-------------|
+| 1 | `unowned` | a handle value that belongs to another process (its `index`/`generation` pair copied) | `AUTHORITY_MISSING_CAPABILITY`, or the caller's own unrelated object at that index — never the victim's | one handle table per process (§3.2): a value names a slot of *one* table |
+| 2 | `forge` | a fabricated value: a guessed generation, generation `0`, an index past the table | `AUTHORITY_REVOKED` / `AUTHORITY_MISSING_CAPABILITY` / `ARGUMENT_INVALID_FIELD` | generation-carrying values (§3.3 rule two) |
+| 3 | `stale` | a closed value reused; a value whose slot was re-minted | `AUTHORITY_REVOKED` | the generation bump at re-mint |
+| 4 | `rights` | an operation without its method right: send on a receive-only handle, derive a wider mask, transfer without `TRANSFER` | `AUTHORITY_MISSING_RIGHT`, `detail` = the missing bits | per-type method masks + a dispatcher that takes its rights from the declaration |
+| 5 | `type` | a handle of another type used for an operation (an `Event` offered to `channel_send`), even with full rights | `AUTHORITY_MISSING_RIGHT` | `RightsRequirement::On` + the per-type vocabulary |
+| 6 | `unmap` | derived authority outliving a withdrawn grant: after a revoke of the ancestor, a narrowed copy, a copy transferred to another process and a copy still in flight in a message all refuse — while a mere *close* of the ancestor leaves them alive | `AUTHORITY_REVOKED` on every descendant | derivation lineage links + iterative revoke across every table and in-flight record (§3.2, F A20) |
+| 7 | `flood` | creation without bound — handles, objects, messages, waiters, observers — to exhaust kernel memory | `RESOURCE_QUOTA_EXHAUSTED` (`detail` = the bound) or `RESOURCE_RING_FULL`; the kernel stays consistent and other processes are unaffected | bounded structures with local, deterministic refusal (§3.6, F A21) |
+| 8 | `quota` | exceeding the process's own account: object and handle limits | `RESOURCE_QUOTA_EXHAUSTED` (`detail` = the limit); release refunds and restores capacity | creator-pays accounting |
+| 9 | `beyond` | an argument reaching past what it was granted: a ring cursor past the region, a message past `MAX_MSG_BYTES` / `MAX_MSG_HANDLES`, a signal bit outside the user range, an unknown opcode | `ARGUMENT_INVALID_FIELD` (`detail` = the first offending field) or `ARGUMENT_UNKNOWN_OPCODE`; no free slot → `RESOURCE_RING_FULL` | checked offsets, copy-out-then-validate (§3.4) |
+| 10 | `state` | an operation invalid for the object's state: write to a channel whose peer closed, futex wait on a word that left `expected`, start a started thread, use a handle of an exited process | `PEER_CLOSED` / `ARGUMENT_INVALID_FIELD` / `AUTHORITY_REVOKED` | object state machines that fail closed |
+| 11 | `control` | the same operations with legitimately held handles | they succeed | — |
+
+3. **Host first, guest second.** From M1.3 wave 1 the scenario code runs against the
+   pure-logic `sol-core` on the host. Each case becomes a *boot* — a process in ring 3
+   attempting it through the syscall entry — as soon as user mode and address spaces exist;
+   M1.3 is not exited until all eleven run as boots.
+4. **Three assertions per refusal:** the exact `SolError`; the target's state is unchanged
+   (no bytes queued, no handle consumed, no reference released); and the control performs
+   the same call legitimately and succeeds — so a red case means a check is gone, not that
+   the path is broken.
+5. **Every escape is pinned by at least one named source mutation** that must turn its case
+   red. `tools/scripts/mutate.py` applies the named mutations and runs the suite in T3
+   whenever `kernel/core` or `kernel/abi` changed. Named today: `mutate-unchecked-index` and
+   `mutate-believed-header` (the two T3 inherited from F), `mutate-generation`,
+   `mutate-rights-check`, `mutate-transfer-right`, `mutate-revoke-depth`.
+   `mutate-no-doorbell-fence` is declared and not run until the `herd7`/`loom` litmus harness
+   of 1.7 exists: removing a fence is not observable from a single-threaded host test.
+6. **The suite grows with the surface.** A new object kind or syscall that opens a new
+   authority path adds its case to the existing escapes in the same change.
+
+**Consequences.** The M1.3 exit criterion becomes testable before any process can run; F's
+verified taxonomy transfers at no runtime cost. The price is the mutation tooling and a suite
+that every new kernel object kind must extend. The guest-boot half waits for user mode.
+
+**What would reverse this.** (1) If fuzzing, Kani or the hostile-peer suite finds a real
+escape that none of the ten expresses, the taxonomy is extended and the count in `21`/`22`
+changes with it. (2) If the guest boots are still missing once user mode and address spaces
+have landed, M1.3 is not exited — host-first is a sequencing choice, never a relaxation.
+(3) If the mutation runs exceed the T3 budget on the reference dev host, they move to T4
+behind the same loud-alarm rule as every other tier.

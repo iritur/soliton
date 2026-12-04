@@ -51,6 +51,7 @@ stubs that state what each crate will own.
 | the dev environment, tools and T0–T5 testing tiers | [`plan/22-dev-workflow.md`](plan/22-dev-workflow.md), [`research/18-dev-environment-and-testing.md`](research/18-dev-environment-and-testing.md) and ADR-024 |
 | which scripting language drives dev processes | [`research/19-dev-scripting.md`](research/19-dev-scripting.md) and ADR-025: Python 3 for all dev scripts, thin Rust `xtask`, zero `.sh` |
 | how errors, warnings, info and logs work | [`research/20-diagnostics-and-errors.md`](research/20-diagnostics-and-errors.md) and ADR-026: 8-byte `SolError` + `sol-diag` deferred binary per-CPU rings + FXT journal |
+| what the capability negative suite proves | ADR-028: ten named escapes + one control (F's `cap` taxonomy), host first and guest boots second, each escape pinned by a source mutation |
 | what to do next | [`plan/21-roadmap.md`](plan/21-roadmap.md), §8 |
 
 ## Index

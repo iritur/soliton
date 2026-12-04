@@ -1,10 +1,10 @@
 ---
 name: soliton-decisions
-description: Compact lookup of Soliton's 27 settled ADRs and memory retrieval rules so settled choices are never re-litigated.
+description: Compact lookup of Soliton's 28 settled ADRs and memory retrieval rules so settled choices are never re-litigated.
 when_to_use: Load before proposing architecture, tooling, config, packaging, diagnostics, or toolchain changes.
 ---
 
-# Soliton settled decisions (ADR-001..027)
+# Soliton settled decisions (ADR-001..028)
 
 Full records with scores and reversal conditions live in `docs/plan/18-decisions.md`. Do not re-open a settled choice unless its recorded reversal condition is met with new evidence. Also grep `.zcode/memories/INDEX.md` before changing a module.
 
@@ -24,3 +24,4 @@ Full records with scores and reversal conditions live in `docs/plan/18-decisions
 | 025 | **Python 3 (`python3 -I`)** for 100 % of dev scripting (`tools/scripts/`, `.zcode/hooks/`), thin Rust `xtask` (≤ 3k LOC), **ZERO `.sh` scripts**. |
 | 026 | 8-byte `Copy` `SolError` (6 closed domains, `errors.toml` codegen) + `sol-diag` deferred binary per-CPU rings (`.sol_diag` ELF interning, FXT journal in `soliton-logs`, state-tree bridge) + boundary `Report`/`miette`. |
 | 027 | Opt-in per-output `render_scale` (`output_scale ≤ render_scale ≤ 3.0`, KDL config) + **exact linear-light area filter on every downscaled Wayland draw** (GPU 4-tap bilinear reduction; CPU damage-clipped separable Q15 AVX2); first-party scenes supersample glyphs into the 1× atlas once instead of allocating a 2× framebuffer. |
+| 028 | Capability negative suite = **ten named escapes + one control** (`unowned, forge, stale, rights, type, unmap, flood, quota, beyond, state, control` — F's `cap` taxonomy), **host first, guest boots second** (M1.3 not exited until all eleven run as boots), three assertions per refusal (exact `SolError`, target state unchanged, control succeeds), every escape pinned by a named source mutation run in T3 (`tools/scripts/mutate.py`). |

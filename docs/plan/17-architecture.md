@@ -53,7 +53,7 @@ are review items listed honestly as such (study `06`, P02).
 | # | Invariant | Source | Check |
 |---|-----------|--------|-------|
 | I1 | No kernel entry and no copy on a hot path without a written reason; the counts are published per path. | F A13, claim 0037 | kernel-entry counters, lint on path definitions |
-| I2 | No ambient authority: a component holds what its manifest declares plus what was granted since. | F A22, Zircon, Redox | negative capability suite (fault boots) |
+| I2 | No ambient authority: a component holds what its manifest declares plus what was granted since. | F A22, Zircon, Redox | negative capability suite (fault boots; ADR-028) |
 | I3 | `unsafe` only in the allow-listed kernel crates; its share of the tree is gated. | F A01, Asterinas | workspace lint + share gate |
 | I4 | Kernel state is per-CPU; a word shared between cores names its ordering. | F A14 | `lint-percpu` |
 | I5 | State outlives code: a place survives its occupant; restart is a new spawn. | F A25 | chaos tests in the simulator and at boot |
