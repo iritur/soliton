@@ -32,15 +32,18 @@ mod arena;
 pub mod channel;
 pub mod event;
 pub mod futex;
-
 pub mod port;
-
+pub mod ring;
 pub mod wait;
 
 pub use channel::{ChannelPair, MAX_MSG_BYTES, MAX_MSG_HANDLES, Message, Side};
 pub use event::{Event, USER_SIGNAL_ALL};
 pub use futex::Futex;
 pub use port::{Observer, ObserverSet, Packet, PacketQueue, PacketStatus};
+pub use ring::{
+    CONTROL_OPCODE_OFFSET, Doorbell, NoDoorbell, RingIdentity, adopt, arm_and_recheck, disarm,
+    publish, retire, retire_seen, validate_entry, validate_now,
+};
 pub use wait::WaitQueue;
 
 /// An opaque packed kernel object id, as the crate root mints it.
