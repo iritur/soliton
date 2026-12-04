@@ -18,6 +18,7 @@ import os
 import platform
 import shutil
 import sys
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -443,7 +444,7 @@ def step_gaps(tools: tuple[str, ...], files: tuple[str, ...], affects: str) -> l
     return gaps
 
 
-def gaps_lines(gaps: list[Gap], *, heading: str = "Missing prerequisites") -> list[tuple[str, str]]:
+def gaps_lines(gaps: Sequence[Gap], *, heading: str = "Missing prerequisites") -> list[tuple[str, str]]:
     """Warning block for a plan or result dialog."""
     if not gaps:
         return []
@@ -454,6 +455,6 @@ def gaps_lines(gaps: list[Gap], *, heading: str = "Missing prerequisites") -> li
     return out[:-1]
 
 
-def print_gaps(gaps: list[Gap], *, heading: str = "Missing prerequisites") -> None:
+def print_gaps(gaps: Sequence[Gap], *, heading: str = "Missing prerequisites") -> None:
     for text, attr in gaps_lines(gaps, heading=heading):
         print(c(attr, text) if attr in (A_ERR, A_WARN, A_KEY, A_DIM) else text)
