@@ -29,8 +29,11 @@
 
 mod arena;
 
+pub mod channel;
+
 pub mod wait;
 
+pub use channel::{ChannelPair, MAX_MSG_BYTES, MAX_MSG_HANDLES, Message, Side};
 pub use wait::WaitQueue;
 
 /// An opaque packed kernel object id, as the crate root mints it.
