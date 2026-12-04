@@ -12,6 +12,11 @@
 
 #![no_std]
 
+// Tests format assert messages, share a ring between threads and use `Vec`.
+#[cfg(test)]
+extern crate std;
+
 pub mod handle;
+pub mod ipc;
 
 pub use handle::{Handle, HandleTable};
