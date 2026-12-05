@@ -399,10 +399,15 @@ def run_tier(wt: Path, tier: int, base: str, crate_filter: str | None) -> tuple[
             ("lock_selftest", "tools/scripts/lock.py", ["--selftest"], None),
             ("vm_selftest", "tools/scripts/vm.py", ["--selftest"], None),
             ("image_selftest", "tools/scripts/image.py", ["--selftest"], None),
+            ("tui_selftest", "tools/scripts/tui/selftest.py", ["--selftest"], None),
+            ("build_selftest", "tools/scripts/build.py", ["--selftest"], None),
+            ("run_selftest", "tools/scripts/run.py", ["--selftest"], None),
+            ("test_selftest", "tools/scripts/test.py", ["--selftest"], None),
         ]
         if tier >= 2:
             # Preserve the `policy:setup_dev_selftest` ID to stay aligned with hook-protected `tools/no_skip.txt`.
             policy_scripts.append(("setup", "tools/scripts/setup.py", ["--selftest"], "policy:setup_dev_selftest"))
+            policy_scripts.append(("bench_selftest", "tools/scripts/bench.py", ["--selftest"], None))
             policy_scripts.append(("ci_yaml", "__ci_yaml__", [], "policy:ci_yaml_plain_scalars"))
         for label, rel, extra, pid in policy_scripts:
             t0 = time.monotonic()
