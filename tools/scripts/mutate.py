@@ -83,8 +83,8 @@ MUTATIONS: Final[tuple[dict[str, str], ...]] = (
     _mutation(
         "mutate-transferred-lineage",
         "kernel/core/src/kernel.rs",
-        "                    if dead_count < REVOKE_DEAD {\n                        dead[dead_count] = (record.vacated.owner, record.vacated.slot, record.vacated.generation);\n                        dead_count += 1;\n                    }",
-        "                    let _ = (record.vacated.owner, record.vacated.slot, record.vacated.generation);",
+        "                    // there, and they die with the ancestor (F A20).\n                    if dead_count < REVOKE_DEAD {",
+        "                    if false && dead_count < REVOKE_DEAD {",
         "unmap: descendants derived BEFORE a transfer die with the ancestor",
     ),
     _mutation(
