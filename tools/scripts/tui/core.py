@@ -284,6 +284,13 @@ class ScriptedInputExhausted(RuntimeError):
     """A MemoryCanvas dialog asked for more keys than the script provided."""
 
 
+# An exhausted script must die loudly, not drip KEY_NONE forever: a dialog that
+# redraws on every poll would spin a test (or a CI job) to its wall-clock kill
+# instead of naming the flow/script mismatch. High enough that legitimate
+# polling loops (live_window redraws at ~10 Hz for a <= 20 s boot) never trip.
+MEMORY_SPIN_LIMIT: int = 10_000
+
+
 class Canvas(Protocol):
     """Drawing and input surface every dialog is written against."""
 
@@ -321,6 +328,8 @@ class MemoryCanvas:
         self.refreshes = 0
         self.timeout_ms = -1
         self.last_mouse: MouseEvent | None = None
+        self.consumed = 0
+        self._idle = 0
 
     @property
     def height(self) -> int:
@@ -390,12 +399,20 @@ class MemoryCanvas:
 
     def getch(self) -> int:
         if self._events:
+            self.consumed += 1
+            self._idle = 0
             event = self._events.pop(0)
             if isinstance(event, MouseEvent):
                 self.last_mouse = event
                 return KEY_CLICK
             return event
         if self.timeout_ms > 0:
+            self._idle += 1
+            if self._idle >= MEMORY_SPIN_LIMIT:
+                raise ScriptedInputExhausted(
+                    f"scripted flow consumed {self.consumed} keys and then spun {self._idle} idle polls "
+                    "waiting for more — the flow wants keys the script does not provide"
+                )
             return KEY_NONE
         raise ScriptedInputExhausted("scripted input exhausted while a dialog waited for a key")
 
