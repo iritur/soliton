@@ -967,6 +967,28 @@ mod tests {
     }
 
     #[test]
+    fn wrap_skips_generation_zero_so_a_zeroed_value_never_resolves() {
+        let mut table = HandleTable::<2>::new();
+        let first = table.insert(ObjType::EVENT, ObjType::EVENT.vocabulary()).expect("insert");
+        table.close(first).expect("close");
+
+        // Age the slot to the wrap boundary, then re-mint: the next
+        // generation would be 0, and must continue at 1 — the mutation
+        // `mutate-generation` deletes exactly this skip, and this test is
+        // its pin.
+        table.slots[first.index() as usize].generation = u32::MAX;
+        let wrapped = table.insert(ObjType::EVENT, ObjType::EVENT.vocabulary()).expect("reuse");
+        assert_eq!(wrapped.index(), first.index(), "first-fit took the slot");
+        assert_eq!(wrapped.generation(), 1, "0 was skipped");
+
+        // The zeroed word names nothing (the slot's generation is 1).
+        let err = table
+            .lookup(Handle::from_raw(wrapped.index(), 0))
+            .expect_err("generation 0 never resolves");
+        assert_eq!(err.code, AUTHORITY_MISSING_CAPABILITY.code);
+    }
+
+    #[test]
     fn dead_slot_keeps_resolving_as_revoked_until_re_mint() {
         let mut table = HandleTable::<8>::new();
         let handle = table
