@@ -44,8 +44,8 @@ actions = ["rustup_sync"]
 title = "Build, linking & editor tooling (mold, wild, sccache, llvm)"
 milestone = "M0"
 tiers = "T0-T2"
-description = "Fast host linkers (mold 3.0 / wild), LLVM/LLD/Clang, sccache, Taplo TOML LSP/validator, and workspace utilities."
-pacman = ["base-devel", "clang", "lld", "llvm", "mold", "wild", "sccache", "pkgconf", "cmake", "ninja", "taplo-cli", "ripgrep", "fd", "jq", "git"]
+description = "Fast host linkers (mold 3.0 / wild), LLVM/LLD/Clang, sccache, Taplo TOML LSP/validator, and workspace utilities (git, GitHub CLI `gh`)."
+pacman = ["base-devel", "clang", "lld", "llvm", "mold", "wild", "sccache", "pkgconf", "cmake", "ninja", "taplo-cli", "ripgrep", "fd", "jq", "git", "github-cli"]
 
 [groups.python_dev]
 title = "Python 3 dev scripting & static checks (uv, ruff, ty, mypy)"
