@@ -705,26 +705,28 @@ a:hover {
 }
 
 .prose h2 {
-  display: flex;
-  align-items: baseline;
-  gap: 14px;
+  position: relative;
   font-family: var(--font-serif);
   font-size: 24px;
   font-weight: 500;
   line-height: 1.28;
   letter-spacing: -0.015em;
   margin: 0 0 20px;
-  padding-top: 12px;
-  border-top: 1px solid var(--rule);
   color: var(--ink);
 }
 
+/* The section number lives in the left margin column, clear of the
+   heading text — no rule above the heading. */
 .prose h2 .sec-num {
+  position: absolute;
+  right: calc(100% + 28px);
+  top: 0.3em;
   font-family: var(--font-mono);
   font-size: 12px;
   font-weight: 500;
   font-variant-numeric: tabular-nums;
   color: var(--accent-ink);
+  line-height: 1;
 }
 
 .prose h3 {
@@ -1398,6 +1400,17 @@ a:hover {
     padding: 2px 0 2px 14px;
     border-top: none;
     border-left: 2px solid var(--accent-line);
+  }
+
+  /* No left margin column: the section number returns inline. */
+  .prose h2 {
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+  }
+
+  .prose h2 .sec-num {
+    position: static;
   }
 
   .toc-rail {
