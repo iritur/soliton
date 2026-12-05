@@ -31,6 +31,10 @@ python3 -I tools/scripts/setup.py                       # interactive profile di
 python3 -I tools/scripts/setup.py --profile build       # minimal stable-only source build (cross-platform)
 python3 -I tools/scripts/setup.py --check               # audit readiness (add `--profile build` for build-only audit)
 python3 -I tools/scripts/setup.py --profile dev --dry-run
+python3 -I tools/scripts/build.py                       # developer build front-end (presets → plan → live progress)
+python3 -I tools/scripts/run.py                         # boot a built image in QEMU/KVM (`--smoke`: checked run)
+python3 -I tools/scripts/test.py                        # test what a change touches (blast-radius crate picker)
+python3 -I tools/scripts/bench.py --suite footprint     # developer suites + regression report (ADR-019 rules)
 ```
 
 Both `tools/scripts/setup.py` and `tools/xtask` read one pin file:
