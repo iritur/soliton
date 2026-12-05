@@ -18,5 +18,6 @@ extern crate std;
 
 pub mod handle;
 pub mod ipc;
+pub mod koid;
 
 pub use handle::{Handle, HandleTable};
