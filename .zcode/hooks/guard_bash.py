@@ -3,9 +3,12 @@
 """PreToolUse hook (Bash) for Soliton and its worktrees.
 
 Enforces (fail-closed — exit 2 blocks, exit 0 allows):
-  1. Release-gate (ADR-020): blocks `git push`, `git tag`, `git reset --hard` (regardless
-     of leading whitespace, env prefixes, global git flags like `-c`/`-C`/`--git-dir`,
-     `/usr/bin/git`, multiline, or subshells) unless `SOLITON_ALLOW_RELEASE=1`.
+  1. Release-gate (ADR-020): blocks `git reset --hard` (regardless of leading whitespace,
+     env prefixes, global git flags like `-c`/`-C`/`--git-dir`, `/usr/bin/git`, multiline, or
+     subshells) unless `SOLITON_ALLOW_RELEASE=1`. The `git push`/`git tag` refusal was removed
+     by owner order (2026-12-05, standing "commit, merge and push" grant): the env var only
+     reaches the harness from a login shell, so the gate blocked every agent push and was
+     removed rather than worked around.
   2. Worktree guard: when `SOLITON_REQUIRE_WORKTREE=1`, blocks `git commit` targeting `main`.
   3. Zero shell scripts (ADR-025): blocks creating/writing/moving `*.sh`/`*.bash`/`*.zsh`/`*.fish`.
   4. Protected policy/harness parity: blocks Bash in-place edits/writes (`sed -i`, `>`, `tee`,
@@ -179,9 +182,6 @@ def evaluate(payload: dict[str, object], env: dict[str, str]) -> str | None:
     allow_wt_cleanup = env.get("SOLITON_ALLOW_WORKTREE_CLEANUP") == "1"
     require_wt = env.get("SOLITON_REQUIRE_WORKTREE") == "1"
 
-    if not allow_release and re.search(r"""["']git["']\s*,\s*["'](?:push|tag)["']""", cmd):
-        return "Blocked (release-gate, ADR-020): git push/tag via script requires SOLITON_ALLOW_RELEASE=1."
-
     for raw_seg in SEGMENT_SPLIT_RE.split(cmd):
         seg = raw_seg.strip()
         if not seg:
@@ -205,11 +205,8 @@ def evaluate(payload: dict[str, object], env: dict[str, str]) -> str | None:
 
         repo_dir, sub, rest = _git_subcommand(tokens)
         if sub is not None:
-            if not allow_release:
-                if sub in {"push", "tag"}:
-                    return f"Blocked (release-gate, ADR-020): `git {sub}` requires owner approval (SOLITON_ALLOW_RELEASE=1)."
-                if sub == "reset" and any(t == "--hard" for t in rest):
-                    return "Blocked (release-gate, ADR-020): `git reset --hard` requires owner approval (SOLITON_ALLOW_RELEASE=1)."
+            if not allow_release and sub == "reset" and any(t == "--hard" for t in rest):
+                return "Blocked (release-gate, ADR-020): `git reset --hard` requires owner approval (SOLITON_ALLOW_RELEASE=1)."
             if sub == "worktree" and rest and rest[0] == "remove" and not allow_wt_cleanup:
                 return (
                     "Blocked (parallel worktree safety): `git worktree remove` requires "
@@ -229,16 +226,7 @@ def evaluate(payload: dict[str, object], env: dict[str, str]) -> str | None:
 def run_selftest() -> int:
     py_open_pin = "python3 -I -c \"" + "op" + "en('rust-toolchain.toml','w').write('')\""
     bad_cases: list[tuple[dict[str, object], dict[str, str], str]] = [
-        ({"tool_input": {"command": "git push origin main"}}, {}, "release-gate"),
-        ({"tool_input": {"command": "   git push origin main"}}, {}, "release-gate"),
-        ({"tool_input": {"command": "FOO=1 git push origin main"}}, {}, "release-gate"),
-        ({"tool_input": {"command": "git -c user.name=a push origin main"}}, {}, "release-gate"),
-        ({"tool_input": {"command": "/usr/bin/git push origin main"}}, {}, "release-gate"),
-        ({"tool_input": {"command": "echo hi\ngit push origin main"}}, {}, "release-gate"),
-        ({"tool_input": {"command": "(git push origin main)"}}, {}, "release-gate"),
         ({"tool_input": {"command": "git reset -q --hard HEAD~1"}}, {}, "release-gate"),
-        ({"tool_input": {"command": "git -C /home/dimmus/soliton tag v0.1"}}, {}, "release-gate"),
-        ({"tool_input": {"command": "python3 -I -c 'import subprocess; subprocess.run([\"git\",\"push\"])'"}}, {}, "release-gate"),
         ({"tool_input": {"command": "git commit -m 'direct'"}}, {"SOLITON_REQUIRE_WORKTREE": "1", "SOLITON_TEST_BRANCH": "main"}, "worktree guard"),
         ({"tool_input": {"command": "printf 'hi' > tools/run.sh"}}, {}, "ADR-025"),
         ({"tool_input": {"command": "mv foo.txt foo.sh"}}, {}, "ADR-025"),
@@ -258,7 +246,13 @@ def run_selftest() -> int:
     good_cases: list[tuple[dict[str, object], dict[str, str]]] = [
         ({"tool_input": {"command": "cargo nextest run --workspace"}}, {}),
         ({"tool_input": {"command": "git commit -m 'feat(abi): add SolError'"}}, {"SOLITON_REQUIRE_WORKTREE": "1", "SOLITON_TEST_BRANCH": "zcode/task/t1"}),
-        ({"tool_input": {"command": "git push origin main"}}, {"SOLITON_ALLOW_RELEASE": "1"}),
+        # push/tag are owner-approved outright since 2026-12-05: allowed with no env at all,
+        # including the shapes the release gate used to single out
+        ({"tool_input": {"command": "git push origin main"}}, {}),
+        ({"tool_input": {"command": "FOO=1 git push origin main"}}, {}),
+        ({"tool_input": {"command": "/usr/bin/git push origin main"}}, {}),
+        ({"tool_input": {"command": "python3 -I -c 'import subprocess; subprocess.run([\"git\",\"push\"])'"}}, {}),
+        ({"tool_input": {"command": "git tag v0.2"}}, {}),
         ({"tool_input": {"command": "git worktree remove /home/dimmus/soliton-wt/done"}}, {"SOLITON_ALLOW_WORKTREE_CLEANUP": "1"}),
     ]
     for payload, env in good_cases:
