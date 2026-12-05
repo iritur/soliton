@@ -83,7 +83,7 @@ apt = ["curl", "ca-certificates"]
 actions = ["rustup_ensure", "rustup_sync"]
 
 [ubuntu.groups.build_accel]
-apt = ["build-essential", "clang", "lld", "llvm", "mold", "pkg-config", "cmake", "ninja-build", "ripgrep", "fd-find", "jq", "git"]
+apt = ["build-essential", "clang", "lld", "llvm", "mold", "pkg-config", "cmake", "ninja-build", "ripgrep", "fd-find", "jq", "git", "gh"]
 cargo = ["sccache", "taplo-cli"]
 
 [ubuntu.groups.python_dev]
