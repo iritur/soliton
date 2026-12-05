@@ -373,6 +373,107 @@ sol_syscall! {
         ring: required("wake side of the same slow path; the fast path never \
               enters the kernel"),
     },
+    job_create {
+        id: 13,
+        doc: "Create a child job under a parent job — the resource and \
+              policy tree grows only downward.",
+        signature: "job_create(parent_job: &Handle, out: &mut Handle) -> SolError",
+        ownership: Produced,
+        rights: [RightsRequirement::on(ObjType::JOB, Rights::JOB_CREATE_JOB)],
+        ring: required("resource-tree growth is one-shot control-plane work; \
+              every later quota refusal is local to the new subtree"),
+    },
+    process_exit {
+        id: 14,
+        doc: "Exit the calling process with a result code. No handle \
+              operand; every remaining thread exits with it.",
+        signature: "process_exit(code: u64) -> SolError",
+        ownership: NoHandle,
+        rights: [],
+        ring: required("teardown of the calling process itself; there is no \
+              object operand and no data path"),
+    },
+    thread_start {
+        id: 15,
+        doc: "Start a thread that exists but has not run: `Initial` becomes \
+              schedulable.",
+        signature: "thread_start(thread: &Handle) -> SolError",
+        ownership: Borrowed,
+        rights: [RightsRequirement::on(ObjType::THREAD, Rights::THREAD_START)],
+        ring: required("waking a not-yet-running thread is control-plane \
+              work; the run-queue integration is sol-core policy"),
+    },
+    event_create {
+        id: 16,
+        doc: "Create a signal object: a word of user signal bits with no \
+              waiter state of its own.",
+        signature: "event_create(out: &mut Handle) -> SolError",
+        ownership: Produced,
+        rights: [],
+        ring: required("creates the signalling primitive itself; signalling \
+              feeds port observers and ring NEED_WAKEUP, not a bulk path"),
+    },
+    event_clear {
+        id: 17,
+        doc: "Withdraw signals from an event.",
+        signature: "event_clear(event: &Handle, signals: u32) -> SolError",
+        ownership: Borrowed,
+        rights: [RightsRequirement::on(ObjType::EVENT, Rights::EVENT_SIGNAL)],
+        ring: required("signalling is the doorbell primitive that feeds \
+              NEED_WAKEUP (§3.4), not a bulk path"),
+    },
+    port_create {
+        id: 18,
+        doc: "Create a port: the bounded packet queue a thread waits on.",
+        signature: "port_create(out: &mut Handle) -> SolError",
+        ownership: Produced,
+        rights: [],
+        ring: required("creates the waiting primitive itself; the blocking \
+              API sits above rings and doorbells (§3.4)"),
+    },
+    port_queue {
+        id: 19,
+        doc: "Queue a user packet on a port.",
+        signature: "port_queue(port: &Handle, packet: PacketRef) -> SolError",
+        ownership: Borrowed,
+        rights: [RightsRequirement::on(ObjType::PORT, Rights::PORT_QUEUE)],
+        ring: required("packet enqueue is bounded control-plane traffic; \
+              bulk data belongs to a registered Ring (§3.4)"),
+    },
+    port_bind {
+        id: 20,
+        doc: "Arm an observer: deliver a packet to a port when the source's \
+              signals satisfy the trigger. The source operand is polymorphic \
+              (any waitable type); its wait-right policy is a sol-core \
+              dispatch decision.",
+        signature: "port_bind(source: &Handle, port: &Handle, key: u64, trigger: u32) -> SolError",
+        ownership: Borrowed,
+        rights: [RightsRequirement::on(ObjType::PORT, Rights::PORT_QUEUE)],
+        ring: required("binding a source to a port is control-plane work; \
+              the packets it later fires are the wait path"),
+    },
+    port_cancel {
+        id: 21,
+        doc: "Withdraw an observer: the key's binding is cancelled and a \
+              Cancelled packet is delivered (cancellation is a status, never \
+              an error — ADR-026).",
+        signature: "port_cancel(port: &Handle, key: u64) -> SolError",
+        ownership: Borrowed,
+        rights: [RightsRequirement::on(ObjType::PORT, Rights::PORT_QUEUE)],
+        ring: required("cancellation is rare control-plane work; the blocked \
+              waiter must always learn why it woke"),
+    },
+    futex_create {
+        id: 22,
+        doc: "Create a futex object: the sleep side of a user-space lock \
+              over a word in shared memory.",
+        signature: "futex_create(out: &mut Handle) -> SolError",
+        ownership: Produced,
+        rights: [],
+        ring: required("creates the lock primitive itself; the fast path is \
+              a compare-exchange in shared memory that never enters the \
+              kernel"),
+    },
 }
 
 /// Look a syscall up by wire id. Ids are dense `1..=SYSCALL_COUNT` (pinned by
@@ -392,7 +493,7 @@ mod tests {
     use std::{format, vec::Vec};
 
     /// The exact surface this wave must declare, in table order.
-    const EXPECTED_NAMES: [&str; 12] = [
+    const EXPECTED_NAMES: [&str; 22] = [
         "handle_close",
         "handle_duplicate",
         "process_create",
@@ -405,11 +506,21 @@ mod tests {
         "event_signal",
         "futex_wait",
         "futex_wake",
+        "job_create",
+        "process_exit",
+        "thread_start",
+        "event_create",
+        "event_clear",
+        "port_create",
+        "port_queue",
+        "port_bind",
+        "port_cancel",
+        "futex_create",
     ];
 
     #[test]
-    fn surface_is_exactly_the_twelve_declared_syscalls() {
-        assert_eq!(SYSCALL_COUNT, 12);
+    fn surface_is_exactly_the_declared_syscalls() {
+        assert_eq!(SYSCALL_COUNT, 22);
         for (i, expected) in EXPECTED_NAMES.iter().enumerate() {
             let info = TABLE[i];
             assert_eq!(info.name, *expected, "table position {i}");
@@ -435,7 +546,13 @@ mod tests {
         assert_eq!(channel_create::OWNERSHIP, Ownership::Produced);
         assert_eq!(channel_recv::OWNERSHIP, Ownership::Produced);
         assert_eq!(thread_exit::OWNERSHIP, Ownership::NoHandle);
+        assert_eq!(process_exit::OWNERSHIP, Ownership::NoHandle);
         assert_eq!(futex_wake::info(), syscall_at(12).unwrap());
+        assert_eq!(job_create::ID, 13);
+        assert_eq!(thread_start::ID, 15);
+        assert_eq!(port_bind::info(), syscall_at(20).unwrap());
+        assert_eq!(port_cancel::info(), syscall_at(21).unwrap());
+        assert_eq!(futex_create::ID, 22);
     }
 
     #[test]
@@ -459,6 +576,16 @@ mod tests {
             (event_signal::OWNERSHIP, Ownership::Borrowed),
             (futex_wait::OWNERSHIP, Ownership::Borrowed),
             (futex_wake::OWNERSHIP, Ownership::Borrowed),
+            (job_create::OWNERSHIP, Ownership::Produced),
+            (process_exit::OWNERSHIP, Ownership::NoHandle),
+            (thread_start::OWNERSHIP, Ownership::Borrowed),
+            (event_create::OWNERSHIP, Ownership::Produced),
+            (event_clear::OWNERSHIP, Ownership::Borrowed),
+            (port_create::OWNERSHIP, Ownership::Produced),
+            (port_queue::OWNERSHIP, Ownership::Borrowed),
+            (port_bind::OWNERSHIP, Ownership::Borrowed),
+            (port_cancel::OWNERSHIP, Ownership::Borrowed),
+            (futex_create::OWNERSHIP, Ownership::Produced),
         ];
         for (actual, expected) in classes {
             assert_eq!(actual, expected);

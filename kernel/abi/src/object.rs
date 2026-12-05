@@ -155,7 +155,8 @@ impl ObjType {
                 Rights::DUPLICATE.bits()
                     | Rights::INSPECT.bits()
                     | Rights::TRANSFER.bits()
-                    | Rights::JOB_CREATE_PROCESS.bits(),
+                    | Rights::JOB_CREATE_PROCESS.bits()
+                    | Rights::JOB_CREATE_JOB.bits(),
             ),
             Self::THREAD => Rights::from_bits_retain(
                 Rights::DUPLICATE.bits()
@@ -350,6 +351,8 @@ impl Rights {
     pub const THREAD_START: Self = Self(1 << 6);
     /// Create a child process in this job (`process_create`).
     pub const JOB_CREATE_PROCESS: Self = Self(1 << 7);
+    /// Create a child job in this job (`job_create`).
+    pub const JOB_CREATE_JOB: Self = Self(1 << 42);
 
     // Memory.
     /// Read the `VmObject`'s contents.
@@ -512,6 +515,7 @@ mod tests {
             Rights::PROCESS_TERMINATE,
             Rights::THREAD_START,
             Rights::JOB_CREATE_PROCESS,
+            Rights::JOB_CREATE_JOB,
             Rights::VMO_READ,
             Rights::VMO_WRITE,
             Rights::VMO_MAP,
