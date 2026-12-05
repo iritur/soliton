@@ -43,7 +43,7 @@
         kernel, hardware platform, desktop stack, and finally self-hosting verification.
       </p>
       <div class="article-meta">
-        <span><span class="status-tag is-now">Active · Phase I</span></span>
+        <span><span class="status-tag is-now">Active · Phase II</span></span>
         <span>Downward dependencies only</span>
         <span>Gates activate with risk</span>
       </div>
@@ -63,30 +63,30 @@
             <div class="diagram-frame">
               <svg viewBox="0 0 760 220" role="img" aria-labelledby="ph-title ph-desc">
                 <title id="ph-title">Five architectural build phases of Soliton OS</title>
-                <desc id="ph-desc">Five ascending architectural strata from Phase I Specification and Apparatus through Phase V Self-Hosting and Proofs, showing Phase I active now.</desc>
+                <desc id="ph-desc">Five ascending architectural strata from Phase I Specification and Apparatus through Phase V Self-Hosting and Proofs, showing Phase I complete with skill evals pending and Phase II active now.</desc>
 
-                <!-- Phase I (Active) -->
-                <rect x="20" y="156" width="720" height="36" fill="#ebf2f6" stroke="#27536e" stroke-width="1.3" />
-                <text x="36" y="178" font-family="monospace" font-size="11" font-weight="600" fill="#27536e">PHASE I · PLAN + M0</text>
+                <!-- Phase I (Done, 5/6 M0 gates) -->
+                <rect x="20" y="156" width="720" height="36" fill="#edf4ee" stroke="#25563b" stroke-width="1.2" />
+                <text x="36" y="178" font-family="monospace" font-size="11" font-weight="600" fill="#25563b">PHASE I · PLAN + M0</text>
                 <text x="206" y="178" font-family="sans-serif" font-size="12.5" fill="#141413">Specification, Dev Harness, Baselines &amp; UEFI Boot Frame</text>
-                <text x="724" y="178" text-anchor="end" font-family="monospace" font-size="10.5" font-weight="600" fill="#27536e">ACTIVE NOW</text>
+                <text x="724" y="178" text-anchor="end" font-family="monospace" font-size="10.5" font-weight="600" fill="#25563b">DONE · EVALS OPEN</text>
 
-                <!-- Phase II -->
-                <rect x="20" y="114" width="720" height="34" fill="#fafaf8" stroke="#dcdcd5" stroke-width="1" />
-                <text x="36" y="135" font-family="monospace" font-size="11" fill="#62625c">PHASE II · M1</text>
-                <text x="206" y="135" font-family="sans-serif" font-size="12.5" fill="#3b3b38">Capability Kernel, SPSC Rings, EEVDF, Memory &amp; First Drivers</text>
-                <text x="724" y="135" text-anchor="end" font-family="monospace" font-size="10.5" fill="#62625c">NEXT</text>
+                <!-- Phase II (Active) -->
+                <rect x="20" y="114" width="720" height="34" fill="#ebf2f6" stroke="#27536e" stroke-width="1.3" />
+                <text x="36" y="135" font-family="monospace" font-size="11" font-weight="600" fill="#27536e">PHASE II · M1</text>
+                <text x="206" y="135" font-family="sans-serif" font-size="12.5" fill="#141413">Capability Kernel, SPSC Rings, EEVDF, Memory &amp; First Drivers</text>
+                <text x="724" y="135" text-anchor="end" font-family="monospace" font-size="10.5" font-weight="600" fill="#27536e">ACTIVE NOW</text>
 
                 <!-- Phase III -->
-                <rect x="20" y="74" width="720" height="34" fill="#ffffff" stroke="#dcdcd5" stroke-width="1" />
+                <rect x="20" y="74" width="720" height="34" fill="#fafaf8" stroke="#dcdcd5" stroke-width="1" />
                 <text x="36" y="95" font-family="monospace" font-size="11" fill="#62625c">PHASE III · M2</text>
                 <text x="206" y="95" font-family="sans-serif" font-size="12.5" fill="#3b3b38">relibc / Rust std, NVMe · xHCI · NIC, RedoxFS, IOMMU &amp; Bare-Metal HIL</text>
-                <text x="724" y="95" text-anchor="end" font-family="monospace" font-size="10.5" fill="#62625c">UPCOMING</text>
+                <text x="724" y="95" text-anchor="end" font-family="monospace" font-size="10.5" fill="#62625c">NEXT</text>
 
                 <!-- Phase IV -->
                 <rect x="20" y="34" width="720" height="34" fill="#ffffff" stroke="#dcdcd5" stroke-width="1" />
                 <text x="36" y="55" font-family="monospace" font-size="11" fill="#62625c">PHASE IV · M3 + M4</text>
-                <text x="206" y="55" font-family="sans-serif" font-size="12.5" fill="#3b3b38">Wayland Compositor, Retained-Scene UI, 120 Hz HiDPI, soliton-pkg &amp; Wasm</text>
+                <text x="206" y="55" font-family="sans-serif" font-size="12.5" fill="#3b3b38">Wayland Compositor, Retained UI, 120 Hz HiDPI, soliton-pkg, Wasm</text>
                 <text x="724" y="55" text-anchor="end" font-family="monospace" font-size="10.5" fill="#62625c">UPCOMING</text>
 
                 <!-- Phase V -->
@@ -109,34 +109,38 @@
         <section id="breakdown">
           <h2><span class="sec-num">02</span>Phase Breakdown</h2>
           <div class="milestone-stack">
-            <article class="milestone-card is-now">
+            <article class="milestone-card is-done">
               <div class="milestone-top">
                 <h3 class="milestone-title"><span class="milestone-code">Phase I</span>Specification &amp; Apparatus</h3>
-                <span class="milestone-meta"><span>Plan + M0</span><span class="status-tag is-now">Active</span></span>
+                <span class="milestone-meta"><span>Plan + M0</span><span class="status-tag is-done">Done · evals open</span></span>
               </div>
               <p>
-                Establishes the architectural contract (27 ADRs), executable policy lints, Linux
-                measurement baselines, CPU renderer selection, and the minimal UEFI boot frame so
-                every subsequent commit is checked against a real ruler.
+                Establishes the architectural contract (28 ADRs), executable policy lints, Linux
+                measurement baselines, the CPU renderer decision (<code>vello_cpu</code> behind a
+                command-stream trait), and the minimal UEFI boot frame so every subsequent commit is
+                checked against a real ruler. One gate stays open: skill eval Round 1 (M0.6); the
+                VMware and reference-hardware boot checks are human gates.
               </p>
             </article>
 
-            <article class="milestone-card is-todo">
+            <article class="milestone-card is-now">
               <div class="milestone-top">
                 <h3 class="milestone-title"><span class="milestone-code">Phase II</span>Capability Kernel &amp; Isolation</h3>
-                <span class="milestone-meta"><span>M1</span><span class="status-tag is-todo">Next</span></span>
+                <span class="milestone-meta"><span>M1</span><span class="status-tag is-now">Active · 4/8 landed</span></span>
               </div>
               <p>
                 Brings up the generated capability ABI, per-CPU scheduler and memory objects,
                 lockless SPSC hot-path rings, and isolated virtio components backed by 11 negative
-                escape boots and weak-memory litmus verification.
+                escape boots and weak-memory litmus verification. Landed: wave 1 (ABI tables, arch
+                BSP bring-up, EEVDF scheduler/memory) and both M1.3 waves (object model, dispatcher,
+                IPC kinds, ADR-028 escape suite); efficiency gates open.
               </p>
             </article>
 
             <article class="milestone-card is-todo">
               <div class="milestone-top">
                 <h3 class="milestone-title"><span class="milestone-code">Phase III</span>Platform, Storage &amp; Real Hardware</h3>
-                <span class="milestone-meta"><span>M2</span><span class="status-tag is-todo">Upcoming</span></span>
+                <span class="milestone-meta"><span>M2</span><span class="status-tag is-todo">Next</span></span>
               </div>
               <p>
                 Moves Soliton off virtual devices onto Reference Hardware A: Rust <code>std</code>
@@ -179,6 +183,7 @@
               <thead>
                 <tr>
                   <th scope="col">Phase</th>
+                  <th scope="col">State</th>
                   <th scope="col">Newly Activated Gates</th>
                   <th scope="col">Intentionally Deferred</th>
                 </tr>
@@ -186,11 +191,13 @@
               <tbody>
                 <tr>
                   <td class="num"><strong>I</strong> (M0)</td>
+                  <td class="num">Active — running in T2/T3</td>
                   <td>Policy lints w/ fixtures (<code>xtask lint</code>, <code>lint_no_shell</code>, <code>ci_yaml</code>), <code>verify.py</code>, <code>xtask size</code> (&le; 2 MiB), 3-profile KVM boot (M0.4–0.5), Linux baselines (M0.2), frame profiler (M0.3), Python hooks.</td>
                   <td>Kani/Verus, bare-metal HIL, KASAN, UI goldens.</td>
                 </tr>
                 <tr>
                   <td class="num"><strong>II</strong> (M1)</td>
+                  <td class="num">Partial — cap escapes + mutation gates + boot markers live; litmus/sim/Kani land with 1.7</td>
                   <td><code>Miri</code> Tree Borrows, <code>herd7</code> + <code>loom</code>, hostile-peer rings, <code>tools/sim</code> DST, 11 cap escapes, <code>lockdep</code>, <code>Kani</code>, <code>gungraun</code>.</td>
                   <td>Verus, IDL ABI fuzzer, HIL, UI E2E.</td>
                 </tr>

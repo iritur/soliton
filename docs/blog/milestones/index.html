@@ -36,14 +36,14 @@
     </div>
 
     <header class="article-header is-wide">
-      <p class="eyebrow">Work Progress · Snapshot 2026-12-02</p>
+      <p class="eyebrow">Work Progress · Snapshot 2026-12-05</p>
       <h1>Milestones &amp; Progress</h1>
       <p class="standfirst">
         A quiet, single-glance map of what is built and verified, where development stands today,
         and every milestone remaining between M0 and a self-hosting Soliton release.
       </p>
       <div class="article-meta">
-        <span><span class="status-tag is-now">Now · M0 Foundations</span></span>
+        <span><span class="status-tag is-now">Now · M1 Kernel &amp; Components</span></span>
         <span>Source: docs/plan/21-roadmap.md</span>
         <span>Baseline rule: Linux on the same hardware</span>
       </div>
@@ -53,18 +53,18 @@
     <section class="stat-strip" aria-label="Current progress metrics">
       <div class="stat-cell">
         <span class="stat-label">Where We Are</span>
-        <span class="stat-value is-accent">M0 · 1 Done</span>
-        <span class="stat-sub">0.1 done · 0.6 eval pending · 4 to do</span>
+        <span class="stat-value is-accent">M1 · Kernel</span>
+        <span class="stat-sub">M0 5/6 done · M1.3 wave 2 merged · M1 gates pending</span>
       </div>
       <div class="stat-cell">
         <span class="stat-label">Research &amp; Plan</span>
-        <span class="stat-value">27 ADRs</span>
+        <span class="stat-value">28 ADRs</span>
         <span class="stat-sub">22 studies · ~385 verified claims</span>
       </div>
       <div class="stat-cell">
         <span class="stat-label">Dev &amp; Gate Suite</span>
-        <span class="stat-value">19 / 19</span>
-        <span class="stat-sub">T2 green (1.7 s) · doctor 43/43</span>
+        <span class="stat-value">24 / 24</span>
+        <span class="stat-sub">T2 green · 15 no_skip guards · doctor 43/43</span>
       </div>
       <div class="stat-cell">
         <span class="stat-label">Ahead (M0 &rarr; M5)</span>
@@ -86,50 +86,53 @@
 
           <figure class="diagram">
             <div class="diagram-frame">
-              <svg viewBox="0 0 760 278" role="img" aria-labelledby="tl-title tl-desc">
+              <svg viewBox="0 0 760 372" role="img" aria-labelledby="tl-title tl-desc">
                 <title id="tl-title">Soliton development progress timeline from Research through M5</title>
-                <desc id="tl-desc">Horizontal milestone timeline showing Pre-M0 Research and Plan complete, M0 Foundations currently active with 0.1 done, 0.6 eval pending, and 0.2 through 0.5 remaining, followed by M1 through M5.</desc>
+                <desc id="tl-desc">Horizontal milestone timeline showing Pre-M0 Research and Plan complete, M0 Foundations complete with five of six work packages done and skill evals pending, and M1 Kernel currently active with packages 1.1, 1.2, 1.4 and both M1.3 waves merged while efficiency gates remain open, followed by M2 through M5.</desc>
 
                 <!-- Legend strip -->
                 <rect x="20" y="14" width="10" height="10" fill="#edf4ee" stroke="#25563b" stroke-width="1.2" />
                 <text x="36" y="23" font-family="monospace" font-size="10.5" fill="#25563b">DONE</text>
                 <rect x="92" y="14" width="10" height="10" fill="#ebf2f6" stroke="#27536e" stroke-width="1.2" />
                 <text x="108" y="23" font-family="monospace" font-size="10.5" fill="#27536e">WHERE WE ARE NOW</text>
-                <rect x="242" y="14" width="10" height="10" fill="#ffffff" stroke="#b6b6ae" stroke-width="1.2" />
-                <text x="258" y="23" font-family="monospace" font-size="10.5" fill="#62625c">TO DO</text>
+                <rect x="266" y="14" width="10" height="10" fill="#ebf2f6" stroke="#27536e" stroke-width="1.2" stroke-dasharray="3 2" />
+                <text x="282" y="23" font-family="monospace" font-size="10.5" fill="#27536e">LANDED · GATE OPEN</text>
+                <rect x="452" y="14" width="10" height="10" fill="#ffffff" stroke="#b6b6ae" stroke-width="1.2" />
+                <text x="468" y="23" font-family="monospace" font-size="10.5" fill="#62625c">TO DO</text>
                 <text x="740" y="23" text-anchor="end" font-family="monospace" font-size="10.5" fill="#62625c">ACTIVE DAYS ESTIMATE</text>
 
-                <!-- "WE ARE HERE" indicator above M0 (x = 166) -->
-                <rect x="116" y="44" width="100" height="22" fill="#ebf2f6" stroke="#b9d0de" stroke-width="1" />
-                <text x="166" y="59" text-anchor="middle" font-family="monospace" font-size="10" font-weight="600" fill="#27536e" letter-spacing="0.06em">WE ARE HERE</text>
-                <line x1="166" y1="66" x2="166" y2="90" stroke="#27536e" stroke-width="1.2" />
+                <!-- "WE ARE HERE" indicator above M1 (x = 274) -->
+                <rect x="224" y="44" width="100" height="22" fill="#ebf2f6" stroke="#b9d0de" stroke-width="1" />
+                <text x="274" y="59" text-anchor="middle" font-family="monospace" font-size="10" font-weight="600" fill="#27536e" letter-spacing="0.06em">WE ARE HERE</text>
+                <line x1="274" y1="66" x2="274" y2="90" stroke="#27536e" stroke-width="1.2" />
 
                 <!-- Base straight timeline track -->
                 <line x1="58" y1="102" x2="702" y2="102" stroke="#dcdcd5" stroke-width="2" />
-                <!-- Completed segment (Research -> M0) -->
-                <line x1="58" y1="102" x2="166" y2="102" stroke="#25563b" stroke-width="2.5" />
-                <!-- Active partial progress inside M0 -->
-                <line x1="166" y1="102" x2="202" y2="102" stroke="#27536e" stroke-width="2.5" />
+                <!-- Completed segment (Research -> M0 -> into M1) -->
+                <line x1="58" y1="102" x2="274" y2="102" stroke="#25563b" stroke-width="2.5" />
+                <!-- Active partial progress inside M1 -->
+                <line x1="274" y1="102" x2="312" y2="102" stroke="#27536e" stroke-width="2.5" />
 
                 <!-- Node 0: Research & Plan (Done) -->
                 <circle cx="58" cy="102" r="8" fill="#edf4ee" stroke="#25563b" stroke-width="1.6" />
                 <polyline points="54,102 57,105 62,99" fill="none" stroke="#25563b" stroke-width="1.5" />
                 <text x="58" y="130" text-anchor="middle" font-family="monospace" font-size="11" font-weight="600" fill="#25563b">PLAN</text>
                 <text x="58" y="146" text-anchor="middle" font-family="sans-serif" font-size="11" fill="#141413">Research</text>
-                <text x="58" y="162" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#25563b">27 ADRs</text>
+                <text x="58" y="162" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#25563b">28 ADRs</text>
 
-                <!-- Node 1: M0 Foundations (NOW) -->
-                <circle cx="166" cy="102" r="11" fill="#ebf2f6" stroke="#27536e" stroke-width="1.4" />
-                <circle cx="166" cy="102" r="5" fill="#27536e" />
-                <text x="166" y="130" text-anchor="middle" font-family="monospace" font-size="11" font-weight="600" fill="#27536e">M0</text>
-                <text x="166" y="146" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="600" fill="#141413">Foundations</text>
-                <text x="166" y="162" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#27536e">10–15 d</text>
+                <!-- Node 1: M0 Foundations (Done, 5/6) -->
+                <circle cx="166" cy="102" r="8" fill="#edf4ee" stroke="#25563b" stroke-width="1.6" />
+                <polyline points="162,102 165,105 170,99" fill="none" stroke="#25563b" stroke-width="1.5" />
+                <text x="166" y="130" text-anchor="middle" font-family="monospace" font-size="11" font-weight="600" fill="#25563b">M0</text>
+                <text x="166" y="146" text-anchor="middle" font-family="sans-serif" font-size="11" fill="#141413">Foundations</text>
+                <text x="166" y="162" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#25563b">10–15 d</text>
 
-                <!-- Node 2: M1 Kernel -->
-                <circle cx="274" cy="102" r="7" fill="#ffffff" stroke="#9e9e96" stroke-width="1.4" />
-                <text x="274" y="130" text-anchor="middle" font-family="monospace" font-size="11" fill="#62625c">M1</text>
-                <text x="274" y="146" text-anchor="middle" font-family="sans-serif" font-size="11" fill="#3b3b38">Kernel</text>
-                <text x="274" y="162" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#62625c">40–70 d</text>
+                <!-- Node 2: M1 Kernel (NOW) -->
+                <circle cx="274" cy="102" r="11" fill="#ebf2f6" stroke="#27536e" stroke-width="1.4" />
+                <circle cx="274" cy="102" r="5" fill="#27536e" />
+                <text x="274" y="130" text-anchor="middle" font-family="monospace" font-size="11" font-weight="600" fill="#27536e">M1</text>
+                <text x="274" y="146" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="600" fill="#141413">Kernel</text>
+                <text x="274" y="162" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#27536e">40–70 d</text>
 
                 <!-- Node 3: M2 Platform -->
                 <circle cx="382" cy="102" r="7" fill="#ffffff" stroke="#9e9e96" stroke-width="1.4" />
@@ -157,34 +160,64 @@
 
                 <!-- Divider + M0 6-segment detail bar -->
                 <line x1="20" y1="190" x2="740" y2="190" stroke="#e6e6e0" stroke-width="1" />
-                <text x="20" y="212" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">M0 FOUNDATIONS DETAIL (6 WORK PACKAGES)</text>
-                <text x="740" y="212" text-anchor="end" font-family="monospace" font-size="10.5" fill="#62625c">1 DONE · 1 EVAL PENDING · 4 TO DO</text>
+                <text x="20" y="212" font-family="monospace" font-size="10.5" fill="#25563b" letter-spacing="0.06em">M0 FOUNDATIONS DETAIL (6 WORK PACKAGES)</text>
+                <text x="740" y="212" text-anchor="end" font-family="monospace" font-size="10.5" fill="#62625c">5 DONE · 1 EVAL PENDING</text>
 
-                <!-- 6 crisp rectangular segments -->
                 <rect x="20" y="224" width="114" height="28" fill="#edf4ee" stroke="#25563b" stroke-width="1" />
                 <text x="77" y="242" text-anchor="middle" font-family="monospace" font-size="10.5" fill="#25563b">0.1 Harness</text>
 
                 <rect x="141" y="224" width="114" height="28" fill="#ebf2f6" stroke="#27536e" stroke-width="1.2" />
                 <text x="198" y="242" text-anchor="middle" font-family="monospace" font-size="10.5" fill="#27536e">0.6 .zcode</text>
 
-                <rect x="262" y="224" width="114" height="28" fill="#ebf2f6" stroke="#b9d0de" stroke-width="1" />
-                <text x="319" y="242" text-anchor="middle" font-family="monospace" font-size="10.5" fill="#27536e">0.2 Baselines</text>
+                <rect x="262" y="224" width="114" height="28" fill="#edf4ee" stroke="#25563b" stroke-width="1" />
+                <text x="319" y="242" text-anchor="middle" font-family="monospace" font-size="10.5" fill="#25563b">0.2 Baselines</text>
 
-                <rect x="383" y="224" width="114" height="28" fill="#f7f4ec" stroke="#ddd6c5" stroke-width="1" />
-                <text x="440" y="242" text-anchor="middle" font-family="monospace" font-size="10.5" fill="#5e4b27">0.3 Renderer</text>
+                <rect x="383" y="224" width="114" height="28" fill="#edf4ee" stroke="#25563b" stroke-width="1" />
+                <text x="440" y="242" text-anchor="middle" font-family="monospace" font-size="10.5" fill="#25563b">0.3 Renderer</text>
 
-                <rect x="504" y="224" width="114" height="28" fill="#f7f4ec" stroke="#ddd6c5" stroke-width="1" />
-                <text x="561" y="242" text-anchor="middle" font-family="monospace" font-size="10.5" fill="#5e4b27">0.4 UEFI Boot</text>
+                <rect x="504" y="224" width="114" height="28" fill="#edf4ee" stroke="#25563b" stroke-width="1" />
+                <text x="561" y="242" text-anchor="middle" font-family="monospace" font-size="10.5" fill="#25563b">0.4 UEFI Boot*</text>
 
-                <rect x="625" y="224" width="115" height="28" fill="#f7f4ec" stroke="#ddd6c5" stroke-width="1" />
-                <text x="682" y="242" text-anchor="middle" font-family="monospace" font-size="10.5" fill="#5e4b27">0.5 Profiles CI</text>
+                <rect x="625" y="224" width="115" height="28" fill="#edf4ee" stroke="#25563b" stroke-width="1" />
+                <text x="682" y="242" text-anchor="middle" font-family="monospace" font-size="10.5" fill="#25563b">0.5 Profiles CI</text>
 
-                <text x="20" y="270" font-family="monospace" font-size="10" fill="#62625c">Note: M0.6 harness is built and audited; skill eval Round 1 closes its exit gate. Effort re-baselines at M1.</text>
+                <!-- Divider + M1 8-segment detail bar -->
+                <line x1="20" y1="272" x2="740" y2="272" stroke="#e6e6e0" stroke-width="1" />
+                <text x="20" y="294" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">M1 KERNEL &amp; FIRST COMPONENTS DETAIL (8 WORK PACKAGES)</text>
+                <text x="740" y="294" text-anchor="end" font-family="monospace" font-size="10.5" fill="#62625c">WAVES LANDED · GATES OPEN</text>
+
+                <rect x="20" y="306" width="86" height="28" fill="#ebf2f6" stroke="#27536e" stroke-width="1" stroke-dasharray="3 2" />
+                <text x="63" y="324" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#27536e">1.1 ABI+Diag</text>
+
+                <rect x="110" y="306" width="86" height="28" fill="#ebf2f6" stroke="#27536e" stroke-width="1" stroke-dasharray="3 2" />
+                <text x="153" y="324" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#27536e">1.2 Arch</text>
+
+                <rect x="200" y="306" width="86" height="28" fill="#ebf2f6" stroke="#27536e" stroke-width="1.3" />
+                <text x="243" y="324" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#27536e">1.3 Core</text>
+
+                <rect x="290" y="306" width="86" height="28" fill="#ebf2f6" stroke="#27536e" stroke-width="1" stroke-dasharray="3 2" />
+                <text x="333" y="324" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#27536e">1.4 Sched+Mem</text>
+
+                <rect x="380" y="306" width="86" height="28" fill="#f7f4ec" stroke="#ddd6c5" stroke-width="1" />
+                <text x="423" y="324" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#5e4b27">1.5 Runtime</text>
+
+                <rect x="470" y="306" width="86" height="28" fill="#f7f4ec" stroke="#ddd6c5" stroke-width="1" />
+                <text x="513" y="324" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#5e4b27">1.6 Drivers</text>
+
+                <rect x="560" y="306" width="86" height="28" fill="#f7f4ec" stroke="#ddd6c5" stroke-width="1" />
+                <text x="603" y="324" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#5e4b27">1.7 Sim+Litmus</text>
+
+                <rect x="650" y="306" width="86" height="28" fill="#f7f4ec" stroke="#ddd6c5" stroke-width="1" />
+                <text x="693" y="324" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#5e4b27">1.8 Counters</text>
+
+                <text x="20" y="348" font-family="monospace" font-size="10" fill="#62625c">Note: M1.3 wave 2 merged 2026-12-05 — IPC kinds + dispatcher arms; 1.3 residual: threads, processes, jobs,</text>
+                <text x="20" y="364" font-family="monospace" font-size="10" fill="#62625c">guest negative boots. *VMware + reference-hardware boot checks are human gates. M0 residual: skill eval Round 1.</text>
               </svg>
             </div>
             <figcaption>
-              <strong>Timeline 01</strong> Full path from completed architecture studies through M0
-              Foundations (active) to M5 Self-Hosting, with M0's six work packages broken out below.
+              <strong>Timeline 01</strong> Full path from completed architecture studies through the
+              realized M0 Foundations to M5 Self-Hosting, with M0's six and M1's eight work packages
+              broken out below.
             </figcaption>
           </figure>
         </section>
@@ -194,65 +227,86 @@
           <h2><span class="sec-num">02</span>Where We Are Now</h2>
           <div class="now-panel">
             <div class="now-panel-head">
-              <h3 class="now-panel-title">M0 — Foundations</h3>
-              <span class="status-tag is-now">Active · 1 Done · 1 Eval Pending</span>
+              <h3 class="now-panel-title">M1 — Kernel &amp; First Components</h3>
+              <span class="status-tag is-now">Active · 4 of 8 packages landed</span>
             </div>
             <div class="now-panel-body">
               <p>
-                Research, architecture, 27 decision records, the 32-crate workspace, host
-                toolchain setup (<code>doctor 43/43</code>), and the <code>T0–T2</code> verification
-                harness are live (read the full engineering write-up in
-                <a href="../01/index.html">Entry 01</a>). Focus now shifts to running skill eval
-                Round 1, capturing Linux baselines, benchmarking CPU renderer candidates, and
-                booting the first UEFI kernel frame in QEMU/KVM.
+                M0 is realized: harness, Linux baselines, the CPU renderer decision
+                (<code>vello_cpu</code> behind a command-stream trait), the <code>M0 ok</code>
+                UEFI boot gate, and three-profile boots on every T3 run. The one open M0 gate is
+                skill eval Round 1 (M0.6); the VMware and reference-hardware boot checks are
+                human gates. M1 wave 1 merged (<code>sol-abi</code> wire/syscalls/rights,
+                <code>sol-arch</code> BSP bring-up, EEVDF <code>sol-sched</code>/<code>sol-mem</code>,
+                the <code>M1 abi ok</code> boot gate), and both M1.3 waves merged: the kernel
+                object model, wrap-safe handle table, syscall dispatcher, IPC object kinds
+                (channels, ports, events, futexes, ring adoption), and the ADR-028 ten-escape
+                negative suite — with both review findings fixed (transferred-lineage revoke,
+                self-pin cycle). Kernel posts: <a href="../02/index.html">Entries 02–05</a>.
               </p>
 
               <ol class="wp-list">
-                <li class="wp-row is-done">
-                  <span class="wp-id">0.1</span>
-                  <span>
-                    <span class="wp-title">T0–T2 Dev Harness, Policy Lints &amp; Host Toolchain</span>
-                    <span class="wp-desc"><code>verify.py</code> (19/19 checks + 14 <code>no_skip.txt</code> guards in 1.7 s), <code>xtask</code> (2,458 LOC), <code>setup_dev.py</code> TUI, <code>doctor 43/43</code>, <code>clang+mold</code>, zero <code>.sh</code>.</span>
-                  </span>
-                  <span class="status-tag is-done">Done</span>
-                </li>
                 <li class="wp-row is-now">
-                  <span class="wp-id">0.6</span>
+                  <span class="wp-id">1.3</span>
                   <span>
-                    <span class="wp-title">ZCode Agent Harness &amp; Fail-Closed Python Hooks</span>
-                    <span class="wp-desc">17 role agents, 13 skills, 3 workflows, 4 shell-free process hooks &amp; memory archive built and audited; skill eval Round 1 (&ge; 7.0/10) pending.</span>
+                    <span class="wp-title">Core Objects, Handles &amp; IPC — Waves 1 + 2 Merged</span>
+                    <span class="wp-desc">Object model, generations, dispatcher, channels/ports/events/futex, ring adoption, ten-escape suite (host), <code>M1 core ok</code> gate. Open: threads, processes, jobs; guest negative boots.</span>
                   </span>
-                  <span class="status-tag is-now">Eval Pending</span>
-                </li>
-                <li class="wp-row is-now">
-                  <span class="wp-id">0.2</span>
-                  <span>
-                    <span class="wp-title">Linux Baselines &amp; <code>gungraun</code> Count Gates</span>
-                    <span class="wp-desc">Implement <code>tools/bench</code> + claims registry; record default and feature-matched Linux reference tables.</span>
-                  </span>
-                  <span class="status-tag is-now">Next</span>
+                  <span class="status-tag is-now">Finishing</span>
                 </li>
                 <li class="wp-row">
-                  <span class="wp-id">0.3</span>
+                  <span class="wp-id">1.1</span>
                   <span>
-                    <span class="wp-title">Frame-Phase Profiler &amp; CPU Renderer Benchmark</span>
-                    <span class="wp-desc">Compare <code>vello_cpu</code>, <code>tiny-skia</code>, Skia CPU, and Blend2D at 1080p/1440p and 1×/1.5×/2× scale.</span>
+                    <span class="wp-title">ABI &amp; Diagnostics Core — Landed</span>
+                    <span class="wp-desc">Wire/syscall/rights tables generated and boot-asserted (<code>M1 abi ok</code>, T3), 8-byte <code>SolError</code> const-pinned. Gate open: diag latency budgets (&le; 2 ns off / &le; 50 ns on).</span>
+                  </span>
+                  <span class="status-tag is-now">Gate Open</span>
+                </li>
+                <li class="wp-row">
+                  <span class="wp-id">1.2</span>
+                  <span>
+                    <span class="wp-title">Arch Bring-Up — Landed</span>
+                    <span class="wp-desc">GDT/TSS, full IDT, paging logic, LAPIC, per-CPU GS, TSC (<a href="../02/index.html">Entries 02–05</a>). Gate open: eight cores each running their own timer and IPI loop.</span>
+                  </span>
+                  <span class="status-tag is-now">Gate Open</span>
+                </li>
+                <li class="wp-row">
+                  <span class="wp-id">1.4</span>
+                  <span>
+                    <span class="wp-title">Scheduler &amp; Memory — Landed</span>
+                    <span class="wp-desc">EEVDF with per-CPU queues, buddy/caches hardened, accounts bound to owners. Gate open: schbench-style tail budget on the reference VM.</span>
+                  </span>
+                  <span class="status-tag is-now">Gate Open</span>
+                </li>
+                <li class="wp-row">
+                  <span class="wp-id">1.5</span>
+                  <span>
+                    <span class="wp-title">Runtime &amp; Component (User-Space Half)</span>
+                    <span class="wp-desc"><code>sol-runtime</code>, <code>sol-component</code>, <code>Env</code>, the manifest compiler; a "hello" component starts from a manifest and publishes a state tree.</span>
                   </span>
                   <span class="status-tag is-todo">To Do</span>
                 </li>
                 <li class="wp-row">
-                  <span class="wp-id">0.4</span>
+                  <span class="wp-id">1.6</span>
                   <span>
-                    <span class="wp-title">UEFI → Limine → <code>sol-arch</code> First Boot Log</span>
-                    <span class="wp-desc">Boot to <code>M0 ok</code> over serial and GOP framebuffer in QEMU/KVM (auto), VMware (human), and reference hardware.</span>
+                    <span class="wp-title">Boot, DevMgr &amp; First Drivers</span>
+                    <span class="wp-desc"><code>soliton-boot</code>, <code>soliton-devmgr</code>, PCI bus, <code>virtio</code> console/block/net/input; a driver killed 100 times under load goes unnoticed.</span>
                   </span>
                   <span class="status-tag is-todo">To Do</span>
                 </li>
                 <li class="wp-row">
-                  <span class="wp-id">0.5</span>
+                  <span class="wp-id">1.7</span>
                   <span>
-                    <span class="wp-title">Three Kernel Profiles &amp; Size Gate in CI</span>
-                    <span class="wp-desc">Boot <code>minimal</code> (&le; 2 MiB), <code>desktop</code>, and <code>debug</code> via <code>vm.py</code> + <code>flock</code>; reject invalid profile configs.</span>
+                    <span class="wp-title">Sim &amp; Verification Instruments</span>
+                    <span class="wp-desc">Deterministic EEVDF simulator, <code>herd7</code>/shuttle litmus, Miri, first Kani harnesses, ranked <code>lockdep</code>, <code>no_skip.txt</code> (15 guards already live).</span>
+                  </span>
+                  <span class="status-tag is-todo">To Do</span>
+                </li>
+                <li class="wp-row">
+                  <span class="wp-id">1.8</span>
+                  <span>
+                    <span class="wp-title">Kernel-Entry &amp; Copy Counters</span>
+                    <span class="wp-desc">A block request and a network packet in flight cross no boundary and copy no data.</span>
                   </span>
                   <span class="status-tag is-todo">To Do</span>
                 </li>
@@ -284,14 +338,15 @@
 
             <div class="done-card">
               <div class="done-card-head">
-                <h3>Architecture &amp; 27 ADRs</h3>
+                <h3>Architecture &amp; 28 ADRs</h3>
                 <span class="status-tag is-done">Done</span>
               </div>
               <ul>
-                <li><code>ADR-001</code>..<code>ADR-027</code> with C1–C7 scores &amp; reversal triggers</li>
+                <li><code>ADR-001</code>..<code>ADR-028</code> with C1–C7 scores &amp; reversal triggers</li>
                 <li>Capability kernel + declared isolation profiles + SPSC rings</li>
                 <li>Retained-scene UI + HiDPI supersampling (ADR-027)</li>
                 <li>8-byte <code>SolError</code> + lockless per-CPU <code>sol-diag</code> (ADR-026)</li>
+                <li>Capability escape suite: ten named escapes pinned by mutations (ADR-028)</li>
               </ul>
             </div>
 
@@ -305,7 +360,7 @@
                 <li><code>unsafe</code> forbidden workspace-wide outside <code>kernel/{arch,core,mem}</code></li>
                 <li>Downward layer graph &amp; zero <code>#![feature]</code> machine-checked</li>
                 <li>Stable Rust 1.100.1 + isolated nightly pin in <code>toolchain-pins.toml</code></li>
-                <li>First M1.1 slice landed: 8-byte <code>SolError</code> + <code>errors.toml</code> + <code>xtask gen-errors</code></li>
+                <li>M1 wave 1 + M1.3 waves 1–2 merged: handle table, dispatcher, IPC kinds (<code>402b50a</code>, <code>777099b</code>, <code>ca7cb4a</code>)</li>
               </ul>
             </div>
 
@@ -315,8 +370,9 @@
                 <span class="status-tag is-done">Done</span>
               </div>
               <ul>
-                <li><code>verify.py</code> (T0–T3 + diff classifier + 14 <code>no_skip.txt</code> guards)</li>
-                <li><code>setup_dev.py</code> Arch TUI + KVM &amp; sysctl tuning (<code>doctor 43/43</code>)</li>
+                <li><code>verify.py</code> (T0–T3 + diff classifier + 15 <code>no_skip.txt</code> guards; 24 T2 checks green)</li>
+                <li>Developer CLIs: <code>build.py</code> / <code>run.py</code> / <code>test.py</code> / <code>bench.py</code> on a shared TUI</li>
+                <li><code>setup.py</code> Arch TUI + KVM &amp; sysctl tuning (<code>doctor 43/43</code>)</li>
                 <li><code>lock.py</code>, <code>vm.py</code> (QEMU/KVM+QMP), <code>image.py</code> (`.img`/`.vmdk`/`.iso`)</li>
                 <li>GitHub CI (PR T2, main T3, nightly T4 + loud alarm) &amp; <code>.zcode/</code></li>
               </ul>
@@ -328,21 +384,24 @@
         <section id="todo">
           <h2><span class="sec-num">04</span>What Has To Be Done</h2>
           <p>
-            Once M0 closes, five sequential milestones carry Soliton from the first kernel frame to
-            a self-hosting desktop. Click any milestone in the timeline or scan each gate below.
+            M0 is realized and M1 is underway; five milestones carry Soliton from the first kernel
+            frame to a self-hosting desktop. Click any milestone in the timeline or scan each gate below.
           </p>
 
           <div class="milestone-stack">
-            <article id="m1" class="milestone-card is-todo">
+            <article id="m1" class="milestone-card is-now">
               <div class="milestone-top">
                 <h3 class="milestone-title"><span class="milestone-code">M1</span>Kernel &amp; First Components</h3>
-                <span class="milestone-meta"><span>40–70 active days</span><span class="status-tag is-todo">To Do</span></span>
+                <span class="milestone-meta"><span>40–70 active days</span><span class="status-tag is-now">In Progress · 4/8 landed</span></span>
               </div>
               <p>
                 Capability kernel (<code>sol-abi</code>, <code>sol-arch</code>, <code>sol-core</code>,
                 <code>sol-sched</code> EEVDF, <code>sol-mem</code>), 8-byte <code>SolError</code> &amp;
                 <code>sol-diag</code> per-CPU rings, component manager, first <code>virtio</code>
                 drivers, deterministic simulator (<code>tools/sim</code>), and 11 negative escape boots.
+                Landed so far: M1 wave 1 (ABI tables, arch BSP bring-up, EEVDF scheduler and memory)
+                and both M1.3 waves (object model, dispatcher, IPC kinds, ADR-028 escape suite);
+                efficiency gates wait on the first Linux-on-reference-VM measurement run.
               </p>
               <div class="milestone-gate">
                 <strong>Efficiency Gate</strong> IPC round trip, context switch, and null handle op within 2× Linux on Ref VM; scheduler p99 within 3×.
