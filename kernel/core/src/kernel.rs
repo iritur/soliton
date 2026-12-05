@@ -52,7 +52,8 @@ use sol_abi::{
 use crate::handle::{Handle, Link, RemovedHandle};
 use crate::ipc::Waiter;
 use crate::ipc::{
-    ChannelPair, Event as IpcEvent, Futex as IpcFutex, ObserverSet, Packet, PacketQueue, WaitQueue,
+    ChannelPair, Event as IpcEvent, Futex as IpcFutex, ObserverSet, Packet, PacketQueue, Side,
+    WaitQueue,
 };
 use crate::job::{JOB_CHILDREN, JOB_PROCESSES, Job};
 use crate::koid::KoId;
@@ -112,10 +113,25 @@ pub(crate) struct FutexCore {
     pub(crate) futex: crate::ipc::Futex<PARK_DEPTH>,
 }
 
-/// A channel: the two-endpoint message pair. A carried handle travels as
-/// its in-flight record's slot index (the record holds the reference while
+/// A channel: the message pipe. A carried handle travels as its
+/// in-flight record's slot index (the record holds the reference while
 /// the message queues).
+///
+/// Slice limitation, stated where it will be read: today every send writes
+/// one shared FIFO and every receive drains it — per-endpoint identity
+/// (`Side`'s two inboxes), `endpoint_closed` and `PEER_CLOSED` arrive with
+/// the endpoint-object slice. SEND and RECEIVE rights still gate each
+/// direction at dispatch.
 pub(crate) struct ChannelCore {
+    /// The channel's own identity — what the reachability sweep keys on
+    /// (a pool slot does not know its object's id).
+    pub(crate) id: KoId,
+    /// Set when the channel's first handle mints. The sweep ignores an
+    /// un-armed channel: the create-then-mint window is legitimate (the
+    /// dispatcher mints within one operation), and an un-armed channel
+    /// that never gets a handle is a dispatcher bug the ledger tests
+    /// catch, not a leak the sweep must reclaim.
+    pub(crate) armed: bool,
     pub(crate) pair: crate::ipc::ChannelPair<CHANNEL_DEPTH, u16>,
 }
 
@@ -354,6 +370,13 @@ impl Kernel {
             }
         }
         self.objects.add_ref(obj)?;
+        self.objects.note_table_mint(obj)?;
+        if ty == ObjType::CHANNEL {
+            let cell = self.ipc_cell(obj, ObjType::CHANNEL)?;
+            if let Some(core) = self.channels[cell].as_mut() {
+                core.armed = true;
+            }
+        }
         let minted = self
             .process_mut(owner)?
             .table_mut()
@@ -379,6 +402,7 @@ impl Kernel {
         let record = self.process_mut(owner)?.table_mut().splice_remove(handle)?;
         if let Some(obj) = record.obj {
             self.objects.release_ref(obj)?;
+            self.table_handle_removed(obj)?;
         }
         self.drain()?;
         Ok(record)
@@ -387,6 +411,34 @@ impl Kernel {
     /// Release one reference; the caller drains. Private shortcut that
     /// keeps the `INTERNAL` refusal on kernel bugs.
     fn release(&mut self, obj: KoId) -> Result<(), SolError> {
+        self.objects.release_ref(obj)?;
+        Ok(())
+    }
+
+    /// A table handle naming `obj` went away. If the object is a CHANNEL
+    /// and no table handle names it anywhere, it is unreachable forever —
+    /// its own queued records pin its refs — so reachability, not raw
+    /// refs, queues its destruction. The drain discards the records and
+    /// their releases ride the same pass (a cascade may release an
+    /// already-dead peer: `release_tolerant`).
+    fn table_handle_removed(&mut self, obj: KoId) -> Result<(), SolError> {
+        // The count alone decides nothing here: a zero can be the transient
+        // of a transfer (the handle is in flight, about to land). The
+        // drain's reachability sweep (`sweep_unreachable_channels`) is what
+        // turns sustained zero — no table handle, no queued record — into
+        // destruction.
+        self.objects.note_table_drop(obj)?;
+        Ok(())
+    }
+
+    /// Release one reference during a destruction cascade. Several queued
+    /// records can hold references on one object; the first release kills
+    /// it, the rest find it dead — that is the cascade working, not a
+    /// bookkeeping bug, so it is tolerated here and only here.
+    fn release_tolerant(&mut self, obj: KoId) -> Result<(), SolError> {
+        if self.objects.snapshot(obj).is_none() {
+            return Ok(());
+        }
         self.objects.release_ref(obj)?;
         Ok(())
     }
@@ -607,6 +659,7 @@ impl Kernel {
                 && let Some(obj) = released.obj
             {
                 self.release(obj)?;
+                self.table_handle_removed(obj)?;
             }
         }
         self.drain()?;
@@ -794,6 +847,8 @@ impl Kernel {
         };
         let channel = self.objects.alloc(ObjType::CHANNEL, cell as u32, creator)?;
         self.channels[cell] = Some(ChannelCore {
+            id: channel,
+            armed: false,
             pair: ChannelPair::new(),
         });
         self.process_mut(creator)?.charge_object()?;
@@ -1002,6 +1057,11 @@ impl Kernel {
                 return Err(AUTHORITY_MISSING_RIGHT.with_detail(Rights::TRANSFER.bits() as u32));
             }
         }
+        #[cfg(test)]
+        std::eprintln!(
+            "PROBE send entry channel={channel:?} snap={:?}",
+            self.objects.snapshot(channel)
+        );
         let cell = self.ipc_cell(channel, ObjType::CHANNEL)?;
         // Free in-flight records and pair depth, checked before any handle
         // leaves its table.
@@ -1023,6 +1083,11 @@ impl Kernel {
             match self.transfer_out(caller, *handle) {
                 Ok(record_slot) => record_slots[index] = record_slot as u16,
                 Err(err) => {
+                    #[cfg(test)]
+                    std::eprintln!(
+                        "PROBE send transfer_out err={err:?} handle_slot={}",
+                        handle.index()
+                    );
                     // Roll the already-taken records back into the
                     // caller's table: the refused send changed nothing.
                     for slot in record_slots.iter().take(index) {
@@ -1041,13 +1106,20 @@ impl Kernel {
                 .write(crate::ipc::Side::A, bytes, &record_slots[..handles.len()])
         };
         if result.is_err() {
+            #[cfg(test)]
+            std::eprintln!("PROBE send pair.write err={result:?}");
             for slot in record_slots.iter().take(handles.len()) {
                 let _ = self.transfer_in(caller, *slot as usize);
             }
             self.drain()?;
             return result;
         }
-        self.drain()?;
+        #[cfg(test)]
+        std::eprintln!("PROBE send pre-drain");
+        let drained = self.drain();
+        #[cfg(test)]
+        std::eprintln!("PROBE send drain={drained:?}");
+        drained?;
         Ok(())
     }
 
@@ -1136,6 +1208,15 @@ impl Kernel {
         if record.lineage.is_linked() && record.lineage.owner.is_none() {
             record.lineage.owner = Some(owner);
         }
+        if let Some(obj) = record.obj {
+            #[cfg(test)]
+            std::eprintln!(
+                "PROBE xfer_out handle_slot={} obj={obj:?} lineage_owner={:?}",
+                record.slot,
+                record.lineage.owner
+            );
+            self.table_handle_removed(obj)?;
+        }
         self.in_flight[slot] = Some(InFlight {
             obj,
             ty,
@@ -1180,6 +1261,24 @@ impl Kernel {
         self.release(record.obj)?;
         self.drain()?;
         Ok(minted)
+    }
+
+    /// [`Self::discard_in_flight`], tolerant of the carried object already
+    /// being destroyed: a destruction cascade (a self-pinning channel
+    /// cycle unwinding) can release the same object through several
+    /// records; the first release kills it, the rest find it dead.
+    fn discard_in_flight_cascade(&mut self, slot: usize) -> Result<(), SolError> {
+        let record = *self
+            .in_flight
+            .get(slot)
+            .and_then(|held| held.as_ref())
+            .ok_or(ARGUMENT_INVALID_FIELD.with_detail(slot as u32))?;
+        self.relink_lineage_children(record.vacated, record.lineage)?;
+        let obj = record.obj;
+        self.in_flight[slot] = None;
+        self.release_tolerant(obj)?;
+        self.drain()?;
+        Ok(())
     }
 
     /// Release an in-flight record — the message died unread, and the
@@ -1269,10 +1368,13 @@ impl Kernel {
                     let Some(record) = slot.take() else {
                         continue;
                     };
-                    dead[dead_count] = (Some(table_owner), record.slot, record.slot_generation);
-                    dead_count += 1;
+                    if dead_count < REVOKE_DEAD {
+                        dead[dead_count] = (Some(table_owner), record.slot, record.slot_generation);
+                        dead_count += 1;
+                    }
                     if let Some(obj) = record.obj {
                         self.release(obj)?;
+                        self.table_handle_removed(obj)?;
                     }
                     died_this_wave += 1;
                 }
@@ -1324,10 +1426,102 @@ impl Kernel {
 
     // ---- destruction ----
 
+    /// Destroy every channel no table handle and no queued record can
+    /// still reach — the reachability sweep that keeps a channel from
+    /// pinning itself (or a peer) through its own queued records (the
+    /// F A20 shape at pool scale: 16 self-sends would wedge `channel_create`
+    /// and every handle-carrying send kernel-wide).
+    ///
+    /// Reachability: a channel is reachable when a table handle names it
+    /// (the counter), or when a record QUEUED IN a reachable channel names
+    /// it — the carrier lends its reachability to everything it carries.
+    /// A bare record (taken from a table, queued nowhere) grants nothing:
+    /// within a single kernel operation no drain can observe it, and at
+    /// drain time an unqueued record is exactly one whose message never
+    /// left. Unreachable channels are queued for destruction; the destroy
+    /// arm discards their records and the cascade releases the peers.
+    fn sweep_unreachable_channels(&mut self) -> Result<(), SolError> {
+        // Seed: channels table handles name.
+        let mut reachable = [false; CHANNELS];
+        let mut worklist: [Option<KoId>; CHANNELS] = [const { None }; CHANNELS];
+        let mut work_count = 0usize;
+        for (cell, core) in self.channels.iter_mut().enumerate() {
+            let Some(core) = core else {
+                continue;
+            };
+            if !core.armed {
+                continue;
+            }
+            if self.objects.handles_of(core.id) > 0 {
+                reachable[cell] = true;
+                worklist[work_count] = Some(core.id);
+                work_count += 1;
+            }
+        }
+
+        // Walk: a reachable channel's queued records lend reachability to
+        // the objects they carry — including other channels.
+        let mut head = 0usize;
+        while head < work_count {
+            let current = worklist[head].expect("in range by construction");
+            head += 1;
+            let cell = self.ipc_cell(current, ObjType::CHANNEL)?;
+            let carried: [Option<u16>; CHANNEL_DEPTH * 2] = {
+                let core = self
+                    .channels
+                    .get_mut(cell)
+                    .and_then(Option::as_mut)
+                    .ok_or(INTERNAL_CORRUPT_STATE.with_detail(cell as u32))?;
+                let mut slots = [const { None }; CHANNEL_DEPTH * 2];
+                let mut n = 0usize;
+                for side in [Side::A, Side::B] {
+                    for record_slot in core.pair.carried_unread(side) {
+                        slots[n] = Some(record_slot);
+                        n += 1;
+                    }
+                }
+                slots
+            };
+            for slot in carried.iter().flatten() {
+                let Some(record) = self
+                    .in_flight
+                    .get(usize::from(*slot))
+                    .and_then(|held| held.as_ref())
+                else {
+                    continue;
+                };
+                let obj = record.obj;
+                if self.objects.kind_of(obj) != Some(ObjType::CHANNEL) {
+                    continue;
+                }
+                let obj_cell = self.ipc_cell(obj, ObjType::CHANNEL)?;
+                if !reachable[obj_cell] {
+                    reachable[obj_cell] = true;
+                    if work_count < CHANNELS {
+                        worklist[work_count] = Some(obj);
+                        work_count += 1;
+                    }
+                }
+            }
+        }
+
+        // Everything live, unseeded, and unvisited is unreachable.
+        for (cell, core) in self.channels.iter_mut().enumerate() {
+            let Some(core) = core else {
+                continue;
+            };
+            if core.armed && !reachable[cell] {
+                self.objects.mark_pending(core.id)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Destroy everything queued for destruction, lowest index first,
     /// until quiet. A destructor that releases references queues more
     /// objects for this same loop — kill cascades cost no call stack.
     fn drain(&mut self) -> Result<(), SolError> {
+        self.sweep_unreachable_channels()?;
         while let Some(pending) = self.objects.take_pending() {
             match pending.kind {
                 ObjType::JOB => {
@@ -1441,7 +1635,7 @@ impl Kernel {
                     for side in [crate::ipc::Side::A, crate::ipc::Side::B] {
                         while let Some(message) = core.pair.pop_unread(side) {
                             for record_slot in message.carried() {
-                                self.discard_in_flight(usize::from(record_slot))?;
+                                self.discard_in_flight_cascade(usize::from(record_slot))?;
                             }
                         }
                     }
@@ -2304,6 +2498,101 @@ mod tests {
             1,
             "the object survives the message's death"
         );
+    }
+
+    #[test]
+    fn a_channel_sent_through_itself_is_reclaimed_not_pinned() {
+        // The security review's HIGH: a channel's last handle sent through
+        // the channel itself leaves refs > 0 with no table handle — the
+        // reachability sweep must reclaim it (16 self-sends would wedge
+        // `channel_create` kernel-wide), and the IN_FLIGHT slot the record
+        // held must come back.
+        let (mut kernel, caller) = booted();
+        let channel = kernel.create_channel(caller.process).expect("channel");
+        let channel_handle = mint_default(&mut kernel, caller.process, channel, ObjType::CHANNEL);
+
+        // The self-send: the channel's own handle travels through the
+        // channel.
+        kernel
+            .channel_send(caller.process, channel, b"self", &[channel_handle])
+            .expect("the self-send is accepted");
+
+        // At the send's drain the sweep finds the channel unreachable: no
+        // table handle names it, and its only record sits in its own
+        // queues.
+        assert_eq!(
+            kernel.count_kind(ObjType::CHANNEL),
+            0,
+            "the self-pinned channel is reclaimed"
+        );
+        let free_records = kernel
+            .in_flight
+            .iter()
+            .filter(|held| held.is_none())
+            .count();
+        assert_eq!(free_records, IN_FLIGHT, "every record slot came back");
+
+        // The pool is usable again — the wedge would refuse here.
+        let again = kernel
+            .create_channel(caller.process)
+            .expect("the pool freed");
+        let _ = again;
+    }
+
+    #[test]
+    fn mutually_pinned_channels_are_reclaimed_together() {
+        // C1's handle queued in C2, C2's handle queued in C1: neither is
+        // table-reachable, and neither alone explains the other. The sweep
+        // walks the cycle and reclaims both.
+        let (mut kernel, caller) = booted();
+        let one = kernel.create_channel(caller.process).expect("one");
+        let two = kernel.create_channel(caller.process).expect("two");
+        let one_handle = mint_default(&mut kernel, caller.process, one, ObjType::CHANNEL);
+        let two_handle = mint_default(&mut kernel, caller.process, two, ObjType::CHANNEL);
+
+        kernel
+            .channel_send(caller.process, two, b"c1 into c2", &[one_handle])
+            .expect("C1's handle queues in C2");
+        kernel
+            .channel_send(caller.process, one, b"c2 into c1", &[two_handle])
+            .expect("C2's handle queues in C1");
+
+        // Both unreachable: reclaimed together, records released.
+        assert_eq!(
+            kernel.count_kind(ObjType::CHANNEL),
+            0,
+            "the cycle is reclaimed"
+        );
+        let free_records = kernel
+            .in_flight
+            .iter()
+            .filter(|held| held.is_none())
+            .count();
+        assert_eq!(free_records, IN_FLIGHT);
+    }
+
+    #[test]
+    fn a_channel_mid_transfer_survives_the_sweep() {
+        // The transient window: the endpoint's only handle is taken and
+        // sits in a bare in-flight record (queued nowhere yet). The sweep
+        // must NOT destroy the channel — the transfer lands in the same
+        // operation, and the landing re-raises the handle count.
+        let (mut kernel, caller) = booted();
+        let job_obj = root_job_obj(&mut kernel, &caller);
+        let (peer, _) = spawn_process(&mut kernel, caller.process, job_obj);
+        let channel = kernel.create_channel(caller.process).expect("channel");
+        let channel_handle = mint_default(&mut kernel, caller.process, channel, ObjType::CHANNEL);
+
+        let flying = kernel
+            .transfer_out(caller.process, channel_handle)
+            .expect("the endpoint transfers");
+        // The bare record: handles == 0, queued nowhere. Land it.
+        let landed = kernel.transfer_in(peer, flying).expect("received");
+        assert!(
+            kernel.resolve_handle(peer, landed).is_ok(),
+            "the channel survived its own transfer"
+        );
+        assert_eq!(kernel.count_kind(ObjType::CHANNEL), 1);
     }
 
     #[test]

@@ -622,11 +622,15 @@ impl Kernel {
                 let Some(futex_obj) = futex_obj else {
                     return Err(INTERNAL_UNIMPLEMENTED.with_detail(id));
                 };
-                let mut woken = [0 as crate::ipc::Waiter; 8];
-                let count = self.futex_wake(futex_obj, args.word(0) as u32, &mut woken)?;
-                // Words 0..count name the woken threads; word 8 the count.
+                // The boundary reports at most three waiters (words 0..3);
+                // a wider wake is truncated to what it can name — the
+                // scheduler glue of the integration slice reads the queue
+                // directly when it lands.
+                let requested = (args.word(0) as usize).min(3) as u32;
+                let mut woken = [0 as crate::ipc::Waiter; 3];
+                let count = self.futex_wake(futex_obj, requested, &mut woken)?;
                 for (index, waiter) in woken.iter().take(count).enumerate() {
-                    args.words[index.min(3)] = *waiter;
+                    args.words[index] = *waiter;
                 }
                 args.words[3] = count as u64;
                 Ok(())

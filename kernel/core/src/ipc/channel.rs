@@ -41,7 +41,11 @@ use sol_abi::{ARGUMENT_INVALID_FIELD, PEER_CLOSED, RESOURCE_RING_FULL, SolError}
 
 use super::arena::Arena;
 
-/// Largest payload of one message in bytes (§12: small payloads are copied).
+/// Largest payload of one message in bytes (§12: small payloads are
+/// copied). The DISPATCH boundary passes smaller control payloads than
+/// this (`dispatch::SysArgs`' 64-byte window) on purpose — bulk data
+/// belongs to a registered ring (§3.4) — and the kernel-internal users of
+/// this core may use the full width.
 pub const MAX_MSG_BYTES: usize = 256;
 
 /// Most handles one message may carry.
@@ -211,6 +215,14 @@ impl<const DEPTH: usize, H: Copy> ChannelPair<DEPTH, H> {
     /// carry are released — never dropped.
     pub fn pop_unread(&mut self, side: Side) -> Option<Message<H>> {
         self.arena.pop_front(side.inbox())
+    }
+
+    /// Every carried handle record of the messages still queued for
+    /// `side`, oldest first — what the kernel's reachability sweep walks.
+    pub fn carried_unread(&self, side: Side) -> impl Iterator<Item = H> + '_ {
+        self.arena
+            .iter(side.inbox())
+            .flat_map(|message| message.carried())
     }
 
     /// The oldest message waiting for `side`, without taking it — the

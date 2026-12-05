@@ -95,6 +95,13 @@ MUTATIONS: Final[tuple[dict[str, str], ...]] = (
         "flood, quota: the handle bound is enforced at the one mint choke point",
     ),
     _mutation(
+        "mutate-channel-reachability",
+        "kernel/core/src/kernel.rs",
+        "            if core.armed && !reachable[cell] {",
+        "            if false {",
+        "flood: a channel pinned by its own records is reclaimed (the self-send cycle)",
+    ),
+    _mutation(
         "mutate-state-guard",
         "kernel/core/src/kernel.rs",
         "        if target.state() != ProcessState::Alive {",
