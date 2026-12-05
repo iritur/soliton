@@ -553,7 +553,10 @@ class _Live:
         oy = top + steps_h
         oh = bottom - oy
         if oh >= 3:
-            heading = "Output — all steps" if self.full else f"Output — {self.steps[self.current].label}"
+            if self.steps:
+                heading = "Output — all steps" if self.full else f"Output — {self.steps[self.current].label}"
+            else:
+                heading = "Output — nothing to run"
             cv.box(oy, 1, oh, w - 2, heading)
             self.view_h = oh - 2
             pool = self.pool()
@@ -578,6 +581,8 @@ def run_steps_live(
     log_path: Path | None = None,
 ) -> list[StepResult]:
     """Run steps behind the live steps/log window. Returns once the plan ends; the final frame stays."""
+    if not steps:
+        return []  # an empty plan (a button or preset that selects nothing) draws no window
     live = _Live(cv, steps, title, log_path)
     cv.set_timeout(40)
     results: list[StepResult] = []

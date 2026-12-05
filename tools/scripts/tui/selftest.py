@@ -594,6 +594,11 @@ def _t_steps() -> None:
         results = run_steps(plan, cwd=root, stop_on_fail=False)
         assert results[2].ok
 
+        # an empty plan draws no window and runs nothing (the Boot check button once hit this)
+        cv = MemoryCanvas(100, 24, [])
+        results = run_steps_live(cv, [], title="Empty", cwd=root)
+        assert results == [] and not cv.contains("nothing to run")
+
         # Live runner without a TTY: MemoryCanvas with a timeout plays the role of the screen.
         cv = MemoryCanvas(100, 24, [])
         cv.set_timeout(1)

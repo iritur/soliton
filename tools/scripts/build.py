@@ -282,8 +282,11 @@ def validate(opts: BuildOptions) -> list[str]:
 
 
 def smoke_steps(opts: BuildOptions) -> list[Step]:
+    """The boot check as steps, whenever a bootable format is selected — the result
+    dialog's "Boot check" button runs this too, so `opts.smoke` must not gate it here
+    (that flag only decides whether the plan includes the check on its own)."""
     fmt = boot_format(opts)
-    if not opts.smoke or fmt is None:
+    if fmt is None:
         return []
     return [
         Step(
@@ -374,7 +377,8 @@ def plan_build(opts: BuildOptions) -> list[Step]:
                 env=jobs,
             )
         )
-    steps.extend(smoke_steps(opts))
+    if opts.smoke:
+        steps.extend(smoke_steps(opts))
     return steps
 
 
@@ -1269,6 +1273,14 @@ def run_selftest() -> int:
     assert [s.command()[-2:] for s in bundle_boot] == [["--format", "img"]], "the VMware bundle boots its .img in QEMU"
     reused = plan_build(dataclasses.replace(base, kernel=False, smoke=True))
     assert [s.label for s in reused] == ["QEMU boot dir — minimal", "Boot check — minimal"]
+    assert plan_build(dataclasses.replace(base, kernel=False, smoke=False))[-1].label == "QEMU boot dir — minimal", (
+        "the plan carries a boot check only when --smoke asks for it"
+    )
+    # smoke_steps serves the result dialog's Boot check button: it must not depend on opts.smoke
+    assert [s.label for s in smoke_steps(dataclasses.replace(base, kernel=False, smoke=False))] == [
+        "Boot check — minimal"
+    ]
+    assert smoke_steps(dataclasses.replace(base, images="none")) == [], "no bootable format, no boot check"
     release_only = plan_build(dataclasses.replace(base, images="none", workspace=True, release=True))
     assert [s.command() for s in release_only] == [
         [

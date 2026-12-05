@@ -400,6 +400,15 @@ def boot(
         note = "halted after the last marker (a kernel built without --qemu-exit): stopped by run.py"
     elif state == "timeout":
         note = f"timeout after {opts.timeout} s"
+        if not serial:
+            # Distinguish a wedged host boot from a failing guest: OVMF prints its console
+            # init within moments of starting, so silence means the guest never really ran
+            # (seen on this host after the 2026-12-04 QEMU/OVMF upgrades: an intermittent
+            # early-DXE stall — re-run; if it repeats, check host load and KVM health).
+            note += (
+                "; QEMU produced no serial output at all — the boot stalled before the guest "
+                "started (host/OVMF-level, not a kernel failure): re-run, and if it repeats check host load / KVM"
+            )
     elif state == "forbidden":
         note = "a forbidden marker appeared"
     elif state == "cancelled":
@@ -517,6 +526,13 @@ class Plan:
     qmp_sock: Path
     artifact: Path
     fmt: str
+    temp_dir: Path | None = None  # set when boot_plan created the dir; cleanup() removes it
+
+    def cleanup(self) -> None:
+        """Remove the per-boot temp dir (OVMF vars copy, QMP socket) once nothing needs it."""
+        if self.temp_dir is not None:
+            shutil.rmtree(self.temp_dir, ignore_errors=True)
+            self.temp_dir = None
 
 
 # ---------- plan ----------
@@ -735,7 +751,10 @@ def run_boot(opts: RunOptions, plan: Plan, out: Callable[[str], None] = print) -
         out(c(A_DIM, "Ctrl-A X quits QEMU · Ctrl-A C switches between the serial console and the QEMU monitor"))
     out("")
     sys.stdout.flush()
-    code = subprocess.run(plan.argv, cwd=REPO_ROOT, check=False).returncode
+    try:
+        code = subprocess.run(plan.argv, cwd=REPO_ROOT, check=False).returncode
+    finally:
+        plan.cleanup()  # QEMU has exited; the vars copy and socket are dead weight
     if code in (0, vm.EXIT_DEBUG_SUCCESS):
         out(c(A_OK, "the guest ended the session itself (isa-debug-exit success)"))
         return 0
@@ -753,6 +772,7 @@ def boot_plan(opts: RunOptions, *, slot: int = 0, td: Path | None = None) -> Pla
     notes = [note] if note else []
     tmp = td or Path(tempfile.mkdtemp(prefix="soliton-run-boot-"))
     plan = compose(opts, artifact, fmt, slot=slot, td=tmp, accel=accel, display=display, serial=opts.serial)
+    plan.temp_dir = None if td is not None else tmp  # a caller-supplied dir belongs to the caller
     plan.notes[:0] = notes
     return plan
 
@@ -1403,6 +1423,9 @@ def run_plain(
                 if choice == "quit":
                     return 0
                 if choice == "back":
+                    if plan is not None:
+                        plan.cleanup()
+                        plan = None
                     continue
                 break
         except PlainCancelled:
@@ -1601,6 +1624,11 @@ def run_selftest() -> int:
             result = run(qemu(*MINIMAL_LINES[:2]), timeout=1)
             assert not result.ok and result.state == "timeout" and "timeout after 1 s" in result.note
             assert result.missing() == ["gop: ", "M0 ok", "M1 abi ok"], result.missing()
+            assert "no serial output" not in result.note, "serial flowed, so the guest started"
+            os.environ["FAKE_TAIL"] = "5"  # keep the process alive past the timeout with no output
+            silent = boot(qemu(), RunOptions(timeout=1), markers=("never-appears",), forbidden=[], qmp_sock=None)
+            del os.environ["FAKE_TAIL"]
+            assert not silent.ok and silent.state == "timeout" and "no serial output at all" in silent.note, silent.note
 
             result = run(qemu(*MINIMAL_LINES, "gop: unavailable"))
             assert (
@@ -1612,6 +1640,9 @@ def run_selftest() -> int:
             def cancel_soon() -> str | None:
                 return next(polls, "cancel")
 
+            # keep the fake alive with its own tail: earlier fixtures must not be able to
+            # starve this one of its hold (the marker-free plan completes instantly)
+            os.environ["FAKE_TAIL"] = "30"
             result = boot(
                 qemu(*MINIMAL_LINES),
                 RunOptions(timeout=20),
@@ -1620,6 +1651,7 @@ def run_selftest() -> int:
                 qmp_sock=None,
                 on_poll=cancel_soon,
             )
+            del os.environ["FAKE_TAIL"]
             assert not result.ok and result.state == "cancelled" and "cancelled" in result.note
 
             seen: list[str] = []
@@ -2149,6 +2181,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if plan is not None:
             for text, attr in plan_lines_of(plan, opts):
                 print(c(attr, text) if attr in (A_KEY, A_DIM) else text)
+            plan.cleanup()
         if gaps:
             print_gaps(gaps)
         for problem in problems:
