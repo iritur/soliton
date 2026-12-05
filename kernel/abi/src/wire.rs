@@ -16,7 +16,15 @@
 //! header, ring the doorbell only when `NEED_WAKEUP` is set. Every ordering
 //! is an explicit argument — a caller must name its ordering at each access.
 
+// `loom` swaps its intercepting atomics in under the litmus feature so the
+// litmus models below explore the *real* header accessors, not a
+// re-implemented copy (roadmap 1.7; the m1-1 carve-out keeps one definition
+// of the protocol). Loom's atomic types keep the core layout guarantees the
+// const asserts below pin.
+#[cfg(not(all(test, feature = "loom")))]
 use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering, fence};
+#[cfg(all(test, feature = "loom"))]
+use loom::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering, fence};
 
 /// Ring header magic (`"SOLR"`), immutable after ring construction.
 pub const RING_MAGIC: u32 = 0x534F_4C52;
@@ -54,12 +62,31 @@ pub struct Cursor {
 }
 
 // Full-coverage proof: count at 0..8, padding 8..64, nothing implicit left.
+// Skipped in the loom litmus build: loom's intercepting atomics do not preserve
+// the exact core layout — every other configuration (host, kernel, CI) pins it.
+#[cfg(not(all(test, feature = "loom")))]
 const _: () = assert!(core::mem::size_of::<Cursor>() == 64);
+#[cfg(not(all(test, feature = "loom")))]
 const _: () = assert!(core::mem::align_of::<Cursor>() == 64);
+#[cfg(not(all(test, feature = "loom")))]
 const _: () = assert!(core::mem::offset_of!(Cursor, _pad) == 8);
 
 impl Cursor {
+    /// A zeroed cursor (ring construction). Non-`const` under the loom litmus
+    /// feature only: loom's intercepting `AtomicU64::new` is not callable in
+    /// `const fn`, and nothing in the ABI constructs a cursor in `const`
+    /// context (ring construction happens once, at mapping time).
+    #[cfg(all(test, feature = "loom"))]
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            count: AtomicU64::new(0),
+            _pad: [0; 56],
+        }
+    }
+
     /// A zeroed cursor (ring construction).
+    #[cfg(not(all(test, feature = "loom")))]
     #[must_use]
     pub const fn new() -> Self {
         Self {
@@ -125,32 +152,41 @@ pub struct RingHeader {
 
 // Full-coverage proof: every byte of the 192-byte header is named —
 // 0..4 magic, 4..8 capacity, 8..12 entry size, 12..16 epoch, 16..20 flags,
-// 20..64 `_pad0`, 64..128 producer, 128..192 consumer.
+// 20..64 `_pad0`, 64..128 producer, 128..192 consumer. Skipped in the loom
+// litmus build (loom atomics differ in layout; the real layout is pinned in
+// every other configuration).
+#[cfg(not(all(test, feature = "loom")))]
 const _: () = assert!(core::mem::size_of::<RingHeader>() == 192);
+#[cfg(not(all(test, feature = "loom")))]
 const _: () = assert!(core::mem::align_of::<RingHeader>() == 64);
+#[cfg(not(all(test, feature = "loom")))]
 const _: () = assert!(core::mem::offset_of!(RingHeader, epoch) == 12);
+#[cfg(not(all(test, feature = "loom")))]
 const _: () = assert!(core::mem::offset_of!(RingHeader, flags) == 16);
+#[cfg(not(all(test, feature = "loom")))]
 const _: () = assert!(core::mem::offset_of!(RingHeader, _pad0) == 20);
+#[cfg(not(all(test, feature = "loom")))]
 const _: () = assert!(core::mem::offset_of!(RingHeader, producer) == 64);
+#[cfg(not(all(test, feature = "loom")))]
 const _: () = assert!(core::mem::offset_of!(RingHeader, consumer) == 128);
 
 impl RingHeader {
     /// Construct a header for a fresh ring; panics on geometry outside the
-    /// closed ranges so a malformed ring cannot be constructed at all.
+    /// closed ranges so a malformed ring cannot be constructed at all. Non-
+    /// `const` under the loom litmus feature only: loom's intercepting
+    /// atomic constructors are not callable in `const fn`, and the ABI never
+    /// constructs a header in `const` context (it is built on private storage
+    /// once, at mapping time).
     ///
     /// # Panics
     ///
     /// Panics if `capacity_pow2` or `entry_bytes_pow2` is outside
     /// [`MIN_CAPACITY_POW2`]..=[`MAX_CAPACITY_POW2`] /
     /// [`MIN_ENTRY_BYTES_POW2`]..=[`MAX_ENTRY_BYTES_POW2`].
+    #[cfg(all(test, feature = "loom"))]
     #[must_use]
-    pub const fn new(capacity_pow2: u32, entry_bytes_pow2: u32, epoch: u32) -> Self {
-        if capacity_pow2 < MIN_CAPACITY_POW2 || capacity_pow2 > MAX_CAPACITY_POW2 {
-            panic!("RingHeader::new: capacity_pow2 out of range");
-        }
-        if entry_bytes_pow2 < MIN_ENTRY_BYTES_POW2 || entry_bytes_pow2 > MAX_ENTRY_BYTES_POW2 {
-            panic!("RingHeader::new: entry_bytes_pow2 out of range");
-        }
+    pub fn new(capacity_pow2: u32, entry_bytes_pow2: u32, epoch: u32) -> Self {
+        Self::check_geometry(capacity_pow2, entry_bytes_pow2);
         Self {
             magic: AtomicU32::new(RING_MAGIC),
             capacity_pow2: AtomicU32::new(capacity_pow2),
@@ -160,6 +196,40 @@ impl RingHeader {
             _pad0: [0; 44],
             producer: Cursor::new(),
             consumer: Cursor::new(),
+        }
+    }
+
+    /// Construct a header for a fresh ring; panics on geometry outside the
+    /// closed ranges so a malformed ring cannot be constructed at all.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `capacity_pow2` or `entry_bytes_pow2` is outside
+    /// [`MIN_CAPACITY_POW2`]..=[`MAX_CAPACITY_POW2`] /
+    /// [`MIN_ENTRY_BYTES_POW2`]..=[`MAX_ENTRY_BYTES_POW2`].
+    #[cfg(not(all(test, feature = "loom")))]
+    #[must_use]
+    pub const fn new(capacity_pow2: u32, entry_bytes_pow2: u32, epoch: u32) -> Self {
+        Self::check_geometry(capacity_pow2, entry_bytes_pow2);
+        Self {
+            magic: AtomicU32::new(RING_MAGIC),
+            capacity_pow2: AtomicU32::new(capacity_pow2),
+            entry_bytes_pow2: AtomicU32::new(entry_bytes_pow2),
+            epoch: AtomicU32::new(epoch),
+            flags: AtomicU32::new(0),
+            _pad0: [0; 44],
+            producer: Cursor::new(),
+            consumer: Cursor::new(),
+        }
+    }
+
+    /// The closed geometry ranges, checked once at construction.
+    const fn check_geometry(capacity_pow2: u32, entry_bytes_pow2: u32) {
+        if capacity_pow2 < MIN_CAPACITY_POW2 || capacity_pow2 > MAX_CAPACITY_POW2 {
+            panic!("RingHeader::new: capacity_pow2 out of range");
+        }
+        if entry_bytes_pow2 < MIN_ENTRY_BYTES_POW2 || entry_bytes_pow2 > MAX_ENTRY_BYTES_POW2 {
+            panic!("RingHeader::new: entry_bytes_pow2 out of range");
         }
     }
 
@@ -437,7 +507,10 @@ impl RingLayout {
     }
 }
 
-#[cfg(test)]
+// Sequential and std-thread tests run in the normal build only: under the loom
+// feature the atomics are loom's, which refuse to operate outside a
+// `loom::model` runtime — the litmus module below covers the protocol there.
+#[cfg(all(test, not(feature = "loom")))]
 mod tests {
     // loom/herd7 litmus activation is roadmap 1.7 scope.
     use super::*;
@@ -855,5 +928,115 @@ mod tests {
         let next = header.load_consumer(Ordering::Acquire);
         let produced = header.load_producer(Ordering::Acquire);
         assert_eq!(layout.copy_entry_out(&ring, next, produced, &mut dst), None);
+    }
+}
+
+/// Exhaustive `loom` litmus for the §3.4 discipline (roadmap 1.7). Loom
+/// enumerates *every* interleaving, so these models prove what the
+/// single-threaded and std-thread tests above can only sample. They drive the
+/// real accessors through the loom atomics the module alias swaps in — one
+/// definition of the protocol, the m1-1 carve-out. `tools/scripts/mutate.py`
+/// runs the doorbell model against the fence mutation: removing the SeqCst
+/// fence must go red.
+#[cfg(all(test, feature = "loom"))]
+mod litmus {
+    use super::*;
+    use loom::sync::Arc;
+    use loom::sync::atomic::AtomicBool;
+    use loom::thread;
+    use std::vec::Vec;
+
+    /// §3.4 lost-wake-up guard: consumer arms, then re-checks the producer
+    /// cursor; producer publishes, then clears the doorbell. The re-check must
+    /// not see nothing published while the clear sees nothing armed — that
+    /// consumer parks forever (`rung || !parked`).
+    #[test]
+    fn doorbell_never_loses_a_wakeup() {
+        loom::model(|| {
+            let header = Arc::new(RingHeader::new(1, 5, 0));
+            let parked = Arc::new(AtomicBool::new(false));
+            let rung = Arc::new(AtomicBool::new(false));
+
+            let consumer = {
+                let header = header.clone();
+                let parked = parked.clone();
+                thread::spawn(move || {
+                    header.arm_need_wakeup();
+                    // The caller's post-arm re-check: nothing published yet.
+                    if header.load_producer(Ordering::Acquire) == 0 {
+                        parked.store(true, Ordering::Relaxed);
+                    }
+                })
+            };
+
+            let producer = {
+                let header = header.clone();
+                let rung = rung.clone();
+                thread::spawn(move || {
+                    header.store_producer(1, Ordering::Release);
+                    rung.store(header.request_doorbell(), Ordering::Relaxed);
+                })
+            };
+
+            // Loom never auto-joins: without this, the assert can read outcome
+            // cells the threads have not written yet (harness bug, not a wake-up loss).
+            consumer.join().expect("consumer thread");
+            producer.join().expect("producer thread");
+
+            assert!(
+                rung.load(Ordering::Relaxed) || !parked.load(Ordering::Relaxed),
+                "§3.4: rung || !parked — a parked consumer must have been rung"
+            );
+        });
+    }
+
+    /// Publish ordering: entry bytes written with plain atomic stores become
+    /// wholly visible behind the consumer's `Acquire` cursor load — never a
+    /// torn mix of a half-written entry ("copy the entry out, then validate").
+    #[test]
+    fn published_entries_are_observed_whole() {
+        loom::model(|| {
+            let header = Arc::new(RingHeader::new(1, 5, 0));
+            let layout = header.validate().expect("fresh ring is valid");
+            let ring: Arc<Vec<AtomicU8>> = Arc::new((0..64).map(|_| AtomicU8::new(0)).collect());
+            const PATTERN: u8 = 0xA5;
+
+            let producer = {
+                let header = header.clone();
+                let ring = ring.clone();
+                thread::spawn(move || {
+                    // Producer writes the whole entry, then advertises it.
+                    for cell in ring[..32].iter() {
+                        cell.store(PATTERN, Ordering::Relaxed);
+                    }
+                    header.store_producer(1, Ordering::Release);
+                })
+            };
+
+            let consumer = {
+                let header = header.clone();
+                let ring = ring.clone();
+                thread::spawn(move || {
+                    let producer = header.load_producer(Ordering::Acquire);
+                    if producer == 0 {
+                        return; // the publish is not yet visible: nothing to read
+                    }
+                    let mut dst = [0u8; 32];
+                    assert!(
+                        layout
+                            .copy_entry_out(&ring, 0, producer, &mut dst)
+                            .is_some(),
+                        "a published entry must be copyable"
+                    );
+                    assert!(
+                        dst.iter().all(|byte| *byte == PATTERN),
+                        "the entry must be observed whole, never torn"
+                    );
+                })
+            };
+
+            producer.join().expect("producer thread");
+            consumer.join().expect("consumer thread");
+        });
     }
 }

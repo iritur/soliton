@@ -31,10 +31,30 @@ from typing import Final
 
 REPO_ROOT: Final[Path] = Path(__file__).resolve().parent.parent.parent
 TEST_COMMAND: Final[list[str]] = ["cargo", "nextest", "run", "-p", "sol-core"]
+# Litmus command for the ring fence mutation: only the loom model observes a
+# missing memory fence (roadmap 1.7 harness — `wire.rs` `mod litmus`).
+LOOM_LITMUS_COMMAND: Final[list[str]] = [
+    "cargo",
+    "nextest",
+    "run",
+    "-p",
+    "sol-abi",
+    "--features",
+    "loom",
+    "doorbell_never_loses_a_wakeup",
+]
 
 
-def _mutation(name: str, file: str, old: str, new: str, pins: str) -> dict[str, str]:
-    return {"name": name, "file": file, "old": old, "new": new, "pins": pins}
+def _mutation(
+    name: str,
+    file: str,
+    old: str,
+    new: str,
+    pins: str,
+    command: list[str] | None = None,
+) -> dict:
+    return {"name": name, "file": file, "old": old, "new": new, "pins": pins,
+            "command": command if command is not None else TEST_COMMAND}
 
 
 MUTATIONS: Final[tuple[dict[str, str], ...]] = (
@@ -108,16 +128,18 @@ MUTATIONS: Final[tuple[dict[str, str], ...]] = (
         "        if false {",
         "state: an exited process takes no new threads",
     ),
-    # Declared and NOT run (ADR-028 decision 5): the NEED_WAKEUP fence is
-    # unobservable from single-threaded host tests; it goes red only when
-    # the roadmap 1.7 litmus harness (herd7/loom) exists.
-    # _mutation(
-    #     "mutate-no-doorbell-fence",
-    #     "kernel/abi/src/wire.rs",
-    #     "        fence(Ordering::SeqCst);  (arm_need_wakeup)",
-    #     "",
-    #     "state/ring: the lost-wake-up guard's fence",
-    # ),
+    # The §3.4 lost-wake-up guard's fence (ADR-028 decision 5: declared
+    # not-run until the 1.7 litmus harness existed — landed 2026-12-05 as the
+    # loom model `doorbell_never_loses_a_wakeup` in `wire.rs` plus the herd7
+    # litmus in `tools/litmus/`; removing the fence goes red under loom).
+    _mutation(
+        "mutate-no-doorbell-fence",
+        "kernel/abi/src/wire.rs",
+        "        self.flags.fetch_or(NEED_WAKEUP, Ordering::Relaxed);\n        fence(Ordering::SeqCst);",
+        "        self.flags.fetch_or(NEED_WAKEUP, Ordering::Relaxed);",
+        "state/ring: the lost-wake-up guard's fence",
+        command=LOOM_LITMUS_COMMAND,
+    ),
 )
 
 
@@ -172,8 +194,8 @@ def restore() -> None:
         raise SystemExit(2)
 
 
-def run_suite() -> int:
-    res = subprocess.run(TEST_COMMAND, cwd=REPO_ROOT, check=False, capture_output=True)
+def run_suite(m: dict) -> int:
+    res = subprocess.run(m["command"], cwd=REPO_ROOT, check=False, capture_output=True)
     return res.returncode
 
 
@@ -224,7 +246,7 @@ def main() -> int:
     try:
         for m in selected:
             apply(m)
-            code = run_suite()
+            code = run_suite(m)
             restore()
             if code != 0:
                 red.append(m["name"])

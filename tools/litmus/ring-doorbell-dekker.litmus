@@ -1,0 +1,18 @@
+C ring-doorbell-dekker
+{
+}
+
+P0(atomic_int* flags, atomic_int* producer) {
+  atomic_store_explicit(flags, 1, memory_order_relaxed);
+  atomic_thread_fence(memory_order_seq_cst);
+  r0 = atomic_load_explicit(producer, memory_order_acquire);
+}
+
+P1(atomic_int* flags, atomic_int* producer) {
+  atomic_store_explicit(producer, 1, memory_order_release);
+  atomic_thread_fence(memory_order_seq_cst);
+  r1 = atomic_load_explicit(flags, memory_order_relaxed);
+  atomic_store_explicit(flags, 0, memory_order_acq_rel);
+}
+
+exists (0:r0=0 /\ 1:r1=0)

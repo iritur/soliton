@@ -999,15 +999,17 @@ process can yet be booted to *try* an escape [CODE].
    red. `tools/scripts/mutate.py` applies the named mutations and runs the suite in T3
    whenever `kernel/core` or `kernel/abi` changed. Named today: `mutate-unchecked-index` and
    `mutate-believed-header` (the two T3 inherited from F), `mutate-generation`,
-   `mutate-rights-check`, `mutate-transfer-right`, `mutate-revoke-depth`.
-   `mutate-no-doorbell-fence` is declared and not run until the `herd7`/`loom` litmus harness
-   of 1.7 exists: removing a fence is not observable from a single-threaded host test.
+   `mutate-rights-check`, `mutate-transfer-right`, `mutate-revoke-depth`,
+   and `mutate-no-doorbell-fence`, which ran declared-but-deferred until the 1.7
+   litmus harness landed (2026-12-05): removing a fence is invisible to a
+   single-threaded host test, so its suite is the exhaustive loom model
+   (`wire.rs` `mod litmus`, run with `--features loom`) that enumerates every
+   interleaving of the real accessors — removing the SeqCst fence goes red.
 6. **The suite grows with the surface.** A new object kind or syscall that opens a new
    authority path adds its case to the existing escapes in the same change. Every escape
    is pinned by at least one named source mutation — except `unowned`, which is pinned
    by construction (one handle table per process; no mutation can delete table
-   isolation without deleting the kernel) — and `mutate-no-doorbell-fence` is declared
-   but run only when the 1.7 litmus harness exists. `tools/scripts/mutate.py` is the
+   isolation without deleting the kernel). `tools/scripts/mutate.py` is the
    machine-checked list.
 
 **Consequences.** The M1.3 exit criterion becomes testable before any process can run; F's
