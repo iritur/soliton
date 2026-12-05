@@ -422,6 +422,77 @@ def _has_cargo_plugin(name: str) -> bool:
     return (Path(cargo_home) / "bin" / name).is_file()
 
 
+def _run_deep_instruments(
+    wt: Path, results: list[CheckResult], record, include_kani: bool
+) -> bool:
+    """loom + Miri + herd7 (and Kani at T4) over sol-abi; False only on a RED
+    instrument. Missing tools become loud skip entries (owner rule), never
+    silent passes."""
+    t0 = time.monotonic()
+    if not record(
+        "loom litmus",
+        _run_cargo(wt, ["test", "-p", "sol-abi", "--features", "loom", "--", "litmus"]),
+        t0,
+    ):
+        return False
+
+    nightly = pinned_nightly(wt)
+    if miri_available(nightly):
+        t0 = time.monotonic()
+        if not record(
+            "miri sol-abi",
+            _run_cargo(
+                wt,
+                [f"+{nightly}", "miri", "test", "-p", "sol-abi"],
+                extra_env={"CARGO_TARGET_DIR": "target/nightly"},
+            ),
+            t0,
+        ):
+            return False
+    else:
+        results.append(
+            CheckResult(
+                name="miri sol-abi",
+                ok=True,
+                elapsed_s=0.0,
+                detail=f"SKIPPED: Miri missing for {nightly} — rustup component add miri "
+                f"--toolchain {nightly} (or python3 -I tools/scripts/setup.py --profile m1)",
+            )
+        )
+
+    t0 = time.monotonic()
+    herd = _run_py(wt, "tools/scripts/litmus.py", [])
+    if herd.returncode == 2:
+        tail = (herd.stderr or herd.stdout).strip().splitlines()[-1:]
+        results.append(
+            CheckResult(
+                name="herd7 litmus",
+                ok=True,
+                elapsed_s=time.monotonic() - t0,
+                detail=f"SKIPPED: {' '.join(tail)}",
+            )
+        )
+    elif not record("herd7 litmus", herd, t0):
+        return False
+
+    if include_kani:
+        if _has_cargo_plugin("cargo-kani"):
+            t0 = time.monotonic()
+            if not record("kani proofs", _run_cargo(wt, ["kani", "-p", "sol-abi"]), t0):
+                return False
+        else:
+            results.append(
+                CheckResult(
+                    name="kani proofs",
+                    ok=True,
+                    elapsed_s=0.0,
+                    detail="SKIPPED: cargo-kani missing — cargo install kani-verifier@0.68.0 "
+                    "--locked && cargo kani setup (or python3 -I tools/scripts/setup.py --profile m1)",
+                )
+            )
+    return True
+
+
 def run_tier(
     wt: Path, tier: int, base: str, crate_filter: str | None, changed: list[str]
 ) -> tuple[bool, list[CheckResult], list[str]]:
@@ -551,54 +622,12 @@ def run_tier(
         # Ring blast radius (tier table: "blast-radius-scoped herd7 <2 s / loom /
         # Miri"): a missing instrument is a loud skip with instructions (owner
         # rule 2026-12-04), never a silent pass.
-        if tier >= 2 and not RING_LITMUS_PATHS.isdisjoint(changed):
-            t0 = time.monotonic()
-            if not record(
-                "loom ring litmus",
-                _run_cargo(wt, ["test", "-p", "sol-abi", "--features", "loom", "--", "litmus"]),
-                t0,
-            ):
-                return False, results, []
-
-            nightly = pinned_nightly(wt)
-            if miri_available(nightly):
-                t0 = time.monotonic()
-                if not record(
-                    "miri ring",
-                    _run_cargo(
-                        wt,
-                        [f"+{nightly}", "miri", "test", "-p", "sol-abi"],
-                        extra_env={"CARGO_TARGET_DIR": "target/nightly"},
-                    ),
-                    t0,
-                ):
-                    return False, results, []
-            else:
-                results.append(
-                    CheckResult(
-                        name="miri ring",
-                        ok=True,
-                        elapsed_s=0.0,
-                        detail=f"SKIPPED: Miri missing for {nightly} — rustup component add miri "
-                        f"--toolchain {nightly} (or python3 -I tools/scripts/setup.py --profile m1)",
-                    )
-                )
-
-            t0 = time.monotonic()
-            herd = _run_py(wt, "tools/scripts/litmus.py", [])
-            if herd.returncode == 2:
-                elapsed = time.monotonic() - t0
-                tail = (herd.stderr or herd.stdout).strip().splitlines()[-1:]
-                results.append(
-                    CheckResult(
-                        name="herd7 litmus",
-                        ok=True,
-                        elapsed_s=elapsed,
-                        detail=f"SKIPPED: {' '.join(tail)}",
-                    )
-                )
-            elif not record("herd7 litmus", herd, t0):
-                return False, results, []
+        if (
+            tier >= 2
+            and not RING_LITMUS_PATHS.isdisjoint(changed)
+            and not _run_deep_instruments(wt, results, record, include_kani=False)
+        ):
+            return False, results, []
 
     missing_no_skip: list[str] = []
     if tier >= 2:
@@ -618,6 +647,12 @@ def run_tier(
         results.append(CheckResult(name="no_skip.txt", ok=True, elapsed_s=0.0, detail=f"{len(load_no_skip(wt))} required entries verified"))
 
     if tier >= 3 and not _run_t3_profile_boots(wt, results):
+        return False, results, missing_no_skip
+
+    # T4 deep instruments (tier table): the full instrument set on the merged
+    # tree — Kani's universal proofs join the loom/Miri/herd7 set, which run
+    # regardless of blast radius at this tier.
+    if tier >= 4 and not _run_deep_instruments(wt, results, record, include_kani=True):
         return False, results, missing_no_skip
 
     return all(r.ok for r in results), results, missing_no_skip
@@ -664,7 +699,7 @@ def run_selftest() -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Soliton T0-T3 verification driver & diff classifier.")
-    parser.add_argument("--tier", type=int, choices=[0, 1, 2, 3], default=2)
+    parser.add_argument("--tier", type=int, choices=[0, 1, 2, 3, 4], default=2)
     parser.add_argument("--base", default="main")
     parser.add_argument("--worktree", default=None)
     parser.add_argument("--crate", default=None)

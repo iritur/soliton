@@ -95,6 +95,16 @@ jobs:
           rustup toolchain install 1.100.1 --profile minimal
           --component rustfmt --component clippy --component rust-src
           --target x86_64-unknown-none
+      - name: Install T4 deep instruments (Miri, Kani, herd7)
+        run: >-
+          rustup toolchain install nightly-2026-11-30 --profile minimal
+          --component rust-src --component miri
+          && cargo install --locked kani-verifier@0.68.0
+          && cargo kani setup
+          && sudo apt-get update &&
+          sudo apt-get install -y --no-install-recommends opam
+          && opam init --disable-sandboxing -y --bare
+          && opam install -y herdtools7
       - name: Install QEMU, OVMF, mtools, and gdisk for T3/T4 UEFI boots
         run: >-
           sudo apt-get update &&
@@ -111,8 +121,8 @@ jobs:
           dst = pathlib.Path('/usr/local/share/limine/BOOTX64.EFI');
           dst.parent.mkdir(parents=True, exist_ok=True);
           dst.write_bytes(data)"
-      - name: Run T3/T4 baseline checks
-        run: python3 -I tools/scripts/verify.py --tier 3 --base HEAD
+      - name: Run T4 deep verification on merged tree
+        run: python3 -I tools/scripts/verify.py --tier 4 --base HEAD
 
   nightly-alarm:
     name: Loud Nightly Alarm (F Postmortem 0002)

@@ -33,6 +33,12 @@ pub mod reference;
 pub mod syscall;
 pub mod wire;
 
+// Kani proof harnesses (`cargo kani -p sol-abi`, T4): the file contents are
+// only compiled under `cfg(kani)`, which no normal or kernel build ever sets.
+#[cfg(kani)]
+#[path = "kani_proofs.rs"]
+mod kani_proofs;
+
 pub use error::{FLAG_CANCELLED, FLAG_PARTIAL, INTERNAL, MAX_WIRE_DOMAIN, SolError};
 pub use error_gen::*;
 pub use object::{OBJ_TYPE_COUNT, ObjType, Rights};
