@@ -6,5 +6,15 @@ license.workspace = true
 publish.workspace = true
 description = "Wire types and the syscall definition shared by the kernel and every component."
 
+# Host-only litmus feature (roadmap 1.7): swaps the wire.rs atomics for loom's
+# intercepting types so `kernel/abi/tests/loom_ring.rs` explores the *real*
+# header accessors. Never enabled for a bare-metal build (loom needs std);
+# dev-dependencies never touch normal or kernel builds.
+[features]
+loom = []
+
+[dev-dependencies]
+loom = "0.7"
+
 [lints]
 workspace = true

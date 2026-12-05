@@ -79,6 +79,36 @@ def git_changed_paths(wt: Path, base: str) -> list[str]:
     return sorted({p for p in (tracked + untracked).split("\0") if p})
 
 
+# Ring blast radius (roadmap 1.7): the SPSC wire protocol and its kernel-side
+# policy earn the exhaustive instruments — loom enumerates interleavings of the
+# real accessors, Miri checks Tree Borrows over the atomics, herd7 pins the
+# abstracted C11 ordering litmus.
+RING_LITMUS_PATHS: frozenset[str] = frozenset(
+    {"kernel/abi/src/wire.rs", "kernel/core/src/ipc/ring.rs"}
+)
+
+
+def pinned_nightly(wt: Path) -> str:
+    """The repo-pinned nightly from tools/toolchain-pins.toml ([rust] nightly)."""
+    import tomllib
+
+    pins = wt / "tools" / "toolchain-pins.toml"
+    try:
+        with pins.open("rb") as handle:
+            return tomllib.load(handle)["rust"]["nightly"]
+    except (OSError, KeyError, tomllib.TOMLDecodeError):
+        return "nightly-2026-11-30"
+
+
+def miri_available(nightly: str) -> bool:
+    """The pinned nightly carries the Miri component (matches xtask doctor)."""
+    toolchains = Path.home() / ".rustup" / "toolchains"
+    return any(
+        (toolchain / "bin" / "cargo-miri").is_file()
+        for toolchain in toolchains.glob(f"{nightly}-*")
+    )
+
+
 def needs_security_review(paths: list[str]) -> bool:
     boundaries = (
         "kernel/abi/", "kernel/arch/", "kernel/core/", "kernel/mem/",
@@ -202,7 +232,10 @@ def _run_py(wt: Path, rel_script: str, extra: list[str]) -> subprocess.Completed
     )
 
 
-def _run_cargo(wt: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
+def _run_cargo(
+    wt: Path, args: list[str], extra_env: dict[str, str] | None = None
+) -> subprocess.CompletedProcess[str]:
+    env = {**os.environ, **extra_env} if extra_env else None
     return subprocess.run(
         ["cargo", *args],
         cwd=wt,
@@ -210,6 +243,7 @@ def _run_cargo(wt: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
         capture_output=True,
         text=True,
         check=False,
+        env=env,
     )
 
 
@@ -388,7 +422,9 @@ def _has_cargo_plugin(name: str) -> bool:
     return (Path(cargo_home) / "bin" / name).is_file()
 
 
-def run_tier(wt: Path, tier: int, base: str, crate_filter: str | None) -> tuple[bool, list[CheckResult], list[str]]:
+def run_tier(
+    wt: Path, tier: int, base: str, crate_filter: str | None, changed: list[str]
+) -> tuple[bool, list[CheckResult], list[str]]:
     results: list[CheckResult] = []
     executed_ids: set[str] = set()
 
@@ -512,6 +548,58 @@ def run_tier(wt: Path, tier: int, base: str, crate_filter: str | None) -> tuple[
             if not record("cargo deny", r, t0):
                 return False, results, []
 
+        # Ring blast radius (tier table: "blast-radius-scoped herd7 <2 s / loom /
+        # Miri"): a missing instrument is a loud skip with instructions (owner
+        # rule 2026-12-04), never a silent pass.
+        if tier >= 2 and not RING_LITMUS_PATHS.isdisjoint(changed):
+            t0 = time.monotonic()
+            if not record(
+                "loom ring litmus",
+                _run_cargo(wt, ["test", "-p", "sol-abi", "--features", "loom", "--", "litmus"]),
+                t0,
+            ):
+                return False, results, []
+
+            nightly = pinned_nightly(wt)
+            if miri_available(nightly):
+                t0 = time.monotonic()
+                if not record(
+                    "miri ring",
+                    _run_cargo(
+                        wt,
+                        [f"+{nightly}", "miri", "test", "-p", "sol-abi"],
+                        extra_env={"CARGO_TARGET_DIR": "target/nightly"},
+                    ),
+                    t0,
+                ):
+                    return False, results, []
+            else:
+                results.append(
+                    CheckResult(
+                        name="miri ring",
+                        ok=True,
+                        elapsed_s=0.0,
+                        detail=f"SKIPPED: Miri missing for {nightly} — rustup component add miri "
+                        f"--toolchain {nightly} (or python3 -I tools/scripts/setup.py --profile m1)",
+                    )
+                )
+
+            t0 = time.monotonic()
+            herd = _run_py(wt, "tools/scripts/litmus.py", [])
+            if herd.returncode == 2:
+                elapsed = time.monotonic() - t0
+                tail = (herd.stderr or herd.stdout).strip().splitlines()[-1:]
+                results.append(
+                    CheckResult(
+                        name="herd7 litmus",
+                        ok=True,
+                        elapsed_s=elapsed,
+                        detail=f"SKIPPED: {' '.join(tail)}",
+                    )
+                )
+            elif not record("herd7 litmus", herd, t0):
+                return False, results, []
+
     missing_no_skip: list[str] = []
     if tier >= 2:
         for req in load_no_skip(wt):
@@ -597,7 +685,7 @@ def main() -> int:
         print(json.dumps(payload, indent=2) if args.json else payload)
         return 0
 
-    ok, results, missing = run_tier(wt, args.tier, args.base, args.crate)
+    ok, results, missing = run_tier(wt, args.tier, args.base, args.crate, changed)
     if args.json:
         print(
             json.dumps(
