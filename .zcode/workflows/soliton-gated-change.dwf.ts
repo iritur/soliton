@@ -1,5 +1,5 @@
 /* zcode-workflow
-description: "Gated single-task workflow for Soliton: validates task_id, creates an isolated git worktree under ../soliton-wt/<task_id>, verifies the baseline inside the worktree, implements with logical commits (focused infra/docs tasks may take the DevOps or Documenter persona via `specialist`), runs deterministic verify.py T2 gates in a bounded fix loop, routes trust-boundary diffs to the security reviewer, performs read-only review with per-finding independent confirmation (re-running full T2 after any review fix), optionally hands the final pending unit to the committer (`commit_handoff`), verifies read-only diff integrity, and delivers a strict gate verdict + primary markdown report."
+description: "Gated single-task workflow for Soliton: validates task_id, creates an isolated git worktree under ../soliton-wt/<task_id>, verifies the baseline inside the worktree, implements with logical commits (focused infra/docs tasks may take the DevOps or Documenter persona via `specialist`), runs deterministic verify.py T2 gates in a bounded fix loop, routes trust-boundary diffs to the security reviewer, performs read-only review with per-finding independent confirmation (re-running full T2 after any review fix), optionally hands the final pending unit to the committer (`commit_handoff`), verifies read-only diff integrity, then — after a green gate — has soliton-blogger journal the landed unit when it is a large or logically complete block of code or a soliton subsystem (`blog_handoff`, on by default; small units get an explicit no-op), and delivers a strict gate verdict + primary markdown report."
 whenToUse: "One bounded Soliton feature, bug fix, or optimization that needs isolated worktree execution, independent review/confirmation, and a strict gate verdict. Use soliton-studio for multi-task delivery."
 args:
   task_id:
@@ -26,6 +26,10 @@ args:
     type: boolean
     description: "Hand the final pending staged unit to soliton-committer once verification is green"
     default: false
+  blog_handoff:
+    type: boolean
+    description: "After a green gate, have soliton-blogger journal the landed unit when it is a large or logically complete block of code or a soliton subsystem (otherwise an explicit no-op) and commit the journal unit"
+    default: true
 */
 // Scope: current-project — Soliton gated single-task workflow (ADR-020, ADR-024, ADR-025).
 
@@ -72,6 +76,15 @@ interface ConfirmedFinding extends Finding {
   status: "verified" | "unconfirmed";
   preexisting: boolean;
   disposition: "fixed" | "refuted" | "pre-existing" | "open";
+}
+
+interface BlogSync {
+  /** True only when the unit was judged a large or logically complete block worth journaling. */
+  reflected: boolean;
+  /** What changed in docs/blog (or why no change was needed), one or two sentences. */
+  action: string;
+  /** SHA of the docs(blog) commit, empty when nothing changed. */
+  commit: string;
 }
 
 interface GateVerdict {
@@ -373,6 +386,45 @@ const finalVerdict: GateVerdict["verdict"] =
     : gate.verdict;
 report({ stage: "gate", status: finalVerdict, detail: gate.conclusion }, "stages");
 
+phase("Journal the landed unit if it is a large or logically complete block");
+let blogSync: BlogSync = {
+  reflected: false,
+  action: "journal sync skipped (disabled, or the gate is not green with committed units)",
+  commit: "",
+};
+if (Boolean(args.blog_handoff ?? true) && gatesGreen && isClean && hasCommits) {
+  // Cheap pre-filter: journal only large or logically complete blocks — a new subsystem or
+  // crate file, or a diff of meaningful size. The blogger still makes the editorial call
+  // and returns an explicit no-op for units that do not change the journal's story.
+  const nameStatus = await world.run("git", ["-C", wtPath, "diff", "--name-status", `${baseRef}..HEAD`]);
+  const shortstat = await world.run("git", ["-C", wtPath, "diff", "--shortstat", `${baseRef}..HEAD`]);
+  const ins = /(\d+) insertion/.exec(shortstat.stdout);
+  const del = /(\d+) deletion/.exec(shortstat.stdout);
+  const changedLines = (ins ? Number(ins[1]) : 0) + (del ? Number(del[1]) : 0);
+  const addsSubsystemFile = /^A\t(?:kernel|system|ui|apps|tools)\//m.test(nameStatus.stdout);
+  if (addsSubsystemFile || changedLines >= 120) {
+  const blogger = agent("Journal sync — soliton-blogger", {
+    system:
+      "Follow .zcode/agents/soliton-blogger.md strictly. Edit ONLY docs/blog/ inside this worktree, " +
+      "follow the soliton-blog-plan and soliton-blog-write skills, verify every number, path and commit " +
+      "against the repository, and commit the journal unit as docs(blog): ... — never touch code.",
+  });
+    blogSync = await blogger.ask<BlogSync>(
+      `Worktree: ${wtPath} (branch ${branch}).\n` +
+        `A verified unit just landed on top of ${baseRef}:\n${gitLog.stdout}\n` +
+        `Journal this unit ONLY if it is a large or logically complete block of code or a soliton ` +
+        `subsystem (a new subsystem or crate, a capability wave, a milestone-phase completion); ` +
+        `then choose the minimal honest reflection: a new numbered entry, or milestone/phase/` +
+        `status-strip updates. For a small incremental fix or an internal refactor that does not ` +
+        `change the journal's story, return reflected=false with the reason. Check links, fragments ` +
+        `and counts with python3 -I one-liners before committing; return what you did.`,
+    );
+    report({ stage: "blog", status: blogSync.reflected ? "done" : "pass", detail: blogSync.action.slice(0, 120) }, "stages");
+  } else {
+    log(`Journal sync skipped: ${changedLines} changed line(s), no new subsystem file.`);
+  }
+}
+
 await artifact.markdown(
   "report",
   [
@@ -390,6 +442,9 @@ await artifact.markdown(
     "```",
     gitLog.stdout.trim() || "(none)",
     "```",
+    "",
+    `## Journal Sync`,
+    `- ${blogSync.action}${blogSync.commit ? ` (\`${blogSync.commit}\`)` : ""}`,
     "",
     `## Verified`,
     ...gate.verified.map((v) => `- ${v}`),
@@ -410,6 +465,7 @@ return {
   worktree: wtPath,
   branch,
   findings: confirmed,
+  blogSync,
   verified: gate.verified,
   notCovered: gate.notCovered,
 };

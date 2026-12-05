@@ -75,16 +75,20 @@ the plan and the decisions.
 
 ## ZCode harness (`.zcode/`)
 
-- **Roles:** `.zcode/agents/{soliton-*,agent-blogger}.md` (17 roles: planner, architect, implementer, fixer,
+- **Roles:** `.zcode/agents/soliton-*.md` (17 roles: planner, architect, implementer, fixer,
   reviewer, confirmer, tester, gatekeeper, researcher, memory-writer, skill-tester,
-  skill-evaluator, devops, committer, security-reviewer, documenter, agent-blogger). Specialists are
+  skill-evaluator, devops, committer, security-reviewer, documenter, blogger). Specialists are
   dispatched only for their focused task — never added to every run.
 - **Skills:** `.zcode/skills/soliton-{build-run,testing,decisions,adr,studio,memory,kernel-abi,devops,committer,security-review,documentation,blog-plan,blog-write}/`.
 - **Workflows:** `.zcode/workflows/soliton-{gated-change,studio,bench}.dwf.ts`. Gated-change
-  args: `specialist` (devops/documenter persona for focused infra/docs tasks) and
-  `commit_handoff` (committer lands the verified pending unit once). Studio auto-routes
-  docs-only tasks to the documenter and infra-only tasks to DevOps from `writeScope`, and
-  routes trust-boundary diffs to the security reviewer — same agent count, better persona.
+  args: `specialist` (devops/documenter persona for focused infra/docs tasks),
+  `commit_handoff` (committer lands the verified pending unit once), and `blog_handoff`
+  (default on: after a green gate soliton-blogger journals the unit when it is a large or
+  logically complete block of code or a soliton subsystem — a new entry, a milestones/phases
+  update, or an explicit no-op for small units). Studio auto-routes `docs/blog/` tasks to
+  the blogger, other docs-only tasks to the documenter and infra-only tasks to DevOps from
+  `writeScope`, routes trust-boundary diffs to the security reviewer, and ends with
+  soliton-blogger journaling the merged delivery — same agent count, better persona.
 - **Hooks:** `.zcode/config.json` runs shell-free `"type": "process"` Python hooks
   (`guard_{edits,bash,post_bash,stop}.py`) — zero `.sh`, tests-hold, policy/harness pins, worktree & release-gate.
 - **Memories & evals:** grep `.zcode/memories/INDEX.md` before changing a subsystem; run
@@ -102,9 +106,10 @@ the plan and the decisions.
 
 ## How work reaches this repository
 
-intent → spec → plan → diff → review → claim (`docs/plan/18-decisions.md`, ADR-020). A
-one-line fix does not need the ceremony. An agent may propose a change; it may not approve
-or merge one.
+intent → spec → plan → diff → review → claim (`docs/plan/18-decisions.md`, ADR-020), and
+then — when the claim is a large or logically complete block of code or a subsystem — the
+journal (`docs/blog/`, soliton-blogger via the workflow `blog_handoff`). A one-line fix does
+not need the ceremony. An agent may propose a change; it may not approve or merge one.
 
 ## Common mistakes
 

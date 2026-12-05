@@ -3,11 +3,13 @@ description: "Multi-task Soliton development studio workflow: plans a disjoint
   task DAG with explicit dependencies, reviews the plan with fresh eyes,
   executes tasks wave-by-wave in isolated worktrees (../soliton-wt/<id>) with
   full verify.py T2 gates + review + per-finding confirmation + bounded fixes
-  with independent post-fix verification (docs-only tasks go to the documenter,
-  infra-only tasks to DevOps, security-boundary diffs get the security
-  reviewer), integrates onto a fresh non-colliding merge worktree and re-gates
+  with independent post-fix verification (journal tasks under docs/blog go to
+  soliton-blogger, other docs-only tasks to the documenter, infra-only tasks to
+  DevOps, security-boundary diffs get the security reviewer), integrates onto a fresh non-colliding merge worktree and re-gates
   the merged tree at its blast-radius tier (T2/T3), records durable memories
-  when lessons emerge, and publishes a primary report."
+  when lessons emerge, journals the merged delivery via soliton-blogger when it
+  is a large or logically complete block of code or a subsystem, and publishes a
+  primary report."
 whenToUse: Non-trivial or multi-task Soliton feature/milestone delivery where
   parallel isolated worktrees, dependency waves, and a merged-tree re-gate are
   required. For one bounded task use soliton-gated-change.
@@ -75,6 +77,15 @@ interface Confirmation {
   holds: boolean;
   preexisting: boolean;
   reason: string;
+}
+
+interface BlogSync {
+  /** True only when the unit was judged a large or logically complete block worth journaling. */
+  reflected: boolean;
+  /** What changed in docs/blog (or why no change was needed), one or two sentences. */
+  action: string;
+  /** SHA of the docs(blog) commit, empty when nothing changed. */
+  commit: string;
 }
 
 interface TaskOutcome {
@@ -197,6 +208,9 @@ function needsSecurity(paths: string[]): boolean {
 // Mixed scopes stay with the implementer so no task ever runs two implementers.
 function implPersonaFor(t: TaskSpec): { name: string; file: string; extra: string } {
   const infraPrefixes = [".github/", "tools/scripts/", "tools/xtask/", ".cargo/", "tools/toolchain-pins.toml", "tools/deny.toml", "tools/no_skip.txt"];
+  if (t.writeScope.length > 0 && t.writeScope.every((s) => fileInScope(s.replace(/\/+$/, ""), ["docs/blog"]))) {
+    return { name: `Blogger-${t.id}`, file: "soliton-blogger.md", extra: " Follow the soliton-blog-plan and soliton-blog-write skills; verify every claim against the repository and keep edits to docs/blog/." };
+  }
   if (t.writeScope.length > 0 && t.writeScope.every((s) => s.replace(/\/+$/, "") === "docs" || s.replace(/\/+$/, "").startsWith("docs/") || s.endsWith(".md"))) {
     return { name: `Documenter-${t.id}`, file: "soliton-documenter.md", extra: " Label unverified behavior as planned and keep edits to the assigned docs scope." };
   }
@@ -504,6 +518,30 @@ await memWriter.ask(
     `Observed traps/notes: ${traps.length > 0 ? traps.join("; ") : "none"}.\n` +
     `If any durable non-obvious lesson exists, record it and regenerate INDEX.md; otherwise confirm no record needed.`,
 );
+phase("Journal the delivery if it is a large or logically complete block");
+const journalSync: BlogSync = { reflected: false, action: "journal sync skipped (nothing merged)", commit: "" };
+if (mergedOk && readyTasks.length > 0) {
+  const mergeLog = await world.run("git", ["-C", mergeWt, "log", `${baseRef}..HEAD`, "--oneline"]);
+  const blogger = agent("Journal sync — soliton-blogger", {
+    system:
+      "Follow .zcode/agents/soliton-blogger.md strictly. Edit ONLY docs/blog/ inside this worktree, " +
+      "follow the soliton-blog-plan and soliton-blog-write skills, verify every number, path and commit " +
+      "against the repository, and commit the journal unit as docs(blog): ... — never touch code.",
+  });
+  const sync = await blogger.ask<BlogSync>(
+    `Worktree: ${mergeWt} (branch ${mergeBranch}).\n` +
+      `The studio delivery merged and re-gated green:\n${mergeLog.stdout}\n` +
+      `Journal this delivery ONLY if it is a large or logically complete block of code or a ` +
+      `soliton subsystem (a new subsystem or crate, a capability wave, a milestone-phase ` +
+      `completion); then choose the minimal honest reflection: a new numbered entry, or ` +
+      `milestone/phase/status-strip updates. For a small incremental delivery that does not ` +
+      `change the journal's story, return reflected=false with the reason. Check links, fragments ` +
+      `and counts with python3 -I one-liners before committing; return what you did.`,
+  );
+  journalSync.reflected = sync.reflected;
+  journalSync.action = sync.action;
+  journalSync.commit = sync.commit;
+}
 
 await artifact.markdown(
   "report",
@@ -520,6 +558,9 @@ await artifact.markdown(
     `## Merged Tree Gate`,
     mergeNotes,
     "",
+    `## Journal Sync`,
+    `- ${journalSync.action}${journalSync.commit ? ` (\`${journalSync.commit}\`)` : ""}`,
+    "",
     `## Conclusion`,
     finalGate.conclusion,
   ].join("\n"),
@@ -535,6 +576,7 @@ return {
   verdict: enforcedVerdict,
   integrationWorktree: mergeWt,
   tasks: allOutcomes,
+  journalSync,
   verified: finalGate.verified,
   notCovered: finalGate.notCovered,
 };
