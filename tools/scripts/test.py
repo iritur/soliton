@@ -1556,16 +1556,35 @@ def run_selftest() -> int:
     with contextlib.redirect_stdout(io.StringIO()):
         printed: list[str] = []
         code = run_plain(
-            TestOptions(crates=("sol-abi",)),
+            TestOptions(crates=("sol-abi",), runner="cargo-test"),
             parse([]),
             classification={"classes": ["kernel-abi"], "touched_crates": ["kernel/arch"], "min_tier": 3},
             ui=PlainUI(reader),
             out=printed.append,
+            # Hermetic: the flow under test is the prompts/plan/table plumbing, and
+            # the default nextest runner would fail on hosts without cargo-nextest
+            # (CI runners) — the 2026-12-05 runner-only reds. Canned passing results
+            # in cargo-test format keep the parsers and the table exercised.
+            runner=lambda *, steps, cwd, stop_on_fail: [
+                StepResult(
+                    index=i,
+                    label=s.label,
+                    ok=True,
+                    returncode=0,
+                    elapsed_s=0.05,
+                    output="running 3 tests\ntest wire::smoke ... ok\ntest result: ok. 3 passed; 0 failed; 0 ignored",
+                )
+                for i, s in enumerate(steps)
+            ],
         )
-    assert code == 0 and asked[0].startswith("Select [1-") and asked[-1].startswith("Test plan")
-    assert len(asked) == 1 + len(make_fields(TestOptions())) + 1, len(asked)  # menu, each field, the plan confirm
     plain_text = "\n".join(printed)
-    assert "Tests — sol-abi" in plain_text and "tests passed" in plain_text
+    assert code == 0 and asked[0].startswith("Select [1-") and asked[-1].startswith("Test plan"), (
+        code,
+        asked,
+        plain_text[-800:],
+    )
+    assert len(asked) == 1 + len(make_fields(TestOptions())) + 1, len(asked)  # menu, each field, the plan confirm
+    assert "Tests — sol-abi" in plain_text and "tests passed" in plain_text, plain_text[-800:]
     printed = []
     code = run_plain(
         TestOptions(crates=("sol-abi",), runner="cargo-test"),

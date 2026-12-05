@@ -1481,9 +1481,16 @@ def run_selftest() -> int:
     import struct as struct_mod
     import zlib as zlib_mod
 
-    from tui import KEY_DOWN, KEY_ENTER, KEY_RIGHT, KEY_TAB, MemoryCanvas
+    from tui import (
+        KEY_DOWN,
+        KEY_ENTER,
+        KEY_RIGHT,
+        KEY_TAB,
+        MemoryCanvas,
+        ScriptedInputExhausted,
+    )
 
-    saved = {name: globals()[name] for name in ("BUILD_DIR", "EXIT_GRACE_S", "boot")}
+    saved = {name: globals()[name] for name in ("BUILD_DIR", "EXIT_GRACE_S", "boot", "resolve_accel")}
     saved_env = {k: os.environ.get(k) for k in ("FAKE_EXIT", "FAKE_TAIL", "FAKE_PAUSE", "DISPLAY", "WAYLAND_DISPLAY")}
 
     def fake(argv: Sequence[str], opts: RunOptions, **kw: Any) -> BootResult:
@@ -1875,7 +1882,12 @@ def run_selftest() -> int:
                 ) -> tuple[int, Any]:
                     cv = MemoryCanvas(120, 34, keys)
                     cv.set_timeout(1)
-                    code = run_tui(opts, parse(argv), app=_FakeApp(cv), engine=engine, boot_fn=boot)
+                    try:
+                        code = run_tui(opts, parse(argv), app=_FakeApp(cv), engine=engine, boot_fn=boot)
+                    except ScriptedInputExhausted as exc:
+                        # Name the divergence: the screen shows which dialog spun.
+                        screen = "\n".join(cv.text())
+                        raise ScriptedInputExhausted(f"{exc}\n--- canvas at the spin ---\n{screen}") from None
                     return code, cv
 
                 booted: list[str] = []
@@ -1883,6 +1895,16 @@ def run_selftest() -> int:
                 def fake_boot(o: RunOptions, plan: Plan) -> int:
                     booted.append(o.profile)
                     return 7
+
+                # The sessions test the dialog flow, not the accelerator probe:
+                # with "auto" resolving to a gap on KVM-less hosts (CI runners),
+                # run_smoke takes the "cannot run" dialog instead of PASS and the
+                # key script diverges — the 2026-12-05 CI hang. Only "auto" is
+                # faked; the explicit-accelerator asserts above ran on the real
+                # probe, and it is restored with the rest of the globals below.
+                globals()["resolve_accel"] = lambda accel: (
+                    ("kvm", None) if accel == "auto" else saved["resolve_accel"](accel)
+                )
 
                 code, cv = session([KEY_ENTER, KEY_TAB, KEY_ENTER, KEY_ENTER], RunOptions(), [], boot=fake_boot)
                 assert code == 7 and booted == ["minimal"], (
