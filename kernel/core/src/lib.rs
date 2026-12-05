@@ -7,8 +7,14 @@
 //! Must not: contain policy. Scheduling is `sol-sched`, memory is `sol-mem`, and
 //! hardware is `sol-arch`. Kernel state here is per-CPU; a word shared between
 //! cores names its ordering at the access.
-//! Status: M1 1.3 in progress — the generation-carrying handle table with
-//! narrowed derivation and iterative revoke (`docs/plan/21-roadmap.md`).
+//! Status: M1 1.3 first slice complete — the object model (object table,
+//! per-kind pools, creator-pays quota, tombstone processes, iterative
+//! destroy), cross-table handle lineage with revocation over every table
+//! and in-flight record, the syscall dispatcher taking rights from the
+//! declaration, and the IPC cores (`ipc`) awaiting their object-kind
+//! wiring; the capability negative suite runs on the host
+//! (`tests/escapes.rs`, ADR-028) and the guest boots follow with user mode
+//! (`docs/plan/21-roadmap.md`).
 
 #![no_std]
 
@@ -27,6 +33,7 @@ pub mod process;
 pub mod thread;
 pub mod vmar;
 
+pub use dispatch::ledger_self_check;
 pub use handle::{Handle, HandleTable};
 // The wire vocabulary travels with the kernel API: every public signature
 // here names these types, and the negative suite (an external test crate)

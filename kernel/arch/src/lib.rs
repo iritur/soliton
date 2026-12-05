@@ -11,6 +11,11 @@
 
 #![no_std]
 
+// The kernel core is a dependency for the boot-time ledger smoke (M1.3);
+// the empty import keeps the manifest edge live on host builds, where the
+// smoke's call site compiles away with the kernel entry module.
+use sol_core as _;
+
 #[cfg(test)]
 extern crate std;
 

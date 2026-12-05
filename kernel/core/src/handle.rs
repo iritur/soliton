@@ -969,7 +969,9 @@ mod tests {
     #[test]
     fn wrap_skips_generation_zero_so_a_zeroed_value_never_resolves() {
         let mut table = HandleTable::<2>::new();
-        let first = table.insert(ObjType::EVENT, ObjType::EVENT.vocabulary()).expect("insert");
+        let first = table
+            .insert(ObjType::EVENT, ObjType::EVENT.vocabulary())
+            .expect("insert");
         table.close(first).expect("close");
 
         // Age the slot to the wrap boundary, then re-mint: the next
@@ -977,7 +979,9 @@ mod tests {
         // `mutate-generation` deletes exactly this skip, and this test is
         // its pin.
         table.slots[first.index() as usize].generation = u32::MAX;
-        let wrapped = table.insert(ObjType::EVENT, ObjType::EVENT.vocabulary()).expect("reuse");
+        let wrapped = table
+            .insert(ObjType::EVENT, ObjType::EVENT.vocabulary())
+            .expect("reuse");
         assert_eq!(wrapped.index(), first.index(), "first-fit took the slot");
         assert_eq!(wrapped.generation(), 1, "0 was skipped");
 

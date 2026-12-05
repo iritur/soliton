@@ -10,6 +10,9 @@ description = "x86-64 architecture layer: boot, paging, interrupts, SMP, timers,
 # `no_std` wire ABI: the boot smoke runs the syscall reference-table
 # self-check (M1.1) after arch bring-up.
 sol-abi = { path = "../abi" }
+# The kernel core: the boot smoke also runs its dispatcher-ledger
+# self-check (M1.3) — nothing of sol-core is instantiated at boot.
+sol-core = { path = "../core" }
 
 [[bin]]
 name = "soliton-kernel"

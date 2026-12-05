@@ -36,8 +36,8 @@
 
 use core::result::Result;
 use sol_abi::syscall::{
-    RightsRequirement, handle_close, handle_duplicate, job_create, process_create, process_exit,
-    syscall_at, thread_create, thread_exit, thread_start,
+    RightsRequirement, SYSCALL_COUNT, handle_close, handle_duplicate, job_create, process_create,
+    process_exit, syscall_at, thread_create, thread_exit, thread_start,
 };
 use sol_abi::{
     ARGUMENT_UNKNOWN_OPCODE, AUTHORITY_MISSING_RIGHT, INTERNAL_UNIMPLEMENTED, ObjType, Rights,
@@ -184,6 +184,30 @@ pub const UNIMPLEMENTED: &[(u32, &str)] = &[
     (21, "port cancel moves through the IPC integration slice"),
     (22, "futex objects join with the IPC integration slice"),
 ];
+
+/// The boot-time self-check over the dispatcher's statics: the ledger ids
+/// live inside the surface, strictly increasing (no duplicates), and leave
+/// room for at least one implemented row. The partition test pins the
+/// full surface; this const check is what boots without one.
+pub const fn ledger_self_check() -> Result<(), &'static str> {
+    let mut previous = 0u32;
+    let mut index = 0;
+    while index < UNIMPLEMENTED.len() {
+        let id = UNIMPLEMENTED[index].0;
+        if id == 0 || id > SYSCALL_COUNT as u32 {
+            return Err("a ledger id is outside the syscall surface");
+        }
+        if id <= previous {
+            return Err("the ledger is not strictly increasing by id");
+        }
+        previous = id;
+        index += 1;
+    }
+    if UNIMPLEMENTED.len() >= SYSCALL_COUNT {
+        return Err("the ledger claims the entire surface unimplemented");
+    }
+    Ok(())
+}
 
 /// Whether `id` is a declared syscall this dispatcher does not implement
 /// yet (as opposed to an id outside the surface: that is

@@ -128,6 +128,23 @@ mod kernel_entry {
                         exit_or_halt(QEMU_DEBUG_EXIT_FAILURE);
                     }
                 }
+
+                // M1.3 dispatcher-ledger smoke: the declared-but-
+                // unimplemented surface is instrumented, in range, and
+                // ordered — the negative suite's partition, checked where
+                // nothing can be instantiated. `M0 ok`, `M1 arch ok` and
+                // `M1 abi ok` above stay unconditional; `M1 core ok`
+                // follows only when every invariant held, and the T3 boot
+                // harness asserts it.
+                match sol_core::ledger_self_check() {
+                    Ok(()) => {
+                        let _ = writeln!(serial, "M1 core ok");
+                    }
+                    Err(reason) => {
+                        let _ = writeln!(serial, "M1 core FAIL: {reason}");
+                        exit_or_halt(QEMU_DEBUG_EXIT_FAILURE);
+                    }
+                }
             }
             Err(reason) => {
                 let _ = writeln!(serial, "Soliton M1 arch failure: {reason}");
