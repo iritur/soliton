@@ -69,8 +69,8 @@ MUTATIONS: Final[tuple[dict[str, str], ...]] = (
     _mutation(
         "mutate-transfer-right",
         "kernel/core/src/kernel.rs",
-        "if !rights.contains(Rights::TRANSFER) {",
-        "if false {",
+        "let (_, rights, _) = process.table().lookup_full(handle)?;\n            if !rights.contains(Rights::TRANSFER) {",
+        "let (_, rights, _) = process.table().lookup_full(handle)?;\n            if false {",
         "rights: a handle without TRANSFER never leaves its table",
     ),
     _mutation(

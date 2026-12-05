@@ -213,6 +213,14 @@ impl<const DEPTH: usize, H: Copy> ChannelPair<DEPTH, H> {
         self.arena.pop_front(side.inbox())
     }
 
+    /// The oldest message waiting for `side`, without taking it — the
+    /// receiver's capacity check runs against this before the message
+    /// leaves the queue, so delivery is all-or-nothing.
+    #[must_use]
+    pub fn front(&self, side: Side) -> Option<&Message<H>> {
+        self.arena.iter(side.inbox()).next()
+    }
+
     /// Messages waiting for `side`.
     #[must_use]
     pub const fn unread(&self, side: Side) -> usize {

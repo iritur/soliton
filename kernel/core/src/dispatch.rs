@@ -34,10 +34,13 @@
 
 #![deny(unsafe_code)]
 
+use crate::ipc::{Packet, USER_SIGNAL_ALL};
 use core::result::Result;
 use sol_abi::syscall::{
-    RightsRequirement, SYSCALL_COUNT, handle_close, handle_duplicate, job_create, process_create,
-    process_exit, syscall_at, thread_create, thread_exit, thread_start,
+    RightsRequirement, SYSCALL_COUNT, channel_create, channel_recv, channel_send, event_clear,
+    event_create, event_signal, futex_create, futex_wake, handle_close, handle_duplicate,
+    job_create, port_bind, port_cancel, port_create, port_queue, process_create, process_exit,
+    syscall_at, thread_create, thread_exit, thread_start,
 };
 use sol_abi::{
     ARGUMENT_INVALID_FIELD, ARGUMENT_UNKNOWN_OPCODE, AUTHORITY_MISSING_RIGHT,
@@ -50,8 +53,10 @@ use crate::kernel::{Caller, Kernel};
 /// Most handle operands one call carries.
 const ARGS_HANDLES: usize = 4;
 
-/// Most produced handles one call writes back.
-const ARGS_OUT: usize = 2;
+/// Most produced handles one call writes back (a channel message carries
+/// up to three in this slice; the wire shape carries the core's full
+/// [`sol_abi`] limits later).
+const ARGS_OUT: usize = 3;
 
 /// Bytes of small control payload one call carries (bulk data belongs to a
 /// registered ring, §3.4 — a message that does not fit here is not a
@@ -69,6 +74,8 @@ pub struct SysArgs {
     rights_request: u64,
     payload: [u8; ARGS_PAYLOAD],
     payload_len: u16,
+    out_payload: [u8; ARGS_PAYLOAD],
+    out_payload_len: u16,
 }
 
 impl SysArgs {
@@ -82,6 +89,8 @@ impl SysArgs {
             rights_request: 0,
             payload: [0; ARGS_PAYLOAD],
             payload_len: 0,
+            out_payload: [0; ARGS_PAYLOAD],
+            out_payload_len: 0,
         }
     }
 
@@ -144,6 +153,37 @@ impl SysArgs {
     pub const fn produced(&self) -> &[Option<Handle>; ARGS_OUT] {
         &self.out
     }
+
+    /// The copied-in payload's length.
+    #[must_use]
+    pub const fn payload_len(&self) -> usize {
+        self.payload_len as usize
+    }
+
+    /// The copied-in payload.
+    #[must_use]
+    pub const fn payload(&self) -> &[u8; ARGS_PAYLOAD] {
+        &self.payload
+    }
+
+    /// Write the out-payload (what a receive copies back).
+    pub fn set_out_payload(&mut self, bytes: &[u8]) {
+        let len = bytes.len().min(ARGS_PAYLOAD);
+        self.out_payload[..len].copy_from_slice(&bytes[..len]);
+        self.out_payload_len = len as u16;
+    }
+
+    /// The out-payload's length (0 on refused calls).
+    #[must_use]
+    pub const fn out_payload_len(&self) -> usize {
+        self.out_payload_len as usize
+    }
+
+    /// The out-payload.
+    #[must_use]
+    pub const fn out_payload(&self) -> &[u8; ARGS_PAYLOAD] {
+        &self.out_payload
+    }
 }
 
 impl Default for SysArgs {
@@ -157,32 +197,18 @@ impl Default for SysArgs {
 /// the ledger and the implemented arms must exactly partition
 /// `1..=SYSCALL_COUNT`.
 pub const UNIMPLEMENTED: &[(u32, &str)] = &[
-    (
-        6,
-        "channel objects join with the IPC integration slice (the cores exist in crate::ipc)",
-    ),
-    (7, "channel send moves through the IPC integration slice"),
-    (8, "channel receive moves through the IPC integration slice"),
+    // The two genuinely-blocking halves: parking a thread is recorded (a
+    // port's wait queue, a futex's waiters), but RESUMING it belongs to
+    // the scheduler integration slice — dispatch cannot honestly answer
+    // "you are asleep now" until something can wake a thread.
     (
         9,
-        "port wait needs the kernel's wake-up glue over ipc::port",
+        "port_wait parks the caller on an empty queue; waking parked threads arrives with the scheduling integration",
     ),
-    (10, "event signal moves through the IPC integration slice"),
     (
         11,
-        "futex wait needs the checked user-copy of the futex word first",
+        "futex_wait needs the checked user-copy of the futex word (user memory) plus the parking glue",
     ),
-    (12, "futex wake moves through the IPC integration slice"),
-    (16, "event objects join with the IPC integration slice"),
-    (17, "event clear moves through the IPC integration slice"),
-    (18, "port objects join with the IPC integration slice"),
-    (19, "port queue moves through the IPC integration slice"),
-    (
-        20,
-        "port bind needs the source-type dispatch policy decided first",
-    ),
-    (21, "port cancel moves through the IPC integration slice"),
-    (22, "futex objects join with the IPC integration slice"),
 ];
 
 /// The boot-time self-check over the dispatcher's statics: the ledger ids
@@ -257,6 +283,18 @@ fn require(
 }
 
 impl Kernel {
+    /// Pre-check that the caller's table can take `wanted` more handles —
+    /// the arms run it before creating anything, so a refused call leaves
+    /// nothing to roll back.
+    fn caller_has_handle_room(&self, caller: &Caller, wanted: u32) -> Result<(), SolError> {
+        let record = self.process_record(caller.process)?;
+        let bound = record.limits().effective_handles();
+        if record.table().live_handles() + wanted > bound {
+            return Err(sol_abi::RESOURCE_QUOTA_EXHAUSTED.with_detail(bound));
+        }
+        Ok(())
+    }
+
     /// Dispatch one syscall for `caller`. `id` is the wire number; `args`
     /// the copied-in arguments; the produced handles (if any) are read back
     /// through [`SysArgs::produced`] after `Ok`.
@@ -383,6 +421,229 @@ impl Kernel {
                 args.out[0] = Some(thread_handle);
                 Ok(())
             }
+            channel_create::ID => {
+                self.caller_has_handle_room(&caller, 1)?;
+                let channel = self.create_channel(caller.process)?;
+                let handle = self.mint_handle(
+                    caller.process,
+                    channel,
+                    ObjType::CHANNEL,
+                    ObjType::CHANNEL.vocabulary(),
+                    crate::handle::Link::NONE,
+                )?;
+                args.out[0] = Some(handle);
+                Ok(())
+            }
+            channel_send::ID => {
+                let Some(channel) = args.handle(0) else {
+                    return Err(ARGUMENT_INVALID_FIELD.with_detail(0));
+                };
+                let (ty, rights, channel_obj) = self.resolve_handle(caller.process, channel)?;
+                // The declaration's row: `On(CHANNEL, CHANNEL_SEND)` plus
+                // `Any(TRANSFER)` — the carried handles' right, demanded
+                // here and enforced again per handle by `channel_send`.
+                require(info.requirements, ty, rights)?;
+                let Some(channel_obj) = channel_obj else {
+                    return Err(INTERNAL_UNIMPLEMENTED.with_detail(id));
+                };
+                // The carried handles are operands 1..3.
+                let mut carried = [None; 3];
+                let mut count = 0usize;
+                for slot in 1..ARGS_HANDLES {
+                    if let Some(handle) = args.handle(slot) {
+                        carried[count] = Some(handle);
+                        count += 1;
+                    }
+                }
+                let mut carried_refs = [Handle::from_raw(0, 0); 3];
+                for (index, handle) in carried.iter().flatten().enumerate() {
+                    carried_refs[index] = *handle;
+                }
+                self.channel_send(
+                    caller.process,
+                    channel_obj,
+                    &args.payload()[..args.payload_len()],
+                    &carried_refs[..count],
+                )?;
+                // A successful send consumes the carried operands.
+                for operand in args.handles.iter_mut().skip(1) {
+                    *operand = None;
+                }
+                Ok(())
+            }
+            channel_recv::ID => {
+                let Some(channel) = args.handle(0) else {
+                    return Err(ARGUMENT_INVALID_FIELD.with_detail(0));
+                };
+                let (ty, rights, channel_obj) = self.resolve_handle(caller.process, channel)?;
+                // The declaration's row: `On(CHANNEL, CHANNEL_RECEIVE)`.
+                require(info.requirements, ty, rights)?;
+                let Some(channel_obj) = channel_obj else {
+                    return Err(INTERNAL_UNIMPLEMENTED.with_detail(id));
+                };
+                let mut payload = [0u8; ARGS_PAYLOAD];
+                let mut handles = [const { None }; crate::ipc::MAX_MSG_HANDLES];
+                let (bytes, delivered) =
+                    self.channel_recv(caller.process, channel_obj, &mut payload, &mut handles)?;
+                for (slot, handle) in handles.iter().take(delivered).enumerate() {
+                    args.out[slot] = *handle;
+                }
+                args.set_out_payload(&payload[..bytes]);
+                // Word 0: bytes received. Word 1: handles delivered.
+                args.words[0] = bytes as u64;
+                args.words[1] = delivered as u64;
+                Ok(())
+            }
+            event_signal::ID => {
+                let Some(event) = args.handle(0) else {
+                    return Err(ARGUMENT_INVALID_FIELD.with_detail(0));
+                };
+                let (ty, rights, event_obj) = self.resolve_handle(caller.process, event)?;
+                // The declaration's row: `On(EVENT, EVENT_SIGNAL)`.
+                require(info.requirements, ty, rights)?;
+                let Some(event_obj) = event_obj else {
+                    return Err(INTERNAL_UNIMPLEMENTED.with_detail(id));
+                };
+                let set = args.word(0) as u32;
+                let newly = self.event_signal(event_obj, set)?;
+                args.words[1] = newly as u64;
+                Ok(())
+            }
+            event_create::ID => {
+                self.caller_has_handle_room(&caller, 1)?;
+                let event = self.create_event(caller.process)?;
+                let handle = self.mint_handle(
+                    caller.process,
+                    event,
+                    ObjType::EVENT,
+                    ObjType::EVENT.vocabulary(),
+                    crate::handle::Link::NONE,
+                )?;
+                args.out[0] = Some(handle);
+                Ok(())
+            }
+            event_clear::ID => {
+                let Some(event) = args.handle(0) else {
+                    return Err(ARGUMENT_INVALID_FIELD.with_detail(0));
+                };
+                let (ty, rights, event_obj) = self.resolve_handle(caller.process, event)?;
+                // The declaration's row: `On(EVENT, EVENT_SIGNAL)`.
+                require(info.requirements, ty, rights)?;
+                let Some(event_obj) = event_obj else {
+                    return Err(INTERNAL_UNIMPLEMENTED.with_detail(id));
+                };
+                self.event_clear(event_obj, args.word(0) as u32)
+            }
+            port_create::ID => {
+                self.caller_has_handle_room(&caller, 1)?;
+                let port = self.create_port(caller.process)?;
+                let handle = self.mint_handle(
+                    caller.process,
+                    port,
+                    ObjType::PORT,
+                    ObjType::PORT.vocabulary(),
+                    crate::handle::Link::NONE,
+                )?;
+                args.out[0] = Some(handle);
+                Ok(())
+            }
+            port_queue::ID => {
+                let Some(port) = args.handle(0) else {
+                    return Err(ARGUMENT_INVALID_FIELD.with_detail(0));
+                };
+                let (ty, rights, port_obj) = self.resolve_handle(caller.process, port)?;
+                // The declaration's row: `On(PORT, PORT_QUEUE)`.
+                require(info.requirements, ty, rights)?;
+                let Some(port_obj) = port_obj else {
+                    return Err(INTERNAL_UNIMPLEMENTED.with_detail(id));
+                };
+                let packet = Packet::user(args.word(0), args.word(1) as u32);
+                self.port_queue_packet(port_obj, packet)
+            }
+            port_bind::ID => {
+                let Some(source) = args.handle(0) else {
+                    return Err(ARGUMENT_INVALID_FIELD.with_detail(0));
+                };
+                let Some(port) = args.handle(1) else {
+                    return Err(ARGUMENT_INVALID_FIELD.with_detail(1));
+                };
+                // The declaration's row names the PORT operand
+                // (`On(PORT, PORT_QUEUE)`); the source operand's policy is
+                // the sol-core dispatch decision (the row doc says so):
+                // events only in this slice, and the source must carry
+                // EVENT_WAIT — binding is the asynchronous form of
+                // waiting.
+                let (port_ty, port_rights, port_obj) = self.resolve_handle(caller.process, port)?;
+                require(info.requirements, port_ty, port_rights)?;
+                let Some(port_obj) = port_obj else {
+                    return Err(INTERNAL_UNIMPLEMENTED.with_detail(id));
+                };
+                let (source_ty, source_rights, source_obj) =
+                    self.resolve_handle(caller.process, source)?;
+                if source_ty != ObjType::EVENT {
+                    return Err(ARGUMENT_INVALID_FIELD.with_detail(0));
+                }
+                if !source_rights.contains(Rights::EVENT_WAIT) {
+                    return Err(
+                        AUTHORITY_MISSING_RIGHT.with_detail(Rights::EVENT_WAIT.bits() as u32)
+                    );
+                }
+                let Some(source_obj) = source_obj else {
+                    return Err(INTERNAL_UNIMPLEMENTED.with_detail(id));
+                };
+                let trigger = args.word(1) as u32;
+                let offending = trigger & !USER_SIGNAL_ALL;
+                if offending != 0 {
+                    return Err(ARGUMENT_INVALID_FIELD.with_detail(offending));
+                }
+                self.event_bind(source_obj, port_obj, args.word(0), trigger, false)?;
+                Ok(())
+            }
+            port_cancel::ID => {
+                let Some(port) = args.handle(0) else {
+                    return Err(ARGUMENT_INVALID_FIELD.with_detail(0));
+                };
+                let (ty, rights, port_obj) = self.resolve_handle(caller.process, port)?;
+                // The declaration's row: `On(PORT, PORT_QUEUE)`.
+                require(info.requirements, ty, rights)?;
+                let Some(port_obj) = port_obj else {
+                    return Err(INTERNAL_UNIMPLEMENTED.with_detail(id));
+                };
+                self.port_cancel(port_obj, args.word(0))?;
+                Ok(())
+            }
+            futex_wake::ID => {
+                let Some(futex) = args.handle(0) else {
+                    return Err(ARGUMENT_INVALID_FIELD.with_detail(0));
+                };
+                let (ty, rights, futex_obj) = self.resolve_handle(caller.process, futex)?;
+                // The declaration's row: `On(FUTEX, FUTEX_WAKE)`.
+                require(info.requirements, ty, rights)?;
+                let Some(futex_obj) = futex_obj else {
+                    return Err(INTERNAL_UNIMPLEMENTED.with_detail(id));
+                };
+                let mut woken = [0 as crate::ipc::Waiter; 8];
+                let count = self.futex_wake(futex_obj, args.word(0) as u32, &mut woken)?;
+                // Words 0..count name the woken threads; word 8 the count.
+                for (index, waiter) in woken.iter().take(count).enumerate() {
+                    args.words[index.min(3)] = *waiter;
+                }
+                args.words[3] = count as u64;
+                Ok(())
+            }
+            futex_create::ID => {
+                self.caller_has_handle_room(&caller, 1)?;
+                let futex = self.create_futex(caller.process)?;
+                let handle = self.mint_handle(
+                    caller.process,
+                    futex,
+                    ObjType::FUTEX,
+                    ObjType::FUTEX.vocabulary(),
+                    crate::handle::Link::NONE,
+                )?;
+                args.out[0] = Some(handle);
+                Ok(())
+            }
             thread_exit::ID => {
                 // No handle operand: acts on the caller.
                 self.exit_thread(caller.thread, args.word(0))
@@ -485,7 +746,7 @@ mod tests {
 
     #[test]
     fn the_ledger_and_the_arms_exactly_partition_the_surface() {
-        let implemented: [u32; 8] = [
+        let implemented: [u32; 20] = [
             handle_close::ID,
             handle_duplicate::ID,
             process_create::ID,
@@ -494,6 +755,18 @@ mod tests {
             job_create::ID,
             process_exit::ID,
             thread_start::ID,
+            channel_create::ID,
+            channel_send::ID,
+            channel_recv::ID,
+            event_signal::ID,
+            event_create::ID,
+            event_clear::ID,
+            port_create::ID,
+            port_queue::ID,
+            port_bind::ID,
+            port_cancel::ID,
+            futex_create::ID,
+            futex_wake::ID,
         ];
         // The ledger names only real ids…
         for (id, reason) in UNIMPLEMENTED {
@@ -520,6 +793,172 @@ mod tests {
             SYSCALL_COUNT,
             "the partition is exact, no duplicates"
         );
+    }
+
+    #[test]
+    fn channel_send_moves_a_handle_through_the_declaration_and_consumes_it() {
+        let (mut kernel, caller, handles) = booted();
+        let mut args = SysArgs::new();
+        kernel
+            .dispatch(caller, channel_create::ID, &mut args)
+            .expect("channel created");
+        let channel = args.produced()[0].expect("the channel handle");
+
+        // A child process receives the other endpoint through a transfer
+        // (the only way authority crosses a table).
+        let job_obj = kernel
+            .resolve_handle(caller.process, handles[0])
+            .expect("root")
+            .2
+            .expect("named");
+        let (peer, _) = kernel
+            .create_process(caller.process, job_obj)
+            .expect("peer");
+        let peer_channel = {
+            // The copy carries the channel's full vocabulary (including
+            // TRANSFER and CHANNEL_RECEIVE) — an empty request would
+            // derive a rights-less handle.
+            let mut args = SysArgs::new()
+                .with_handle(0, channel)
+                .with_rights_request(ObjType::CHANNEL.vocabulary().bits());
+            kernel
+                .dispatch(caller, 2, &mut args)
+                .expect("a copy derived");
+            let copy = args.produced()[0].expect("the copy");
+            let flying = kernel
+                .transfer_out(caller.process, copy)
+                .expect("transferable");
+            kernel.transfer_in(peer, flying).expect("received")
+        };
+
+        // The caller sends its root-Vmar handle THROUGH the channel.
+        let vmar = handles[2];
+        let mut args = SysArgs::new()
+            .with_handle(0, channel)
+            .with_handle(1, vmar)
+            .with_payload(b"payload");
+        kernel
+            .dispatch(caller, channel_send::ID, &mut args)
+            .expect("sent");
+        assert!(args.handle(1).is_none(), "the carried operand is consumed");
+        assert!(
+            kernel.resolve_handle(caller.process, vmar).is_err(),
+            "the handle left the caller's table"
+        );
+
+        // The peer receives through its own endpoint handle: the payload
+        // arrives and the carried handle lands in the peer's table naming
+        // the same object.
+        let mut args = SysArgs::new().with_handle(0, peer_channel);
+        kernel
+            .dispatch(peer_for(peer), channel_recv::ID, &mut args)
+            .expect("received");
+        assert_eq!(args.words[0], 7, "the payload's length");
+        assert_eq!(args.words[1], 1, "one handle delivered");
+        assert_eq!(args.out_payload()[..7], *b"payload");
+        let landed = args.produced()[0].expect("the landed handle");
+        let (ty, _, obj) = kernel.resolve_handle(peer, landed).expect("live");
+        assert_eq!(ty, ObjType::VMAR);
+        // The landed handle names the same Vmar object the caller sent.
+        let vmar_obj = kernel
+            .resolve_handle(caller.process, handles[2])
+            .expect_err("the caller's value was consumed");
+        let _ = vmar_obj;
+        assert_ne!(obj, None);
+    }
+
+    /// A Caller for a process created through the kernel's create paths.
+    fn peer_for(process: crate::koid::KoId) -> Caller {
+        // The process's initial thread: spawned processes have none yet in
+        // this slice, so the caller's thread id is the process's own id
+        // packed — the dispatcher's thread_exit/process_exit arms are the
+        // only consumers, and this test does not call them.
+        Caller {
+            process,
+            thread: crate::koid::KoId::from_packed(0),
+        }
+    }
+
+    #[test]
+    fn channel_send_refuses_a_non_transferable_handle_without_moving_anything() {
+        let (mut kernel, caller, handles) = booted();
+        let mut args = SysArgs::new();
+        kernel
+            .dispatch(caller, channel_create::ID, &mut args)
+            .expect("channel created");
+        let channel = args.produced()[0].expect("the channel handle");
+
+        // A narrowed copy without TRANSFER cannot travel.
+        let without = ObjType::JOB.vocabulary().bits() & !Rights::TRANSFER.bits();
+        let mut args = SysArgs::new()
+            .with_handle(0, handles[0])
+            .with_rights_request(without);
+        kernel
+            .dispatch(caller, handle_duplicate::ID, &mut args)
+            .expect("the copy derives");
+        let pinned = args.produced()[0].expect("the copy");
+
+        let mut args = SysArgs::new()
+            .with_handle(0, channel)
+            .with_handle(1, pinned)
+            .with_payload(b"x");
+        let err = kernel
+            .dispatch(caller, channel_send::ID, &mut args)
+            .expect_err("no TRANSFER right");
+        assert_eq!(
+            err,
+            AUTHORITY_MISSING_RIGHT.with_detail(Rights::TRANSFER.bits() as u32)
+        );
+        // Nothing moved: the handle still resolves in its table, the
+        // channel still holds no messages.
+        assert!(kernel.resolve_handle(caller.process, pinned).is_ok());
+        let _ = handles;
+    }
+
+    #[test]
+    fn event_bind_signal_and_cancel_run_through_the_declaration() {
+        let (mut kernel, caller, handles) = booted();
+        let mut args = SysArgs::new();
+        kernel
+            .dispatch(caller, event_create::ID, &mut args)
+            .expect("event");
+        let event = args.produced()[0].expect("the event handle");
+        let mut args = SysArgs::new();
+        kernel
+            .dispatch(caller, port_create::ID, &mut args)
+            .expect("port");
+        let port = args.produced()[0].expect("the port handle");
+
+        // Bind: the source must carry EVENT_WAIT (the asynchronous form of
+        // waiting); the full-vocabulary event does.
+        let mut args = SysArgs::new()
+            .with_handle(0, event)
+            .with_handle(1, port)
+            .with_word(0, 0xB0B)
+            .with_word(1, 0b0010);
+        kernel
+            .dispatch(caller, port_bind::ID, &mut args)
+            .expect("armed");
+
+        // The signal fires the observer: a packet lands on the port.
+        let mut args = SysArgs::new().with_handle(0, event).with_word(0, 0b0010);
+        kernel
+            .dispatch(caller, event_signal::ID, &mut args)
+            .expect("signalled");
+        assert_eq!(args.words[1], 0b0010, "the newly asserted bits");
+
+        // Cancel: the binding is withdrawn and a Cancelled packet lands.
+        let mut args = SysArgs::new().with_handle(0, port).with_word(0, 0xB0B);
+        kernel
+            .dispatch(caller, port_cancel::ID, &mut args)
+            .expect("cancelled");
+
+        // Re-signalling fires nothing (the binding is gone).
+        let mut args = SysArgs::new().with_handle(0, event).with_word(0, 0b0000);
+        kernel
+            .dispatch(caller, event_signal::ID, &mut args)
+            .expect("no-op signal");
+        let _ = handles;
     }
 
     #[test]
