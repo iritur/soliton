@@ -8,6 +8,7 @@ description = "The user-space half of the kernel interface, shared by every comp
 
 [dependencies]
 sol-abi = { path = "../../kernel/abi" }
+sol-workspace-hack = { version = "0.0.0", path = "../../tools/workspace-hack" }
 
 [lints]
 workspace = true

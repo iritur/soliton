@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -378,6 +379,15 @@ def _run_t3_profile_boots(
     return True
 
 
+def _has_cargo_plugin(name: str) -> bool:
+    """`cargo <sub>` finds plugins in $CARGO_HOME/bin even when it is off PATH —
+    probe both so a binstall/cargo-installed gate tool is not reported missing."""
+    if shutil.which(name):
+        return True
+    cargo_home = os.environ.get("CARGO_HOME") or str(Path.home() / ".cargo")
+    return (Path(cargo_home) / "bin" / name).is_file()
+
+
 def run_tier(wt: Path, tier: int, base: str, crate_filter: str | None) -> tuple[bool, list[CheckResult], list[str]]:
     results: list[CheckResult] = []
     executed_ids: set[str] = set()
@@ -474,6 +484,27 @@ def run_tier(wt: Path, tier: int, base: str, crate_filter: str | None) -> tuple[
         t0 = time.monotonic()
         if not record("cargo check --workspace", _run_cargo(wt, ["check", "--workspace"]), t0):
             return False, results, []
+
+        # hakari feature-unification gate (ADR-024): the generated stub must match
+        # the graph, and every member dep line must be managed. Missing tool is a
+        # loud skip with instructions (owner rule 2026-12-04), never a silent pass.
+        if _has_cargo_plugin("cargo-hakari"):
+            t0 = time.monotonic()
+            ok = record("hakari verify", _run_cargo(wt, ["hakari", "verify"]), t0)
+            if ok:
+                ok = record("hakari dep lines", _run_cargo(wt, ["hakari", "manage-deps", "-n"]), t0)
+            if not ok:
+                return False, results, []
+        else:
+            results.append(
+                CheckResult(
+                    name="hakari verify",
+                    ok=True,
+                    elapsed_s=0.0,
+                    detail="SKIPPED: cargo-hakari missing — install: cargo install "
+                    "cargo-hakari@0.9.39 --locked (or python3 -I tools/scripts/setup.py --profile m0)",
+                )
+            )
 
         if tier >= 2 and shutil.which("cargo-deny") and (wt / "tools" / "deny.toml").is_file():
             t0 = time.monotonic()

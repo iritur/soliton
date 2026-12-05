@@ -10,6 +10,7 @@ description = "The shell: panel, dock, launcher, notifications, lock screen."
 sol-app = { path = "../app" }
 sol-compositor = { path = "../compositor" }
 sol-runtime = { path = "../../system/runtime" }
+sol-workspace-hack = { version = "0.0.0", path = "../../tools/workspace-hack" }
 
 [lints]
 workspace = true

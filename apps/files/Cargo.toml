@@ -8,6 +8,7 @@ description = "File manager."
 
 [dependencies]
 sol-app = { path = "../../ui/app" }
+sol-workspace-hack = { version = "0.0.0", path = "../../tools/workspace-hack" }
 
 [lints]
 workspace = true

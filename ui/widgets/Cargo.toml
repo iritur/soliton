@@ -10,6 +10,7 @@ description = "The retained widget engine and the standard widget set."
 sol-render = { path = "../render" }
 sol-text = { path = "../text" }
 sol-layout = { path = "../layout" }
+sol-workspace-hack = { version = "0.0.0", path = "../../tools/workspace-hack" }
 
 # Planned for M3: accesskit.
 

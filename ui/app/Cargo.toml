@@ -11,6 +11,7 @@ sol-widgets = { path = "../widgets" }
 sol-render = { path = "../render" }
 sol-text = { path = "../text" }
 sol-layout = { path = "../layout" }
+sol-workspace-hack = { version = "0.0.0", path = "../../tools/workspace-hack" }
 
 [target.'cfg(target_os = "soliton")'.dependencies]
 sol-runtime = { path = "../../system/runtime" }

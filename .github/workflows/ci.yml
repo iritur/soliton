@@ -26,6 +26,10 @@ jobs:
         run: >-
           rustup toolchain install 1.100.1 --profile minimal
           --component rustfmt --component clippy --component rust-src
+      - name: Install cargo-deny and cargo-hakari (T2 supply-chain + unification gates)
+        run: >-
+          cargo install --locked cargo-deny@0.22.3
+          && cargo install --locked cargo-hakari@0.9.39
       - name: Run T2 verification
         run: python3 -I tools/scripts/verify.py --tier 2 --base origin/main
 

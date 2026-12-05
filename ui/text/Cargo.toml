@@ -10,3 +10,6 @@ description = "Text: shaping and layout through Parley, font fallback, caches, i
 
 [lints]
 workspace = true
+
+[dependencies]
+sol-workspace-hack = { version = "0.0.0", path = "../../tools/workspace-hack" }

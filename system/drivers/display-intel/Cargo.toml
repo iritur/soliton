@@ -9,6 +9,7 @@ description = "Intel display controllers: mode setting, planes, vblank, colour p
 [dependencies]
 sol-runtime = { path = "../../runtime" }
 sol-component = { path = "../../component" }
+sol-workspace-hack = { version = "0.0.0", path = "../../../tools/workspace-hack" }
 
 [lints]
 workspace = true

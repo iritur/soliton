@@ -9,5 +9,8 @@ description = "The user-space heap: per-thread heaps of 64 KiB slabs carved from
 [lints]
 workspace = true
 
+[dependencies]
+sol-workspace-hack = { version = "0.0.0", path = "../../tools/workspace-hack" }
+
 # No dependency on Soliton: the heap runs on a Linux host for its benchmarks, and on Soliton
 # it asks the kernel for 2 MiB-aligned chunks through a thin trait.

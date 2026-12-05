@@ -12,6 +12,9 @@ use std::path::{Component, Path, PathBuf};
 
 const UNSAFE_ALLOWLIST: &[&str] = &["kernel/arch", "kernel/core", "kernel/mem"];
 
+/// hakari feature-unification stub (`.config/hakari.toml`): sanctioned build plumbing.
+const WORKSPACE_HACK: &str = "tools/workspace-hack";
+
 fn layer_rank(member: &str) -> Result<u8, String> {
     if member.starts_with("kernel/") {
         Ok(0)
@@ -118,6 +121,9 @@ fn extract_section_strs(toml: &str, section: &str, key: &str) -> Vec<String> {
 fn expected_package_prefix(member: &str) -> Result<&'static str, String> {
     if member.starts_with("system/drivers/") {
         Ok("soliton-driver-")
+    } else if member == WORKSPACE_HACK {
+        // lib-only stub under tools/: ADR-021 names libraries sol-* by kind.
+        Ok("sol-")
     } else if member.starts_with("system/services/")
         || member == "ui/shell"
         || member.starts_with("apps/")
@@ -215,6 +221,16 @@ pub fn check_crate_manifest(member: &str, cargo_toml: &str) -> Vec<String> {
         Ok(src_rank) => {
             for rel_dep in extract_path_deps(cargo_toml) {
                 let target = normalize_rel_path(member, &rel_dep);
+                // hakari build plumbing: any host member may name the stub; kernel
+                // members must stay excluded (the traversal-excludes contract).
+                if target == WORKSPACE_HACK {
+                    if src_rank == 0 {
+                        errs.push(format!(
+                            "{member} -> {target}: kernel excluded from hakari unification"
+                        ));
+                    }
+                    continue;
+                }
                 match layer_rank(&target) {
                     Err(e) => errs.push(format!("{member}: dependency `{target}` invalid: {e}")),
                     Ok(dst_rank) => {
@@ -413,7 +429,7 @@ pub fn check_repo(repo_root: &Path) -> Result<(), String> {
 
 fn check_negative_fixtures() -> Result<usize, String> {
     // Every policy lint MUST fail on its negative fixture (ADR-020).
-    let cases: [(&str, Vec<String>, Option<&str>); 12] = [
+    let cases: [(&str, Vec<String>, Option<&str>); 14] = [
         (
             "unsafe-allowlist",
             check_crate_manifest("ui/render", "[lints.rust]\nunsafe_code = \"allow\"\n"),
@@ -498,6 +514,22 @@ fn check_negative_fixtures() -> Result<usize, String> {
             ),
             None,
         ),
+        (
+            "hakari kernel edge",
+            check_crate_manifest(
+                "kernel/core",
+                "[lints]\nworkspace = true\n[dependencies]\nsol-workspace-hack = { version = \"0.0.0\", path = \"../../tools/workspace-hack\" }\n",
+            ),
+            Some("kernel excluded"),
+        ),
+        (
+            "OS to other tools crate",
+            check_crate_manifest(
+                "apps/terminal",
+                "[lints]\nworkspace = true\n[dependencies]\nsoliton-xtask = { path = \"../../tools/xtask\" }\n",
+            ),
+            Some("tools/"),
+        ),
     ];
     for (label, errs, needle) in &cases {
         let ok = match needle {
@@ -524,5 +556,36 @@ mod tests {
     #[test]
     fn negative_fixtures_all_fail() {
         check_negative_fixtures().expect("all negative fixtures must fail");
+    }
+
+    #[test]
+    fn hakari_stub_edge_is_the_sanctioned_tools_exception() {
+        let dep =
+            "sol-workspace-hack = { version = \"0.0.0\", path = \"../../tools/workspace-hack\" }\n";
+        let host = format!("[lints]\nworkspace = true\n[dependencies]\n{dep}");
+        assert!(
+            check_crate_manifest("apps/terminal", &host).is_empty(),
+            "any host member may name the hakari stub"
+        );
+        assert!(
+            !check_crate_manifest("kernel/core", &host).is_empty(),
+            "kernel members must stay excluded from hakari unification"
+        );
+        assert!(
+            check_crate_naming(
+                "tools/workspace-hack",
+                "[package]\nname = \"sol-workspace-hack\"\n"
+            )
+            .is_empty(),
+            "the lib-only stub keeps sol-* naming (ADR-021)"
+        );
+        assert!(
+            check_crate_manifest(
+                "tools/workspace-hack",
+                "[package]\nname = \"sol-workspace-hack\"\nversion.workspace = true\n[lints]\nworkspace = true\n"
+            )
+            .is_empty(),
+            "the stub's own manifest satisfies the manifest lints"
+        );
     }
 }
