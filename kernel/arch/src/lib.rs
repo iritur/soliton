@@ -19,16 +19,19 @@ use sol_core as _;
 #[cfg(test)]
 extern crate std;
 
+pub mod address_space;
 pub mod apic;
 pub mod cpuid;
 pub mod fb;
 pub mod font;
+pub mod frames;
 pub mod gdt;
 pub mod idt;
 pub mod limine;
 pub mod paging;
 pub mod percpu;
 pub mod serial;
+pub mod syscall_entry;
 pub mod tsc;
 
 use core::fmt;

@@ -19,6 +19,18 @@ pub const KERNEL_DATA_SELECTOR: u16 = 0x10;
 /// TSS descriptor selector (GDT entry 3; the 16-byte system descriptor also
 /// occupies entry 4 as its upper half).
 pub const KERNEL_TSS_SELECTOR: u16 = 0x18;
+/// User code segment selector *base* (GDT entry 5) — `sysret` loads CS with
+/// this | RPL 3. The register contract of `syscall`/`sysret` derives SS as
+/// kernel_code + 8 and user SS as this + 8, so the order kernel code, kernel
+/// data, …, user code, user data is load-bearing, not conventional.
+pub const USER_CODE_SELECTOR_BASE: u16 = 0x28;
+/// User data segment selector (GDT entry 6); `sysret` loads SS with
+/// `USER_CODE_SELECTOR_BASE + 8` | RPL 3.
+pub const USER_DATA_SELECTOR: u16 = 0x30;
+/// The user code selector as ring 3 sees it (base | RPL 3).
+pub const USER_CODE_SELECTOR: u16 = USER_CODE_SELECTOR_BASE | 0x3;
+/// The user data selector as ring 3 sees it (base + 8 | RPL 3).
+pub const USER_SS_SELECTOR: u16 = (USER_CODE_SELECTOR_BASE + 8) | 0x3;
 
 /// 16 KiB IST1 stack for the double-fault (#DF) handler.
 pub const DOUBLE_FAULT_IST_SIZE: usize = 16 * 1024;
@@ -39,6 +51,12 @@ impl SegmentDescriptor {
     pub const KERNEL_CODE: Self = Self(0x00_AF_9A_00_00_00_FF_FF);
     /// Kernel data segment: present, ring 0, data, read/write, big.
     pub const KERNEL_DATA: Self = Self(0x00_CF_92_00_00_00_FF_FF);
+    /// 64-bit user code segment: present, ring 3, code, exec/read, L=1
+    /// (same encoding as the kernel segment with DPL=3, access byte 0xEA).
+    pub const USER_CODE: Self = Self(0x00_AF_EA_00_00_00_FF_FF);
+    /// User data segment: present, ring 3, data, read/write, big
+    /// (access byte 0xF2: DPL=3, writable, D/B set for the flat model).
+    pub const USER_DATA: Self = Self(0x00_CF_F2_00_00_00_FF_FF);
 
     /// Builds a 64-bit TSS descriptor from a base address and byte length.
     ///
@@ -160,7 +178,10 @@ impl TaskStateSegment64 {
     }
 }
 
-/// The boot GDT layout: null | kernel code | kernel data | TSS (2 slots).
+/// The boot GDT layout: null | kernel code | kernel data | TSS (2 slots)
+/// | user code | user data. The syscall register contract pins the user
+/// slots' *positions* (see `syscall_entry::STAR_VALUE`), not just their
+/// encodings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(C, align(16))]
 pub struct KernelGdt {
@@ -174,6 +195,10 @@ pub struct KernelGdt {
     pub tss_lower: SegmentDescriptor,
     /// Entry 4 — TSS upper half (no selector; part of entry 3's 16 bytes).
     pub tss_upper: SystemDescriptorUpper,
+    /// Entry 5 — user code base (`USER_CODE_SELECTOR_BASE`).
+    pub user_code: SegmentDescriptor,
+    /// Entry 6 — user data (`USER_DATA_SELECTOR`).
+    pub user_data: SegmentDescriptor,
 }
 
 impl KernelGdt {
@@ -186,6 +211,8 @@ impl KernelGdt {
             kernel_data: SegmentDescriptor::KERNEL_DATA,
             tss_lower: SegmentDescriptor::tss64(tss_base, tss_len as u64),
             tss_upper: SystemDescriptorUpper::new(tss_base),
+            user_code: SegmentDescriptor::USER_CODE,
+            user_data: SegmentDescriptor::USER_DATA,
         }
     }
 
@@ -380,6 +407,12 @@ mod tests {
             KERNEL_TSS_SELECTOR, 0x18,
             "entry 3; entry 4 is its upper half"
         );
+        assert_eq!(USER_CODE_SELECTOR_BASE, 0x28, "entry 5");
+        assert_eq!(USER_DATA_SELECTOR, 0x30, "entry 6");
+        // The sysret register contract: CS = base | RPL 3, SS = base + 8
+        // | RPL 3 — which is why the user slots sit back to back.
+        assert_eq!(USER_CODE_SELECTOR, 0x2b);
+        assert_eq!(USER_SS_SELECTOR, 0x33);
     }
 
     #[test]
@@ -398,6 +431,24 @@ mod tests {
         assert_eq!(data.type_field(), 0x2);
         assert_eq!(data.bits() >> 40 & 0xff, 0x92, "access byte");
         assert_eq!(data.bits() >> 48 & 0xff, 0xCF, "G=1 D/B=1 + limit[16..20]");
+    }
+
+    #[test]
+    fn user_code_and_data_are_dpl3_counterparts_of_the_kernel_segments() {
+        // User code: the kernel code encoding with DPL=3 (access 0xEA).
+        let code = SegmentDescriptor::USER_CODE;
+        assert!(code.is_present());
+        assert_eq!(code.dpl(), 3);
+        assert_eq!(code.type_field(), 0xA);
+        assert_eq!(code.bits() >> 40 & 0xff, 0xEA, "access byte");
+        assert_eq!(code.bits() >> 48 & 0xff, 0xAF, "G=1 L=1, same as kernel");
+        // User data: kernel data with DPL=3 (access 0xF2).
+        let data = SegmentDescriptor::USER_DATA;
+        assert!(data.is_present());
+        assert_eq!(data.dpl(), 3);
+        assert_eq!(data.type_field(), 0x2);
+        assert_eq!(data.bits() >> 40 & 0xff, 0xF2, "access byte");
+        assert_eq!(data.bits() >> 48 & 0xff, 0xCF, "G=1 D/B=1, same as kernel");
     }
 
     #[test]
@@ -452,9 +503,10 @@ mod tests {
     }
 
     #[test]
-    fn gdt_layout_holds_five_entries_with_tss_spanning_two() {
-        // 4x8 descriptor bytes + 8 upper half, padded to the 16-byte alignment.
-        assert_eq!(size_of::<KernelGdt>(), 48);
+    fn gdt_layout_holds_seven_entries_with_tss_spanning_two() {
+        // 6x8 descriptor bytes + 8 TSS upper half = 56, padded to the
+        // 16-byte alignment.
+        assert_eq!(size_of::<KernelGdt>(), 64);
         assert_eq!(align_of::<KernelGdt>(), 16);
         let tss_addr = 0x1234_5600_u64;
         let gdt = KernelGdt::new(tss_addr, 95);
@@ -463,6 +515,8 @@ mod tests {
         assert_eq!(gdt.kernel_data, SegmentDescriptor::KERNEL_DATA);
         assert_eq!(gdt.tss_lower.type_field(), 0x9);
         assert_eq!(gdt.tss_upper.bits(), (tss_addr >> 32) & 0x00ff_ffff);
+        assert_eq!(gdt.user_code, SegmentDescriptor::USER_CODE);
+        assert_eq!(gdt.user_data, SegmentDescriptor::USER_DATA);
     }
 
     #[test]

@@ -59,6 +59,33 @@ impl GsBaseOps for NativeGsBase {
     }
 }
 
+/// Arms the `swapgs` pair for ring 3: writes `value` to
+/// `IA32_KERNEL_GS_BASE`, the MSR `swapgs` exchanges with `IA32_GS_BASE`.
+///
+/// Before any guest enters, both GS MSRs must name the same kernel per-CPU
+/// area: the kernel runs with `IA32_GS_BASE`, and the first `swapgs` at
+/// syscall entry swaps the two — if `IA32_KERNEL_GS_BASE` still held 0, the
+/// guest-side GS base would silently become the kernel area (a total
+/// boundary failure).
+///
+/// # Safety
+///
+/// Ring 0 boot context; exactly once per CPU, before the syscall interface
+/// is enabled.
+pub unsafe fn write_kernel_gs_base(value: u64) {
+    // SAFETY: `wrmsr` to IA32_KERNEL_GS_BASE is ring-0-only, no memory
+    // operands.
+    unsafe {
+        core::arch::asm!(
+            "wrmsr",
+            in("ecx") IA32_KERNEL_GS_BASE,
+            in("eax") value as u32,
+            in("edx") (value >> 32) as u32,
+            options(nostack),
+        );
+    }
+}
+
 /// Registration failures with distinct meanings for boot diagnostics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PerCpuError {
