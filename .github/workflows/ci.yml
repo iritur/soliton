@@ -85,16 +85,14 @@ jobs:
           dst = pathlib.Path('/usr/local/share/limine/BOOTX64.EFI');
           dst.parent.mkdir(parents=True, exist_ok=True);
           dst.write_bytes(data)"
-      # TEMP diagnostic (2026-12-05): run.py --selftest wedges only on runners
-      # (locally green incl. masked /dev/kvm). Stack dumps every 30 s pinpoint
-      # the line; remove this step once the wedge is fixed.
-      - name: (diag) run.py --selftest with stack breadcrumbs
+      # TEMP diagnostic (2026-12-05): run.py --selftest spins in a menu dialog on
+      # runners only (14 keys consumed, same as local — distribution differs).
+      # Round 2: per-dialog key counters name the dialog that eats differently.
+      # Remove this step and tools/scripts/diag_trace_selftest.py once fixed.
+      - name: (diag) run.py --selftest with per-dialog key counters
         continue-on-error: true
         timeout-minutes: 6
-        run: >-
-          python3 -I -c "import faulthandler; faulthandler.dump_traceback_later(30, repeat=True);
-          import runpy, sys; sys.argv = ['run.py', '--selftest'];
-          runpy.run_path('tools/scripts/run.py', run_name='__main__')"
+        run: python3 -I tools/scripts/diag_trace_selftest.py
       - name: Run T3 verification on merged tree
         run: python3 -I tools/scripts/verify.py --tier 3 --base HEAD~1
 
