@@ -25,6 +25,10 @@ pub enum BaselineProfile {
     LinuxDefault,
     LinuxFeatureMatched,
     Soliton,
+    Count,
+    Boot,
+    Footprint,
+    Render,
 }
 
 impl BaselineProfile {
@@ -33,6 +37,10 @@ impl BaselineProfile {
             Self::LinuxDefault => "linux-default",
             Self::LinuxFeatureMatched => "linux-feature-matched",
             Self::Soliton => "soliton",
+            Self::Count => "count",
+            Self::Boot => "boot",
+            Self::Footprint => "footprint",
+            Self::Render => "render",
         }
     }
 
@@ -41,8 +49,14 @@ impl BaselineProfile {
             "linux-default" => Ok(Self::LinuxDefault),
             "linux-feature-matched" => Ok(Self::LinuxFeatureMatched),
             "soliton" => Ok(Self::Soliton),
+            // tools/scripts/bench.py --suite profiles: deterministic counts, boot times,
+            // kernel ELF footprints and render_bench frame times.
+            "count" => Ok(Self::Count),
+            "boot" => Ok(Self::Boot),
+            "footprint" => Ok(Self::Footprint),
+            "render" => Ok(Self::Render),
             other => Err(format!(
-                "unknown baseline profile `{other}` (expected linux-default|linux-feature-matched|soliton)"
+                "unknown baseline profile `{other}` (expected linux-default|linux-feature-matched|soliton|count|boot|footprint|render)"
             )),
         }
     }

@@ -37,11 +37,37 @@ import sys
 import tempfile
 import time
 import tomllib
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Generator, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from tui import (
+    A_DIM,
+    A_ERR,
+    A_KEY,
+    A_NORMAL,
+    A_OK,
+    A_WARN,
+    App,
+    Choice,
+    Field,
+    Preset,
+    Step,
+    StepResult,
+    c,
+    confirm,
+    form,
+    multiselect,
+    render_table,
+    run_steps_live,
+    table,
+)
+from tui.cli import add_common_flags, dump_json, py_argv, rel
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 DEFAULT_OUT_DIR = REPO_ROOT / "tools" / "bench" / "baselines"
@@ -49,7 +75,9 @@ BENCH_BIN_REL = Path("target") / "release" / "soliton-bench"
 SCRATCH_DIR_REL = Path("target") / "bench-tmp"
 DEFAULT_MICRO_SAMPLES = 64
 CLAIM_SCHEMA_VERSION = 1
-VALID_PROFILES = frozenset({"linux-default", "linux-feature-matched", "soliton"})
+VALID_PROFILES = frozenset(
+    {"linux-default", "linux-feature-matched", "soliton", "count", "boot", "footprint", "render"}
+)
 VALID_METRIC_KINDS = frozenset({"wall_time", "count"})
 VALID_DIRECTIONS = frozenset({"lower", "higher"})
 VALID_STATUSES = frozenset({"ok", "not_run"})
@@ -228,11 +256,7 @@ def zero_distribution(unit: str) -> Distribution:
 
 def _toml_quote(text: str) -> str:
     escaped = (
-        text.replace("\\", "\\\\")
-        .replace('"', '\\"')
-        .replace("\n", "\\n")
-        .replace("\r", "\\r")
-        .replace("\t", "\\t")
+        text.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
     )
     return f'"{escaped}"'
 
@@ -312,13 +336,9 @@ def suite_to_toml(suite: ClaimSuite) -> str:
 def validate_suite(suite: ClaimSuite) -> None:
     """Validate claim suite schema, closed enums, finite floats, and unique claim IDs."""
     if suite.schema_version != CLAIM_SCHEMA_VERSION:
-        raise ValueError(
-            f"unsupported schema_version {suite.schema_version} (expected {CLAIM_SCHEMA_VERSION})"
-        )
+        raise ValueError(f"unsupported schema_version {suite.schema_version} (expected {CLAIM_SCHEMA_VERSION})")
     if suite.profile not in VALID_PROFILES:
-        raise ValueError(
-            f"unknown baseline profile `{suite.profile}` (expected {'|'.join(sorted(VALID_PROFILES))})"
-        )
+        raise ValueError(f"unknown baseline profile `{suite.profile}` (expected {'|'.join(sorted(VALID_PROFILES))})")
     if not suite.machine.cpu_model.strip() or suite.machine.logical_cores < 1:
         raise ValueError("machine identity must include non-empty cpu_model and logical_cores >= 1")
     if not suite.reproduce.strip():
@@ -343,8 +363,7 @@ def validate_suite(suite: ClaimSuite) -> None:
             )
         if claim.status not in VALID_STATUSES:
             raise ValueError(
-                f"unknown status `{claim.status}` for `{claim.id}` "
-                f"(expected {'|'.join(sorted(VALID_STATUSES))})"
+                f"unknown status `{claim.status}` for `{claim.id}` (expected {'|'.join(sorted(VALID_STATUSES))})"
             )
         if not claim.reproduce.strip():
             raise ValueError(f"claim `{claim.id}` missing reproduce command (ADR-019)")
@@ -362,9 +381,7 @@ def validate_suite(suite: ClaimSuite) -> None:
             if not math.isfinite(val):
                 raise ValueError(f"claim `{claim.id}` has non-finite `{field_name}`={val!r}")
         if claim.status == "ok" and dist.samples == 0:
-            raise ValueError(
-                f"claim `{claim.id}` marked ok but has samples = 0 (ADR-019 requires distribution)"
-            )
+            raise ValueError(f"claim `{claim.id}` marked ok but has samples = 0 (ADR-019 requires distribution)")
         if claim.status == "not_run" and not claim.reason.strip():
             raise ValueError(f"claim `{claim.id}` marked not_run without an explicit reason")
 
@@ -504,9 +521,7 @@ def compare_suites(base: ClaimSuite, cand: ClaimSuite) -> list[CompareRow]:
                 f"metric_kind mismatch for `{b.id}`: baseline={b.metric_kind} vs candidate={c.metric_kind}"
             )
         if b.direction != c.direction:
-            raise ValueError(
-                f"direction mismatch for `{b.id}`: baseline={b.direction} vs candidate={c.direction}"
-            )
+            raise ValueError(f"direction mismatch for `{b.id}`: baseline={b.direction} vs candidate={c.direction}")
         # ADR-019 (fail-closed): only deterministic `count` claims may compare across
         # different machines; any other kind (`wall_time`) requires identical machine identity.
         if b.metric_kind != "count" and base.machine != cand.machine:
@@ -567,17 +582,17 @@ def render_baseline_table(suite: ClaimSuite) -> str:
         "-" * 124,
     ]
     rows: list[str] = []
-    for c in suite.claims:
-        d = c.distribution
-        if c.status == "ok":
+    for claim in suite.claims:
+        d = claim.distribution
+        if claim.status == "ok":
             rows.append(
-                f"{c.id:<26} {c.budget_ref:<18} {d.samples:>5} {d.min:>10.2f} {d.p50:>10.2f} "
+                f"{claim.id:<26} {claim.budget_ref:<18} {d.samples:>5} {d.min:>10.2f} {d.p50:>10.2f} "
                 f"{d.p95:>10.2f} {d.p99:>10.2f} {d.max:>10.2f} {d.unit:<12} ok"
             )
         else:
             rows.append(
-                f"{c.id:<26} {c.budget_ref:<18} {0:>5} {'-':>10} {'-':>10} "
-                f"{'-':>10} {'-':>10} {'-':>10} {d.unit:<12} not_run ({c.reason})"
+                f"{claim.id:<26} {claim.budget_ref:<18} {0:>5} {'-':>10} {'-':>10} "
+                f"{'-':>10} {'-':>10} {'-':>10} {d.unit:<12} not_run ({claim.reason})"
             )
     return "\n".join(header + rows)
 
@@ -733,7 +748,7 @@ def _ensure_release_bench_bin() -> Path:
 
 
 @contextlib.contextmanager
-def _pinned_affinity(enable_pin: bool) -> Iterator[str]:
+def _pinned_affinity(enable_pin: bool) -> Generator[str]:
     """Pin current process (and inherited child probes) to deterministic CPUs for feature-matched runs."""
     if not enable_pin or not hasattr(os, "sched_getaffinity"):
         yield "unpinned"
@@ -1010,9 +1025,7 @@ def _probe_iperf3_loopback(profile: str) -> ClaimEntry:
         f"{'feature-matched' if feature_matched else 'default'}"
     )
     workload = (
-        "Loopback TCP throughput (single-flow, TCP_NODELAY)"
-        if feature_matched
-        else "Loopback TCP throughput (default)"
+        "Loopback TCP throughput (single-flow, TCP_NODELAY)" if feature_matched else "Loopback TCP throughput (default)"
     )
 
     if not iperf_bin:
@@ -1214,9 +1227,7 @@ def capture_linux_baseline(
         with _pinned_affinity(enable_pin=(config == "feature-matched")):
             # Pass repo-relative scratch dir so emitted claim `reproduce` commands
             # stay portable across machines/worktrees while using the workspace disk.
-            machine, tuning, micro_claims = _run_soliton_micro(
-                bench_bin, config, samples, SCRATCH_DIR_REL
-            )
+            machine, tuning, micro_claims = _run_soliton_micro(bench_bin, config, samples, SCRATCH_DIR_REL)
             if config == "feature-matched":
                 tuning = TuningMetadata(
                     cpu_affinity=tuning.cpu_affinity,
@@ -1276,11 +1287,67 @@ def capture_linux_baseline(
 # ---------- Deterministic Count Gate (`--count-gate`) ----------
 
 
-def run_count_gate() -> int:
-    """Run deterministic instruction & allocation count gates cleanly on host (ADR-019, ADR-024)."""
-    bench_bin = _ensure_release_bench_bin()
+# ---------- Developer suites, results DB and regression report ----------
 
-    # 1. Pure-Rust deterministic operation & byte count assertions.
+SUITE_NAMES = ("micro", "count", "boot", "footprint", "render")
+RESULTS_DIR_REL = "build/bench/results"
+BOOT_PROFILES = ("minimal", "desktop", "debug")
+
+FOOTPRINT_LINE = re.compile(r"size \S*: PT_LOAD=(\d+) file=(\d+) B mem=(\d+) B(?: / (\d+) B \(([\d.]+)%\))?")
+RENDER_LINE = re.compile(
+    r"^\s*[-|]?\s*([A-Za-z][\w ./():-]{0,60}?)\s*[|:]\s*(\d+(?:\.\d+)?)\s*(ms|us|µs|ns)\s*(?:[|]|$)", re.MULTILINE
+)
+
+
+@dataclass
+class CountMeasure:
+    det: dict[str, int]
+    ir_count: int
+    dhat: DhatAllocSummary
+    failures: list[str]
+
+
+def current_machine(bench_bin: Path) -> tuple[MachineIdentity, TuningMetadata]:
+    """This host's identity from the Rust collector (the same block run-micro embeds)."""
+    proc = subprocess.run(
+        [str(bench_bin), "machine", "--json"],
+        cwd=REPO_ROOT,
+        shell=False,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"soliton-bench machine failed: {proc.stderr}")
+    data = json.loads(proc.stdout)
+    m, t = data["machine"], data["tuning"]
+    machine = MachineIdentity(
+        hostname=str(m["hostname"]),
+        cpu_model=str(m["cpu_model"]),
+        logical_cores=int(m["logical_cores"]),
+        physical_cores=int(m["physical_cores"]),
+        ram_mib=int(m["ram_mib"]),
+        kernel=str(m["kernel"]),
+        os=str(m["os"]),
+        arch=str(m["arch"]),
+    )
+    tuning = TuningMetadata(
+        cpu_affinity=str(t["cpu_affinity"]),
+        process_priority=str(t["process_priority"]),
+        io_mode=str(t["io_mode"]),
+        net_mode=str(t["net_mode"]),
+        perf_event_paranoid=str(t["perf_event_paranoid"]),
+        cpu_governor=str(t["cpu_governor"]),
+        mitigations=str(t["mitigations"]),
+        transparent_hugepage=str(t["transparent_hugepage"]),
+    )
+    return machine, tuning
+
+
+def measure_counts(bench_bin: Path | None = None) -> CountMeasure:
+    """The deterministic count measurements (no gate verdicts): det-workload + callgrind + DHAT."""
+    bench_bin = bench_bin or _ensure_release_bench_bin()
     det_proc = subprocess.run(
         [str(bench_bin), "det-workload", "--iters", str(DET_WORKLOAD_ITERS), "--json"],
         cwd=REPO_ROOT,
@@ -1291,28 +1358,14 @@ def run_count_gate() -> int:
         timeout=30,
     )
     if det_proc.returncode != 0:
-        print(f"FAIL: soliton-bench det-workload failed: {det_proc.stderr}", file=sys.stderr)
-        return 1
+        raise RuntimeError(f"soliton-bench det-workload failed: {det_proc.stderr}")
     det = json.loads(det_proc.stdout)
 
-    failures: list[str] = []
-    if int(det["ring_transfers"]) != DET_EXPECTED_RING_TRANSFERS:
-        failures.append(
-            f"ring_transfers={det['ring_transfers']} != expected {DET_EXPECTED_RING_TRANSFERS}"
-        )
-    if int(det["ops_completed"]) != DET_EXPECTED_OPS:
-        failures.append(f"ops_completed={det['ops_completed']} != expected {DET_EXPECTED_OPS}")
-    if int(det["bytes_processed"]) < DET_MIN_BYTES_PROCESSED:
-        failures.append(
-            f"bytes_processed={det['bytes_processed']} < minimum {DET_MIN_BYTES_PROCESSED}"
-        )
-
-    # 2. Deterministic instruction-count (callgrind) & real heap-allocation (DHAT) gates.
     valgrind_bin = shutil.which("valgrind")
     if not valgrind_bin:
-        print("FAIL: `valgrind` not found on PATH; required for --count-gate", file=sys.stderr)
-        return 1
-
+        raise RuntimeError(
+            "`valgrind` not found on PATH — install it (sudo pacman -S valgrind) or run setup.py --profile m0"
+        )
     with tempfile.TemporaryDirectory(prefix="soliton-valgrind-") as td:
         cg_out = Path(td) / "callgrind.out"
         cg_proc = subprocess.run(
@@ -1333,11 +1386,7 @@ def run_count_gate() -> int:
             timeout=120,
         )
         if cg_proc.returncode != 0 or not cg_out.is_file():
-            print(
-                f"FAIL: valgrind callgrind exited {cg_proc.returncode}:\n{cg_proc.stderr}",
-                file=sys.stderr,
-            )
-            return 1
+            raise RuntimeError(f"valgrind callgrind exited {cg_proc.returncode}: {cg_proc.stderr}")
         ir_count = parse_callgrind_ir(cg_out.read_text(encoding="utf-8"))
 
         dhat_out = Path(td) / "dhat.json"
@@ -1359,62 +1408,1029 @@ def run_count_gate() -> int:
             timeout=120,
         )
         if dhat_proc.returncode != 0 or not dhat_out.is_file():
-            print(
-                f"FAIL: valgrind dhat exited {dhat_proc.returncode}:\n{dhat_proc.stderr}",
-                file=sys.stderr,
-            )
-            return 1
+            raise RuntimeError(f"valgrind dhat exited {dhat_proc.returncode}: {dhat_proc.stderr}")
         dhat = parse_dhat_allocations(json.loads(dhat_out.read_text(encoding="utf-8")))
 
+    failures: list[str] = []
+    if int(det["ring_transfers"]) != DET_EXPECTED_RING_TRANSFERS:
+        failures.append(f"ring_transfers={det['ring_transfers']} != expected {DET_EXPECTED_RING_TRANSFERS}")
+    if int(det["ops_completed"]) != DET_EXPECTED_OPS:
+        failures.append(f"ops_completed={det['ops_completed']} != expected {DET_EXPECTED_OPS}")
+    if int(det["bytes_processed"]) < DET_MIN_BYTES_PROCESSED:
+        failures.append(f"bytes_processed={det['bytes_processed']} < minimum {DET_MIN_BYTES_PROCESSED}")
     if ir_count > DET_MAX_CALLGRIND_IR:
         failures.append(f"callgrind Ir={ir_count:,} > ceiling {DET_MAX_CALLGRIND_IR:,}")
     if dhat.ring_hot_loop_blocks > DET_MAX_RING_HOT_LOOP_ALLOC_BLOCKS:
         failures.append(
-            f"dhat ring_hot_loop_blocks={dhat.ring_hot_loop_blocks} "
-            f"({dhat.ring_hot_loop_bytes} B) > ceiling {DET_MAX_RING_HOT_LOOP_ALLOC_BLOCKS}"
+            f"dhat ring_hot_loop_blocks={dhat.ring_hot_loop_blocks} ({dhat.ring_hot_loop_bytes} B) > ceiling {DET_MAX_RING_HOT_LOOP_ALLOC_BLOCKS}"
         )
     if dhat.workload_blocks > DET_MAX_WORKLOAD_ALLOC_BLOCKS:
-        failures.append(
-            f"dhat workload_blocks={dhat.workload_blocks} > ceiling {DET_MAX_WORKLOAD_ALLOC_BLOCKS}"
-        )
+        failures.append(f"dhat workload_blocks={dhat.workload_blocks} > ceiling {DET_MAX_WORKLOAD_ALLOC_BLOCKS}")
     if dhat.workload_bytes > DET_MAX_WORKLOAD_ALLOC_BYTES:
-        failures.append(
-            f"dhat workload_bytes={dhat.workload_bytes:,} > ceiling {DET_MAX_WORKLOAD_ALLOC_BYTES:,}"
-        )
+        failures.append(f"dhat workload_bytes={dhat.workload_bytes:,} > ceiling {DET_MAX_WORKLOAD_ALLOC_BYTES:,}")
     if dhat.total_blocks > DET_MAX_TOTAL_ALLOC_BLOCKS:
-        failures.append(
-            f"dhat total_blocks={dhat.total_blocks} > ceiling {DET_MAX_TOTAL_ALLOC_BLOCKS}"
-        )
+        failures.append(f"dhat total_blocks={dhat.total_blocks} > ceiling {DET_MAX_TOTAL_ALLOC_BLOCKS}")
+    return CountMeasure(det=det, ir_count=ir_count, dhat=dhat, failures=failures)
 
+
+def run_count_gate() -> int:
+    """Run deterministic instruction & allocation count gates cleanly on host (ADR-019, ADR-024)."""
+    try:
+        measure = measure_counts()
+    except RuntimeError as exc:
+        print(f"FAIL: {exc}", file=sys.stderr)
+        return 1
+    det, ir_count, dhat = measure.det, measure.ir_count, measure.dhat
     print("Soliton Deterministic Count Gate (ADR-019 / ADR-024)")
     print(f"  callgrind_ir               : {ir_count:>12,} instructions  (ceiling <= {DET_MAX_CALLGRIND_IR:,})")
     print(
-        f"  dhat_ring_hot_loop_allocs  : {dhat.ring_hot_loop_blocks:>12} blocks        "
-        f"(ceiling <= {DET_MAX_RING_HOT_LOOP_ALLOC_BLOCKS})"
+        f"  dhat_ring_hot_loop_allocs  : {dhat.ring_hot_loop_blocks:>12} blocks        (ceiling <= {DET_MAX_RING_HOT_LOOP_ALLOC_BLOCKS})"
     )
     print(
-        f"  dhat_workload_alloc_blocks : {dhat.workload_blocks:>12} blocks        "
-        f"(ceiling <= {DET_MAX_WORKLOAD_ALLOC_BLOCKS})"
+        f"  dhat_workload_alloc_blocks : {dhat.workload_blocks:>12} blocks        (ceiling <= {DET_MAX_WORKLOAD_ALLOC_BLOCKS})"
     )
     print(
-        f"  dhat_workload_alloc_bytes  : {dhat.workload_bytes:>12,} bytes         "
-        f"(ceiling <= {DET_MAX_WORKLOAD_ALLOC_BYTES:,})"
+        f"  dhat_workload_alloc_bytes  : {dhat.workload_bytes:>12,} bytes         (ceiling <= {DET_MAX_WORKLOAD_ALLOC_BYTES:,})"
     )
     print(
-        f"  dhat_total_alloc_blocks    : {dhat.total_blocks:>12} blocks        "
-        f"(ceiling <= {DET_MAX_TOTAL_ALLOC_BLOCKS})"
+        f"  dhat_total_alloc_blocks    : {dhat.total_blocks:>12} blocks        (ceiling <= {DET_MAX_TOTAL_ALLOC_BLOCKS})"
     )
-    print(f"  ring_transfers             : {det['ring_transfers']:>12} transfers     (exact   == {DET_EXPECTED_RING_TRANSFERS})")
+    print(
+        f"  ring_transfers             : {det['ring_transfers']:>12} transfers     (exact   == {DET_EXPECTED_RING_TRANSFERS})"
+    )
     print(f"  ops_completed              : {det['ops_completed']:>12} ops           (exact   == {DET_EXPECTED_OPS})")
-    print(f"  bytes_processed            : {det['bytes_processed']:>12} bytes         (floor   >= {DET_MIN_BYTES_PROCESSED})")
+    print(
+        f"  bytes_processed            : {det['bytes_processed']:>12} bytes         (floor   >= {DET_MIN_BYTES_PROCESSED})"
+    )
     print(f"  checksum                   : 0x{int(det['checksum']):016x}")
-
-    if failures:
-        for msg in failures:
+    if measure.failures:
+        for msg in measure.failures:
             print(f"COUNT GATE FAILED: {msg}", file=sys.stderr)
         return 1
     print("Count gate: PASS")
     return 0
+
+
+def _count_claim(
+    claim_id: str,
+    workload: str,
+    value: float,
+    unit: str,
+    direction: str,
+    machine: MachineIdentity,
+    tuning: TuningMetadata,
+) -> ClaimEntry:
+    return ClaimEntry(
+        id=claim_id,
+        workload=workload,
+        budget_ref="det-workload count ceilings (ADR-019)",
+        metric_kind="count",
+        direction=direction,
+        status="ok",
+        reason="",
+        distribution=compute_distribution([float(value)], unit),
+        reproduce="python3 -I tools/scripts/bench.py --suite count",
+    )
+
+
+def count_suite(measure: CountMeasure) -> ClaimSuite:
+    """The count measurements as one claims suite (gates anywhere, ADR-019)."""
+    machine, tuning = current_machine(_ensure_release_bench_bin())
+    d = measure.dhat
+    return ClaimSuite(
+        schema_version=CLAIM_SCHEMA_VERSION,
+        captured_utc=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        git_commit=_git_short_head(),
+        profile="count",
+        machine=machine,
+        tuning=tuning,
+        reproduce="python3 -I tools/scripts/bench.py --suite count",
+        claims=[
+            _count_claim(
+                "count/callgrind_ir",
+                "det-workload instruction count",
+                measure.ir_count,
+                "instructions",
+                "lower",
+                machine,
+                tuning,
+            ),
+            _count_claim(
+                "count/dhat_ring_hot_loop_blocks",
+                "det-workload ring hot-loop heap blocks",
+                d.ring_hot_loop_blocks,
+                "blocks",
+                "lower",
+                machine,
+                tuning,
+            ),
+            _count_claim(
+                "count/dhat_workload_blocks",
+                "det-workload heap blocks",
+                d.workload_blocks,
+                "blocks",
+                "lower",
+                machine,
+                tuning,
+            ),
+            _count_claim(
+                "count/dhat_workload_bytes",
+                "det-workload heap bytes",
+                d.workload_bytes,
+                "bytes",
+                "lower",
+                machine,
+                tuning,
+            ),
+            _count_claim(
+                "count/dhat_total_blocks",
+                "det-workload total heap blocks",
+                d.total_blocks,
+                "blocks",
+                "lower",
+                machine,
+                tuning,
+            ),
+            _count_claim(
+                "count/bytes_processed",
+                "det-workload bytes processed",
+                measure.det["bytes_processed"],
+                "bytes",
+                "higher",
+                machine,
+                tuning,
+            ),
+        ],
+    )
+
+
+def parse_boot_docs(profiles: Sequence[str], docs: Sequence[dict[str, Any]]) -> list[ClaimEntry]:
+    """run.py --smoke --json documents → per-profile total and per-marker wall_time claims."""
+    by_profile: dict[str, list[dict[str, Any]]] = {}
+    for doc in docs:
+        by_profile.setdefault(str(doc.get("profile", "minimal")), []).append(doc)
+    claims: list[ClaimEntry] = []
+    repro = "python3 -I tools/scripts/bench.py --suite boot"
+    for profile in profiles:
+        runs = by_profile.get(profile, [])
+        ok_runs = [d for d in runs if d.get("ok")]
+        total = [float(d["elapsed_s"]) * 1000.0 for d in ok_runs]
+        if total:
+            claims.append(
+                ClaimEntry(
+                    id=f"boot/{profile}/total",
+                    workload=f"QEMU/KVM boot to last marker, profile {profile}",
+                    budget_ref="boot time budget (informational; gates on the named machine only)",
+                    metric_kind="wall_time",
+                    direction="lower",
+                    status="ok",
+                    reason="",
+                    distribution=compute_distribution(total, "ms"),
+                    reproduce=repro,
+                )
+            )
+        marker_times: dict[str, list[float]] = {}
+        for doc in ok_runs:
+            for marker in doc.get("markers", []):
+                at = marker.get("at_s")
+                if at is not None:
+                    marker_times.setdefault(str(marker["marker"]), []).append(float(at) * 1000.0)
+        for marker, times in sorted(marker_times.items()):
+            slug = re.sub(r"[^a-z0-9]+", "-", marker.lower()).strip("-")[:48]
+            claims.append(
+                ClaimEntry(
+                    id=f"boot/{profile}/{slug}",
+                    workload=f"marker {marker!r} on profile {profile}",
+                    budget_ref="boot marker budget (informational)",
+                    metric_kind="wall_time",
+                    direction="lower",
+                    status="ok",
+                    reason="",
+                    distribution=compute_distribution(times, "ms"),
+                    reproduce=repro,
+                )
+            )
+        # failed runs get their own count claim: the schema forbids duplicate ids, and a
+        # growing failure count is itself a regression worth gating on
+        missing = len(runs) - len(ok_runs)
+        if missing:
+            claims.append(
+                ClaimEntry(
+                    id=f"boot/{profile}/runs_failed",
+                    workload=f"failed boot runs, profile {profile}",
+                    budget_ref="boot checks must pass",
+                    metric_kind="count",
+                    direction="lower",
+                    status="ok",
+                    reason="",
+                    distribution=compute_distribution([float(missing)], "runs"),
+                    reproduce=repro,
+                )
+            )
+        if not runs:
+            claims.append(
+                ClaimEntry(
+                    id=f"boot/{profile}/total",
+                    workload=f"QEMU/KVM boot to last marker, profile {profile}",
+                    budget_ref="boot time budget (informational)",
+                    metric_kind="wall_time",
+                    direction="lower",
+                    status="not_run",
+                    reason="no boot runs were executed",
+                    distribution=zero_distribution("ms"),
+                    reproduce=repro,
+                )
+            )
+    return claims
+
+
+def footprint_claims(
+    profiles: Sequence[str] = BOOT_PROFILES, *, size_runner: Callable[[Path], tuple[int, str]] | None = None
+) -> list[ClaimEntry]:
+    """`cargo xtask size` on every kernel ELF present under build/kernel → count claims (bytes)."""
+    claims: list[ClaimEntry] = []
+    for profile in profiles:
+        elfs = sorted((REPO_ROOT / "build" / "kernel").glob(f"soliton-{profile}*.elf"))
+        if not elfs:
+            claims.append(
+                ClaimEntry(
+                    id=f"footprint/{profile}/mem",
+                    workload=f"kernel ELF memory footprint, profile {profile}",
+                    budget_ref="minimal kernel ≤ 2 MiB PT_LOAD (R-EFF-5)",
+                    metric_kind="count",
+                    direction="lower",
+                    status="not_run",
+                    reason=f"no kernel ELF under build/kernel for profile {profile} — build one with build.py",
+                    distribution=zero_distribution("bytes"),
+                    reproduce="python3 -I tools/scripts/build.py --preset kernel",
+                )
+            )
+            continue
+        elf = elfs[0]
+        if size_runner is not None:
+            code, text = size_runner(elf)
+        else:
+            proc = subprocess.run(
+                ["cargo", "xtask", "size", str(elf)],
+                cwd=REPO_ROOT,
+                shell=False,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=120,
+            )
+            code, text = proc.returncode, proc.stdout
+        match = FOOTPRINT_LINE.search(text)
+        if code != 0 or match is None:
+            claims.append(
+                ClaimEntry(
+                    id=f"footprint/{profile}/mem",
+                    workload=f"kernel ELF memory footprint, profile {profile}",
+                    budget_ref="minimal kernel ≤ 2 MiB PT_LOAD (R-EFF-5)",
+                    metric_kind="count",
+                    direction="lower",
+                    status="not_run",
+                    reason=f"cargo xtask size could not parse {elf.name}: {text.strip()[-160:]}",
+                    distribution=zero_distribution("bytes"),
+                    reproduce="python3 -I tools/scripts/build.py --preset kernel",
+                )
+            )
+            continue
+        _pt, file_bytes, mem_bytes = int(match.group(1)), int(match.group(2)), int(match.group(3))
+        repro = f"cargo xtask size {rel(Path(elf))}"
+        for kind, value in (("mem", mem_bytes), ("file", file_bytes)):
+            claims.append(
+                ClaimEntry(
+                    id=f"footprint/{profile}/{kind}",
+                    workload=f"kernel ELF {kind} footprint, profile {profile}",
+                    budget_ref="minimal kernel ≤ 2 MiB PT_LOAD (R-EFF-5)",
+                    metric_kind="count",
+                    direction="lower",
+                    status="ok",
+                    reason="",
+                    distribution=compute_distribution([float(value)], "bytes"),
+                    reproduce=repro,
+                )
+            )
+    return claims
+
+
+def render_claims(samples: int = 3, *, bench_runner: Callable[[], list[str]] | None = None) -> list[ClaimEntry]:
+    """`render_bench` output → wall_time claims per rendered workload (mean≈p50, documented)."""
+    claims: list[ClaimEntry] = []
+    collected: dict[str, list[float]] = {}
+    ran = 0
+    for _ in range(max(1, samples)):
+        if bench_runner is not None:
+            outputs = bench_runner()
+            if not outputs:
+                continue
+        else:
+            proc = subprocess.run(
+                ["cargo", "run", "--release", "-p", "sol-render", "--bin", "render_bench"],
+                cwd=REPO_ROOT,
+                shell=False,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=600,
+            )
+            outputs = [proc.stdout] if proc.returncode == 0 else []
+        if not outputs:
+            continue
+        ran += 1
+        for match in RENDER_LINE.finditer("\n".join(outputs)):
+            name, value, unit = match.group(1).strip(), float(match.group(2)), match.group(3)
+            ms = value * {"ms": 1.0, "us": 0.001, "µs": 0.001, "ns": 0.000001}[unit]
+            collected.setdefault(re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:48], []).append(ms)
+    for slug, times in sorted(collected.items()):
+        claims.append(
+            ClaimEntry(
+                id=f"render/{slug}",
+                workload=f"render_bench: {slug}",
+                budget_ref="frame-time budget (informational; gates on the named machine only)",
+                metric_kind="wall_time",
+                direction="lower",
+                status="ok",
+                reason="",
+                distribution=compute_distribution(times, "ms"),
+                reproduce="python3 -I tools/scripts/bench.py --suite render",
+            )
+        )
+    if ran == 0:
+        claims.append(
+            ClaimEntry(
+                id="render/frame",
+                workload="render_bench",
+                budget_ref="frame-time budget (informational)",
+                metric_kind="wall_time",
+                direction="lower",
+                status="not_run",
+                reason="render_bench did not run (build the workspace or check tools/bench output)",
+                distribution=zero_distribution("ms"),
+                reproduce="cargo run --release -p sol-render --bin render_bench",
+            )
+        )
+    return claims
+
+
+def claims_suite(
+    profile: str, claims: list[ClaimEntry], machine: MachineIdentity, tuning: TuningMetadata, reproduce: str
+) -> ClaimSuite:
+    return ClaimSuite(
+        schema_version=CLAIM_SCHEMA_VERSION,
+        captured_utc=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        git_commit=_git_short_head(),
+        profile=profile,
+        machine=machine,
+        tuning=tuning,
+        reproduce=reproduce,
+        claims=claims,
+    )
+
+
+# ---------- results DB, baseline picker, regression report ----------
+
+
+def save_suite(suite: ClaimSuite, out_dir: Path) -> Path:
+    """Persist a candidate suite into the local results DB (TOML, cross-checked by the Rust parser)."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
+    host = re.sub(r"[^A-Za-z0-9_-]+", "-", suite.machine.hostname)[:24]
+    path = out_dir / f"{suite.profile}-{host}-{stamp}.toml"
+    text = suite_to_toml(suite)
+    _ = suite_from_toml(text)  # round-trip sanity before writing
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def load_suites(paths: Sequence[Path]) -> tuple[list[ClaimSuite], list[str]]:
+    """Every parseable claim suite with its path; the unparseable ones come back as warnings."""
+    suites: list[ClaimSuite] = []
+    warnings: list[str] = []
+    for path in paths:
+        try:
+            suites.append(suite_from_toml(path.read_text(encoding="utf-8")))
+        except (OSError, ValueError, TypeError, KeyError, tomllib.TOMLDecodeError) as exc:
+            warnings.append(f"{rel(path)}: {exc}")
+    return suites, warnings
+
+
+def result_paths(results_dir: Path) -> list[Path]:
+    return sorted(results_dir.glob("*.toml"))
+
+
+def reference_paths() -> list[Path]:
+    return sorted((REPO_ROOT / "tools" / "bench" / "baselines").glob("*.toml"))
+
+
+def same_host(a: MachineIdentity, b: MachineIdentity) -> bool:
+    """The same physical machine: hostname, CPU and architecture.
+
+    Full `MachineIdentity` equality is too strict for wall-time gating: a kernel or OS update
+    (which legitimately shifts wall times anyway) would silently demote every comparison of
+    this machine against its own baseline to "nearest machine, informational".
+    """
+    return (a.hostname, a.cpu_model, a.arch) == (b.hostname, b.cpu_model, b.arch)
+
+
+def machine_similarity(a: MachineIdentity, b: MachineIdentity) -> float:
+    """How close two machines look (higher is closer); equality is handled before this is called."""
+    score = 0.0
+    if a.cpu_model == b.cpu_model:
+        score += 3.0
+    if a.arch == b.arch:
+        score += 1.0
+    if a.os == b.os:
+        score += 1.0
+    for mine, theirs in (
+        (a.logical_cores, b.logical_cores),
+        (a.physical_cores, b.physical_cores),
+        (a.ram_mib, b.ram_mib),
+    ):
+        bigger = max(mine, theirs, 1)
+        score += 1.0 - min(1.0, abs(mine - theirs) / bigger)
+    return score
+
+
+def pick_baseline(
+    candidate: ClaimSuite,
+    mode: str,
+    *,
+    results_dir: Path | None = None,
+    explicit: Path | None = None,
+    skip_reference_baselines: bool = False,
+) -> tuple[ClaimSuite | None, str]:
+    """The baseline to compare against: exact machine first (ADR-019), else the closest machine.
+
+    mode: auto (same machine if any, else nearest) | same-machine | nearest | none | a TOML path.
+    """
+    if mode == "none":
+        return None, "comparison disabled (--compare-with none)"
+    if explicit is not None or (
+        mode not in ("auto", "same-machine", "nearest") and "/" in mode or mode.endswith(".toml")
+    ):
+        path = explicit or Path(mode)
+        suites, warnings = load_suites([path])
+        if warnings:
+            return None, f"cannot read {rel(path)}: {warnings[0]}"
+        return suites[0], f"explicit baseline {rel(path)}"
+    committed = [] if skip_reference_baselines else reference_paths()
+    refs, warnings = load_suites([*committed, *result_paths(results_dir or (REPO_ROOT / RESULTS_DIR_REL))])
+    if not refs:
+        return None, "no baselines: none under tools/bench/baselines and none in the results DB yet"
+    same = [s for s in refs if same_host(s.machine, candidate.machine)]
+    if mode in ("auto", "same-machine") and same:
+        same.sort(key=lambda s: s.captured_utc, reverse=True)
+        return same[
+            0
+        ], f"same machine ({same[0].machine.hostname}), captured {same[0].captured_utc} [{same[0].profile}]"
+    if mode == "same-machine":
+        return None, "no baseline from this machine yet (run the suite once to seed the results DB)"
+    best = min(refs, key=lambda ref: -machine_similarity(candidate.machine, ref.machine))
+    best_score = machine_similarity(candidate.machine, best.machine)
+    note = f"nearest machine ({best.machine.hostname}), similarity {best_score:.2f}/8 — wall times are informational only (ADR-019)"
+    return best, note
+
+
+@dataclass
+class ReportRow:
+    claim_id: str
+    workload: str
+    metric_kind: str
+    unit: str
+    base_p50: float
+    cand_p50: float
+    delta_pct: float
+    base_p99: float
+    cand_p99: float
+    verdict: str  # OK | REGRESSION | IMPROVED | info | gate
+
+
+def _verdict_of(row: CompareRow, threshold: float, *, gate: bool) -> str:
+    changed = (row.ratio_p50 - 1.0) * 100.0
+    worse = changed > threshold if row.direction == "lower" else changed < -threshold
+    better = changed < -threshold if row.direction == "lower" else changed > threshold
+    if worse:
+        return "REGRESSION" if gate else "gate(info)"
+    if better:
+        return "IMPROVED" if gate else "improved(info)"
+    return "OK"
+
+
+def build_report(
+    candidate: ClaimSuite,
+    baseline: ClaimSuite | None,
+    *,
+    threshold_pct: float = 10.0,
+) -> tuple[list[ReportRow], bool]:
+    """The regression table rows and whether the comparison gates clean.
+
+    Counts gate against any machine (ADR-019); wall times gate only against the same machine and
+    are informational against a nearest-machine baseline.
+    """
+    if baseline is None:
+        return [], True
+    same_machine = same_host(candidate.machine, baseline.machine)
+    rows: list[ReportRow] = []
+    gate_ok = True
+    if same_machine:
+        compare_rows = compare_suites(baseline, candidate)
+        for row in compare_rows:
+            verdict = _verdict_of(row, threshold_pct, gate=True)
+            if verdict == "REGRESSION":
+                gate_ok = False
+            rows.append(
+                ReportRow(
+                    claim_id=row.id,
+                    workload=row.workload,
+                    metric_kind=row.metric_kind,
+                    unit=row.unit,
+                    base_p50=row.base_p50,
+                    cand_p50=row.cand_p50,
+                    delta_pct=(row.ratio_p50 - 1.0) * 100.0,
+                    base_p99=row.base_p99,
+                    cand_p99=row.cand_p99,
+                    verdict=verdict,
+                )
+            )
+        return rows, gate_ok
+    # Cross machine: counts compare and gate; wall times are shown but never gate (ADR-019).
+    cand_by_id = {c.id: c for c in candidate.claims}
+    for base in baseline.claims:
+        cand = cand_by_id.get(base.id)
+        if base.status != "ok" or cand is None or cand.status != "ok":
+            continue
+        if base.distribution.unit != cand.distribution.unit or base.direction != cand.direction:
+            continue
+        gate = base.metric_kind == "count"
+        delta = (_safe_ratio(cand.distribution.p50, base.distribution.p50) - 1.0) * 100.0
+        if gate:
+            worse = delta > threshold_pct if base.direction == "lower" else delta < -threshold_pct
+            better = delta < -threshold_pct if base.direction == "lower" else delta > threshold_pct
+            verdict = "REGRESSION" if worse else ("IMPROVED" if better else "OK")
+            if worse:
+                gate_ok = False
+        else:
+            verdict = "info"
+        rows.append(
+            ReportRow(
+                claim_id=base.id,
+                workload=base.workload,
+                metric_kind=base.metric_kind,
+                unit=base.distribution.unit,
+                base_p50=base.distribution.p50,
+                cand_p50=cand.distribution.p50,
+                delta_pct=delta,
+                base_p99=base.distribution.p99,
+                cand_p99=cand.distribution.p99,
+                verdict=verdict,
+            )
+        )
+    return rows, gate_ok
+
+
+REPORT_HEADERS = ("Claim", "Kind", "Base p50", "Cand p50", "Δ", "Base p99", "Cand p99", "Unit", "Verdict")
+
+
+def report_rows_for_table(rows: Sequence[ReportRow]) -> tuple[list[list[str]], list[str]]:
+    table_rows: list[list[str]] = []
+    attrs: list[str] = []
+    for row in rows:
+        table_rows.append(
+            [
+                row.claim_id,
+                row.metric_kind,
+                f"{row.base_p50:,.2f}",
+                f"{row.cand_p50:,.2f}",
+                f"{row.delta_pct:+.1f}%",
+                f"{row.base_p99:,.2f}",
+                f"{row.cand_p99:,.2f}",
+                row.unit,
+                row.verdict,
+            ]
+        )
+        attrs.append(
+            {"REGRESSION": A_ERR, "gate(info)": A_WARN, "info": A_DIM, "improved(info)": A_DIM, "IMPROVED": A_OK}.get(
+                row.verdict, A_NORMAL
+            )
+        )
+    return table_rows, attrs
+
+
+def report_plain_table(rows: Sequence[ReportRow]) -> str:
+    table_rows, _attrs = report_rows_for_table(rows)
+    if not table_rows:
+        return "(no comparable claims)"
+    return "\n".join(render_table(REPORT_HEADERS, table_rows, aligns="<lrrrrrrl>", indent=2))
+
+
+def report_json_doc(
+    candidate: ClaimSuite, baseline: ClaimSuite | None, rows: Sequence[ReportRow], gate_ok: bool, note: str
+) -> dict[str, Any]:
+    return {
+        "tool": "bench",
+        "candidate": {
+            "profile": candidate.profile,
+            "machine": candidate.machine.short_id(),
+            "captured_utc": candidate.captured_utc,
+            "git": candidate.git_commit,
+        },
+        "baseline": None
+        if baseline is None
+        else {
+            "profile": baseline.profile,
+            "machine": baseline.machine.short_id(),
+            "captured_utc": baseline.captured_utc,
+        },
+        "note": note,
+        "rows": [
+            {
+                "id": row.claim_id,
+                "kind": row.metric_kind,
+                "base_p50": row.base_p50,
+                "cand_p50": row.cand_p50,
+                "delta_pct": round(row.delta_pct, 2),
+                "base_p99": row.base_p99,
+                "cand_p99": row.cand_p99,
+                "unit": row.unit,
+                "verdict": row.verdict,
+            }
+            for row in rows
+        ],
+        "gate_ok": gate_ok,
+    }
+
+
+def capture_suite(name: str, samples: int, boot_profile_list: Sequence[str] = ("minimal",)) -> ClaimSuite:
+    """One developer suite as a claims suite (the heavy lifting of --suite)."""
+    bench_bin = _ensure_release_bench_bin()
+    machine, tuning = current_machine(bench_bin)
+    if name == "count":
+        return count_suite(measure_counts(bench_bin))
+    if name == "boot":
+        docs: list[dict[str, Any]] = []
+        for profile in boot_profile_list:
+            argv = py_argv("run.py", "--smoke", "--profile", profile, "--json")
+            print(f"$ {' '.join(argv[3:])}", flush=True)
+            proc = subprocess.run(
+                argv, cwd=REPO_ROOT, shell=False, capture_output=True, text=True, check=False, timeout=600
+            )
+            for line in reversed(proc.stdout.splitlines()):
+                line = line.strip()
+                if line.startswith("{"):
+                    try:
+                        docs.append(json.loads(line))
+                        break
+                    except json.JSONDecodeError:
+                        continue
+        return claims_suite(
+            "boot",
+            parse_boot_docs(boot_profile_list, docs),
+            machine,
+            tuning,
+            "python3 -I tools/scripts/bench.py --suite boot",
+        )
+    if name == "footprint":
+        return claims_suite(
+            "footprint",
+            footprint_claims(BOOT_PROFILES),
+            machine,
+            tuning,
+            "python3 -I tools/scripts/bench.py --suite footprint",
+        )
+    if name == "render":
+        return claims_suite(
+            "render", render_claims(samples), machine, tuning, "python3 -I tools/scripts/bench.py --suite render"
+        )
+    if name == "micro":
+        out_path = capture_linux_baseline("default", REPO_ROOT / RESULTS_DIR_REL, max(4, samples))
+        return suite_from_toml(out_path.read_text(encoding="utf-8"))
+    raise SystemExit(f"unknown suite {name!r}; expected: {', '.join(SUITE_NAMES)}")
+
+
+def run_suites_plain(
+    suites: Sequence[str],
+    samples: int,
+    boot_profile_list: Sequence[str],
+    compare_mode: str,
+    threshold_pct: float,
+    save: bool,
+    results_dir: Path,
+    out: Callable[[str], None] = print,
+) -> int:
+    """Capture each suite, save it, compare, print the regression table. Gate exit code."""
+    gate_ok = True
+    for name in suites:
+        out(c(A_KEY + "+bold", f"── suite {name} ──────────────────────────────"))
+        try:
+            candidate = capture_suite(name, samples, boot_profile_list)
+        except (RuntimeError, SystemExit) as exc:
+            out(c(A_ERR, f"  ✗ {exc}"))
+            gate_ok = False
+            continue
+        baseline, note = pick_baseline(candidate, compare_mode, results_dir=results_dir)
+        out(c(A_DIM, f"  baseline: {note}"))
+        if save:
+            path = save_suite(candidate, results_dir)
+            out(c(A_DIM, f"  saved {rel(path)}"))
+        rows, ok = build_report(candidate, baseline, threshold_pct=threshold_pct)
+        out(report_plain_table(rows))
+        if not ok:
+            gate_ok = False
+            out(c(A_ERR, "  ✗ regression beyond the threshold"))
+        out("")
+    return 0 if gate_ok else 1
+
+
+# ---------- suite CLI/TUI ----------
+
+SUITE_DETAIL = {
+    "micro": "process-launch, ring, IPC, sched, paging and I/O baselines of the host (the Linux baseline)",
+    "count": "deterministic callgrind/DHAT counts of the det-workload — gates anywhere (ADR-019)",
+    "boot": "QEMU/KVM boot checks per profile: total and per-marker times from run.py --smoke",
+    "footprint": "kernel ELF PT_LOAD file/mem bytes per profile via cargo xtask size",
+    "render": "sol-render render_bench frame times (wall time, informational)",
+}
+
+
+def expand_suites(values: Sequence[str] | None) -> tuple[str, ...]:
+    out: list[str] = []
+    for raw in values or ():
+        for item in raw.split(","):
+            name = item.strip()
+            if not name:
+                continue
+            if name == "all":
+                for suite in SUITE_NAMES:
+                    if suite not in out:
+                        out.append(suite)
+                continue
+            if name not in SUITE_NAMES:
+                raise SystemExit(f"unknown suite {name!r}; expected: {', '.join(SUITE_NAMES)} or all")
+            if name not in out:
+                out.append(name)
+    return tuple(out)
+
+
+def parse_boot_profile_arg(value: str) -> tuple[str, ...]:
+    if value.strip() == "all":
+        return BOOT_PROFILES
+    out = []
+    for item in value.split(","):
+        profile = item.strip()
+        if not profile:
+            continue
+        if profile not in BOOT_PROFILES:
+            raise SystemExit(f"unknown boot profile {profile!r}; expected: {', '.join(BOOT_PROFILES)} or all")
+        if profile not in out:
+            out.append(profile)
+    return tuple(out) or ("minimal",)
+
+
+def suite_json_doc(
+    name: str, saved: str | None, baseline_note: str, rows: Sequence[ReportRow], gate_ok: bool
+) -> dict[str, Any]:
+    return {
+        "suite": name,
+        "saved": saved,
+        "baseline_note": baseline_note,
+        "rows": [
+            {
+                "id": row.claim_id,
+                "kind": row.metric_kind,
+                "base_p50": row.base_p50,
+                "cand_p50": row.cand_p50,
+                "delta_pct": round(row.delta_pct, 2),
+                "base_p99": row.base_p99,
+                "cand_p99": row.cand_p99,
+                "unit": row.unit,
+                "verdict": row.verdict,
+            }
+            for row in rows
+        ],
+        "gate_ok": gate_ok,
+    }
+
+
+def run_suites_json(args: argparse.Namespace) -> int:
+    """--suite … --json: capture, save, compare, print one JSON document per run."""
+    names = expand_suites(args.suite)
+    results_dir = (args.results_dir_path or (REPO_ROOT / RESULTS_DIR_REL)).resolve()
+    gate_ok = True
+    docs: list[dict[str, Any]] = []
+    for name in names:
+        try:
+            candidate = capture_suite(name, args.samples, parse_boot_profile_arg(args.boot_profiles))
+        except (RuntimeError, SystemExit) as exc:
+            docs.append({"suite": name, "error": str(exc), "gate_ok": False})
+            gate_ok = False
+            continue
+        # pick before saving: the candidate must never become its own baseline
+        baseline, note = pick_baseline(
+            candidate,
+            args.compare_with,
+            results_dir=results_dir,
+            explicit=Path(args.compare_with) if args.compare_with.endswith(".toml") else None,
+        )
+        saved = None
+        if args.save:
+            saved = rel(save_suite(candidate, results_dir))
+        rows, ok = build_report(candidate, baseline, threshold_pct=args.threshold_pct)
+        gate_ok = gate_ok and ok
+        docs.append(suite_json_doc(name, saved, note, rows, ok))
+    dump_json({"tool": "bench", "suites": docs, "gate_ok": gate_ok})
+    return 0 if gate_ok else 1
+
+
+def make_suite_fields(args: argparse.Namespace) -> list[Field]:
+    return [
+        Field(
+            "samples",
+            "Samples per claim",
+            "int",
+            args.samples,
+            minimum=1,
+            maximum=512,
+            help="micro/render: how often each measurement repeats (boot: how many boot runs per profile)",
+        ),
+        Field(
+            "boot_profiles",
+            "Boot profiles",
+            "choice",
+            args.boot_profiles,
+            choices=[("minimal (fast)", "minimal"), ("desktop,debug", "desktop,debug"), ("all three", "all")],
+            help="which profiles the boot suite checks; desktop/debug need those images built",
+        ),
+        Field(
+            "threshold_pct",
+            "Regression threshold (%)",
+            "int",
+            int(args.threshold_pct),
+            minimum=1,
+            maximum=500,
+            help="a p50 beyond this counts as REGRESSION (counts gate anywhere; wall times only on this machine)",
+        ),
+        Field(
+            "compare_with",
+            "Compare with",
+            "choice",
+            args.compare_with,
+            choices=[
+                ("auto (same machine, else nearest)", "auto"),
+                ("same machine only", "same-machine"),
+                ("nearest machine (informational wall times)", "nearest"),
+                ("nothing", "none"),
+            ],
+            help="baselines come from tools/bench/baselines plus the local results DB",
+        ),
+        Field(
+            "save",
+            "Save into results DB",
+            "bool",
+            args.save,
+            help="writes the captured suite under build/bench/results as the next run's same-machine baseline",
+        ),
+    ]
+
+
+def run_suites_tui(
+    args: argparse.Namespace,
+    *,
+    app: Any = None,
+    runner: Callable[..., list[StepResult]] | None = None,
+) -> int:
+    """Suites → options → live steps → the regression table, until the user quits."""
+    app = app or App()
+    at_pick = True
+    chosen: list[str] = []
+    fields = make_suite_fields(args)
+    while True:
+        if at_pick:
+            picked = app.run(
+                partial(
+                    multiselect,
+                    title="Soliton bench",
+                    rows=[
+                        Choice(n, SUITE_DETAIL[n], hint="count" if n == "count" or n == "footprint" else "wall time")
+                        for n in SUITE_NAMES
+                    ],
+                    checked=set(expand_suites(args.suite)) or {"footprint", "count"},
+                    presets=(
+                        Preset("fast", "footprint + boot", lambda: {"footprint", "boot"}),
+                        Preset("det", "deterministic counts", lambda: {"count", "footprint"}),
+                        Preset("everything", "all suites", lambda: set(SUITE_NAMES)),
+                    ),
+                    subtitle="Counts gate anywhere; wall times gate on this machine only (ADR-019)",
+                )
+            )
+            if picked is None:
+                return 0
+            action, chosen_set = picked
+            if action == "quit":
+                return 0
+            if action == "back":
+                continue
+            chosen = [n for n in SUITE_NAMES if n in chosen_set]
+            if not chosen:
+                continue
+        at_pick = True
+        picked = list(chosen)
+
+        def suite_preview(fs: Sequence[Field], _picked=picked) -> str:
+            threshold = next(f.value for f in fs if f.key == "threshold_pct")
+            mode = next(f.value for f in fs if f.key == "compare_with")
+            return f"{', '.join(_picked)}\nthreshold {threshold}% · compare {mode}"
+
+        action = app.run(partial(form, title="Bench options", fields=fields, primary="Plan", preview=suite_preview))
+        if action == "quit":
+            return 0
+        if action == "back":
+            at_pick = True
+            continue
+        values = {f.key: f.value for f in fields}
+        samples, threshold = int(values["samples"]), int(values["threshold_pct"])
+        compare_mode = str(values["compare_with"])
+        save = bool(values["save"])
+        boot_profile_list = parse_boot_profile_arg(str(values["boot_profiles"]))
+        steps = []
+        for name in chosen:
+            argv = py_argv(
+                "bench.py",
+                "--suite",
+                name,
+                "--samples",
+                str(samples),
+                "--boot-profiles",
+                ",".join(boot_profile_list),
+                "--compare-with",
+                compare_mode,
+                "--threshold-pct",
+                str(threshold),
+                *(("--no-save",) if not save else ()),
+                "--json",
+            )
+            tools = ("cargo", "valgrind") if name == "count" else ("cargo",)
+            steps.append(Step(f"{name} suite", argv, tools=tools))
+        run = runner or (lambda **kw: list(app.run(partial(run_steps_live, **kw))))
+        run_steps_res = run(steps=steps, title=f"Benching — {', '.join(chosen)}", cwd=REPO_ROOT, stop_on_fail=False)
+        docs: list[dict[str, Any]] = []
+        for result in run_steps_res:
+            start = result.output.find("{")
+            if start < 0:
+                continue
+            try:
+                docs.append(json.loads(result.output[start:]))
+            except json.JSONDecodeError:
+                continue
+        gate_ok = bool(docs) and all(doc.get("gate_ok") for doc in docs) and len(docs) == len(steps)
+        rows: list[ReportRow] = []
+        for doc in docs:
+            for row in doc.get("rows", []):
+                rows.append(
+                    ReportRow(
+                        claim_id=row["id"],
+                        workload="",
+                        metric_kind=row["kind"],
+                        unit=row["unit"],
+                        base_p50=row["base_p50"],
+                        cand_p50=row["cand_p50"],
+                        delta_pct=row["delta_pct"],
+                        base_p99=row["base_p99"],
+                        cand_p99=row["cand_p99"],
+                        verdict=row["verdict"],
+                    )
+                )
+        notes = [doc.get("baseline_note", "") for doc in docs]
+        while True:
+            table_rows, attrs = report_rows_for_table(rows)
+            app.run(
+                partial(
+                    table,
+                    title=f"Regression report — {', '.join(chosen)}",
+                    headers=list(REPORT_HEADERS),
+                    rows=table_rows,
+                    aligns="<lrrrrrrl>",
+                    row_attrs=attrs,
+                    subtitle="; ".join(n for n in notes if n) or None,
+                )
+            )
+            act = app.run(
+                partial(
+                    confirm,
+                    title=f"Result — {'GATES OK' if gate_ok else 'REGRESSION'}",
+                    lines=[],
+                    buttons=(("again", "Again"), ("suites", "Suites"), ("quit", "Quit")),
+                    danger=not gate_ok,
+                )
+            )
+            if act == "quit":
+                return 0 if gate_ok else 1
+            if act == "again":
+                break  # re-run the same steps
+            at_pick = True  # back to the suite picker
+            break
+        continue
 
 
 # ---------- Self-test (`--selftest`) ----------
@@ -1505,6 +2521,9 @@ def _fixture_suite(
 
 
 def run_selftest() -> int:
+    import contextlib
+    import io
+
     """Verify quantile math, ADR-019 cross-machine gates, TOML round-trip, parsers, and tables."""
     # 1. Quantile math (positive + negative fixtures).
     dist = compute_distribution(list(range(1, 102)), "ns")
@@ -1574,9 +2593,7 @@ def run_selftest() -> int:
         cg_rejected = True
     assert cg_rejected, "malformed callgrind output must be rejected"
 
-    assert parse_hyperfine_times_ms(
-        {"results": [{"measurements": [{"time_wall_clock": {"value": 0.002}}]}]}
-    ) == [2.0]
+    assert parse_hyperfine_times_ms({"results": [{"measurements": [{"time_wall_clock": {"value": 0.002}}]}]}) == [2.0]
     assert parse_hyperfine_times_ms({"results": [{"times": [0.005]}]}) == [5.0]
     port = allocate_ephemeral_port()
     assert 1024 <= port <= 65535
@@ -1768,9 +2785,181 @@ def run_selftest() -> int:
         dir_rejected = "direction mismatch" in str(exc)
     assert dir_rejected, "compare_suites MUST reject direction mismatches"
 
+    # ---- developer suites, results DB and regression report (this section) ----
+    with tempfile.TemporaryDirectory(prefix="soliton-bench-dev-") as dev_td:
+        dev = Path(dev_td)
+
+        # baseline picking: exact machine beats similarity; modes behave
+        mine = _fixture_suite("this-box", "AMD Ryzen 9", 100.0, 1000.0)
+        other = _fixture_suite("other-box", "Intel i7", 100.0, 1000.0)
+        mine_path = save_suite(mine, dev / "results")
+        saved = suite_from_toml(mine_path.read_text(encoding="utf-8"))
+        assert saved.machine == mine.machine
+        validate_suite(saved)
+        candidate = _fixture_suite("this-box", "AMD Ryzen 9", 110.0, 1000.0)
+        assert same_host(candidate.machine, mine.machine)
+        baseline, note = pick_baseline(candidate, "auto", results_dir=dev / "results")
+        assert baseline is not None and baseline.machine.hostname == "this-box" and "same machine" in note, note
+        baseline, note = pick_baseline(candidate, "nearest", results_dir=dev / "results")
+        assert baseline is not None and baseline.machine.hostname == "this-box"
+        # deterministic nearest: only the local DB, without the committed baselines
+        _ = save_suite(other, dev / "results")
+        sibling = _fixture_suite("xeon-box", "Intel Xeon", 100.0, 1000.0)
+        _ = save_suite(sibling, dev / "results")
+        stranger = _fixture_suite("third-box", "Intel Xeon", 100.0, 1000.0)
+        baseline, note = pick_baseline(stranger, "auto", results_dir=dev / "results", skip_reference_baselines=True)
+        assert baseline is not None and baseline.machine.hostname == "xeon-box" and "nearest machine" in note, note
+        assert machine_similarity(stranger.machine, sibling.machine) > machine_similarity(
+            stranger.machine, other.machine
+        )
+
+        baseline, note = pick_baseline(candidate, str(mine_path))
+        assert baseline is not None and "explicit baseline" in note
+
+        # same-machine regression report: wall times gate, direction respected
+        rows, gate_ok = build_report(candidate, mine, threshold_pct=5.0)
+        wall = next(r for r in rows if r.metric_kind == "wall_time")
+        assert wall.verdict == "REGRESSION" and wall.delta_pct > 5.0 and not gate_ok
+        rows, gate_ok = build_report(mine, mine, threshold_pct=5.0)
+        assert gate_ok and all(r.verdict == "OK" for r in rows)
+        improved = _fixture_suite("this-box", "AMD Ryzen 9", 80.0, 1000.0)
+        rows, gate_ok = build_report(improved, mine, threshold_pct=5.0)
+        assert next(r for r in rows if r.metric_kind == "wall_time").verdict == "IMPROVED" and gate_ok
+        table_rows, attrs = report_rows_for_table(rows)
+        assert len(table_rows) == len(rows) and attrs[0] == A_OK
+        text = report_plain_table(rows)
+        assert "IMPROVED" in text and "Claim" in text
+
+        # cross machine: counts gate, wall times are informational (ADR-019)
+        faster_count = _fixture_suite("third-box", "Intel Xeon", 100.0, 3000.0)
+        assert not same_host(faster_count.machine, mine.machine)
+        rows, gate_ok = build_report(faster_count, mine, threshold_pct=5.0)
+        count_row = next(r for r in rows if r.metric_kind == "count")
+        wall_row = next(r for r in rows if r.metric_kind == "wall_time")
+        assert count_row.verdict == "REGRESSION" and not gate_ok, count_row.verdict
+        assert wall_row.verdict == "info" and wall_row.delta_pct == 0.0
+        doc = report_json_doc(faster_count, mine, rows, gate_ok, "nearest machine")
+        assert doc["gate_ok"] is False and doc["baseline"]["machine"] == mine.machine.short_id()
+
+        # boot claims: totals, marker slugs, failed-run accounting
+        good = {
+            "tool": "run",
+            "ok": True,
+            "profile": "minimal",
+            "state": "exited",
+            "elapsed_s": 1.5,
+            "markers": [
+                {"marker": "M0 ok", "forbidden": False, "found": True, "at_s": 1.2},
+                {"marker": "gop: unavailable", "forbidden": True, "found": False},
+            ],
+        }
+        slow = dict(good, elapsed_s=2.5, markers=[{"marker": "M0 ok", "forbidden": False, "found": True, "at_s": 2.2}])
+        bad = dict(good, ok=False, state="timeout", markers=[])
+        claims = parse_boot_docs(("minimal",), [good, slow, bad])
+        validate_suite(claims_suite("boot", claims, mine.machine, mine.tuning, "repro"))
+        total = next(c for c in claims if c.id == "boot/minimal/total")
+        assert total.status == "ok" and total.distribution.samples == 2 and total.distribution.p50 == 2000.0, (
+            total.distribution
+        )
+        marker = next(c for c in claims if c.id == "boot/minimal/m0-ok")
+        assert marker.distribution.samples == 2 and marker.distribution.unit == "ms"
+        assert not any(c.id.endswith("gop-unavailable") for c in claims), "forbidden markers carry no timing"
+        claims = parse_boot_docs(("minimal",), [bad])
+        assert not any(c.id == "boot/minimal/total" for c in claims), "a failed run has no time to compare"
+        failed = next(c for c in claims if c.id == "boot/minimal/runs_failed")
+        assert failed.distribution.p50 == 1.0 and failed.direction == "lower"
+        claims = parse_boot_docs(("minimal",), [])
+        assert claims and claims[0].status == "not_run" and "no boot runs" in claims[0].reason
+
+        # footprint claims: the xtask size line parser and the not_run path
+        match = FOOTPRINT_LINE.search(
+            "size build/kernel/soliton-minimal.elf: PT_LOAD=3 file=62526 B mem=62526 B / 2097152 B (3.0%)"
+        )
+        assert match and match.group(3) == "62526" and match.group(5) == "3.0"
+        assert FOOTPRINT_LINE.search("no such line") is None
+        missing = footprint_claims(("debug",))
+        assert (
+            missing[0].status == "not_run" and "no kernel ELF under build/kernel for profile debug" in missing[0].reason
+        )
+
+        def fake_size(_elf: Path) -> tuple[int, str]:
+            return 0, "size x: PT_LOAD=3 file=1000 B mem=2000 B / 2097152 B (0.1%)"
+
+        # render claims from canned bench output (units normalised to ms)
+        outputs = ["fill_rect  |  1.234 ms\n\nclear: 12.5 us", "fill_rect  |  2.345 ms"]
+        claims = render_claims(2, bench_runner=lambda: outputs)
+        validate_suite(claims_suite("render", claims, mine.machine, mine.tuning, "repro"))
+        fill = next(c for c in claims if c.id == "render/fill-rect")
+        # the fixture bench output has one fill_rect line per output block, twice per canned run
+        assert fill.distribution.samples == 4 and abs(fill.distribution.p50 - 1.7895) < 0.01, fill.distribution
+        clear = next(c for c in claims if c.id == "render/clear")
+        assert clear.distribution.p50 == 0.0125
+
+        # count suite round-trips through the schema
+        measure = CountMeasure(
+            det={"ring_transfers": 1, "ops_completed": 2, "bytes_processed": 3, "checksum": 0},
+            ir_count=1000,
+            dhat=DhatAllocSummary(
+                ring_hot_loop_blocks=0,
+                ring_hot_loop_bytes=0,
+                workload_blocks=4,
+                workload_bytes=512,
+                total_blocks=8,
+                total_bytes=1024,
+            ),
+            failures=[],
+        )
+        suite = count_suite(measure)
+        assert suite.profile == "count" and all(c.metric_kind == "count" for c in suite.claims)
+        assert next(c for c in suite.claims if c.id == "count/bytes_processed").direction == "higher"
+        validate_suite(suite_from_toml(suite_to_toml(suite)))
+
+        # suite/profile argument parsing
+        assert expand_suites(["all"]) == SUITE_NAMES
+        assert expand_suites(["count", "footprint,count"]) == ("count", "footprint")
+        try:
+            expand_suites(["nope"])
+            raise AssertionError("unknown suite accepted")
+        except SystemExit as exc:
+            assert "unknown suite" in str(exc)
+        assert parse_boot_profile_arg("all") == BOOT_PROFILES
+        assert parse_boot_profile_arg("desktop, minimal") == ("desktop", "minimal")
+        try:
+            parse_boot_profile_arg("huge")
+            raise AssertionError("unknown boot profile accepted")
+        except SystemExit as exc:
+            assert "unknown boot profile" in str(exc)
+        assert suite_json_doc("count", "p", "note", [], True)["gate_ok"] is True
+
+        # a real cheap suite end to end through main(): footprint over the kernels in build/
+        if any((REPO_ROOT / "build" / "kernel").glob("soliton-*.elf")):
+            # first run seeds a fresh results dir (no baseline yet → no rows), second compares on this machine
+            results_dir = dev / "cli-results"
+            sink = io.StringIO()
+            with contextlib.redirect_stdout(sink):
+                code = main(["--suite", "footprint", "--json", "--results-dir", str(results_dir)])
+            doc = json.loads(sink.getvalue())
+            assert code == 0 and doc["gate_ok"] is True, doc
+            suite_doc = doc["suites"][0]
+            assert suite_doc["suite"] == "footprint" and suite_doc["saved"], suite_doc
+            assert suite_doc["rows"] == [], suite_doc["rows"]
+            sink = io.StringIO()
+            with contextlib.redirect_stdout(sink):
+                code = main(["--suite", "footprint", "--json", "--no-save", "--results-dir", str(results_dir)])
+            doc = json.loads(sink.getvalue())
+            suite_doc = doc["suites"][0]
+            assert code == 0 and suite_doc["saved"] is None
+            ids = {row["id"] for row in suite_doc["rows"]}
+            assert any(i.startswith("footprint/minimal/") for i in ids), ids
+            assert suite_doc["baseline_note"].startswith("same machine"), suite_doc["baseline_note"]
+        try:
+            main(["--suite", "nope", "--json"])
+            raise AssertionError("unknown suite accepted by main")
+        except SystemExit as exc:
+            assert "unknown suite" in str(exc)
     print(
         "bench selftest: OK (quantiles + ADR-019 cross-machine wall refusal + "
-        "cross-machine count acceptance + TOML round-trip + schema validation + parsers + tables)"
+        "cross-machine count acceptance + TOML round-trip + schema validation + parsers + tables + suites/DB/regression report)"
     )
     return 0
 
@@ -1787,7 +2976,7 @@ def cmd_compare(base_path: Path, cand_path: Path) -> int:
     return 0
 
 
-def main() -> int:
+def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Soliton dual Linux baseline runner, deterministic count gate, and claims comparator."
     )
@@ -1825,11 +3014,53 @@ def main() -> int:
         help="Compare two claim TOML files (enforces ADR-019 cross-machine wall-clock refusal).",
     )
     parser.add_argument(
+        "--suite",
+        action="append",
+        metavar="SUITE",
+        help=f"Capture developer suites: {', '.join(SUITE_NAMES)} or all (repeatable/comma-separated).",
+    )
+    parser.add_argument(
+        "--boot-profiles",
+        default="minimal",
+        help="Profiles for the boot suite: comma list or all (default minimal).",
+    )
+    parser.add_argument(
+        "--results-dir",
+        default=RESULTS_DIR_REL,
+        help=f"Local results DB directory (default: {RESULTS_DIR_REL}).",
+    )
+    parser.add_argument(
+        "--compare-with",
+        default="auto",
+        help="auto | same-machine | nearest | none | a claim TOML path (default auto).",
+    )
+    parser.add_argument(
+        "--threshold-pct",
+        type=float,
+        default=10.0,
+        help="Regression threshold in percent (default 10).",
+    )
+    parser.add_argument(
+        "--no-save",
+        dest="save",
+        action="store_false",
+        help="Do not write the captured suite into the results DB.",
+    )
+    parser.add_argument(
+        "--tui",
+        action="store_true",
+        help="Force the interactive suite picker and the TUI regression table.",
+    )
+    parser.add_argument(
         "--selftest",
         action="store_true",
         help="Run built-in positive and negative fixture self-tests.",
     )
-    args = parser.parse_args()
+    add_common_flags(parser, dry_run=False)
+    args = parser.parse_args(argv)
+    args.results_dir_path = (
+        (REPO_ROOT / args.results_dir).resolve() if not Path(args.results_dir).is_absolute() else Path(args.results_dir)
+    )
 
     if args.selftest:
         return run_selftest()
@@ -1837,6 +3068,20 @@ def main() -> int:
         return run_count_gate()
     if args.compare:
         return cmd_compare(Path(args.compare[0]), Path(args.compare[1]))
+    if args.suite:
+        if args.json:
+            return run_suites_json(args)
+        if args.tui or (App.available() and not args.plain and sys.stdin.isatty() and sys.stdout.isatty()):
+            return run_suites_tui(args)
+        return run_suites_plain(
+            expand_suites(args.suite),
+            args.samples,
+            parse_boot_profile_arg(args.boot_profiles),
+            args.compare_with,
+            args.threshold_pct,
+            args.save,
+            args.results_dir_path,
+        )
     if args.baseline == "linux":
         out_dir = Path(args.out)
         if not out_dir.is_absolute():

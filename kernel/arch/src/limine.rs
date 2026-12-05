@@ -368,7 +368,17 @@ pub fn markers_intact() -> bool {
     let start = unsafe { ptr::read_volatile(LIMINE_REQUESTS_START_MARKER.as_ptr()) };
     // SAFETY: `LIMINE_REQUESTS_END_MARKER` is a valid, aligned static array.
     let end = unsafe { ptr::read_volatile(LIMINE_REQUESTS_END_MARKER.as_ptr()) };
-    start == LIMINE_REQUESTS_START_MAGIC && end == LIMINE_REQUESTS_END_MAGIC
+    // Word by word against indexed constants, never `end == LIMINE_REQUESTS_END_MAGIC`: array
+    // equality borrows the constant, and an unoptimised build keeps a second copy of the marker
+    // in `.rodata`. Limine takes that stray copy for the *first* end marker, finds it ahead of
+    // the start marker, leaves the protocol unprocessed — and the kernel below then reports
+    // "base revision 3 unsupported" for a bootloader that supports it.
+    start[0] == LIMINE_REQUESTS_START_MAGIC[0]
+        && start[1] == LIMINE_REQUESTS_START_MAGIC[1]
+        && start[2] == LIMINE_REQUESTS_START_MAGIC[2]
+        && start[3] == LIMINE_REQUESTS_START_MAGIC[3]
+        && end[0] == LIMINE_REQUESTS_END_MAGIC[0]
+        && end[1] == LIMINE_REQUESTS_END_MAGIC[1]
 }
 
 #[cfg(test)]
