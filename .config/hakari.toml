@@ -1,0 +1,35 @@
+# This file contains settings for `cargo hakari`.
+# See https://docs.rs/cargo-hakari/latest/cargo_hakari/config for a full list of options.
+
+hakari-package = "sol-workspace-hack"
+
+# Format version for hakari's output. Version 4 requires cargo-hakari 0.9.22 or above.
+dep-format-version = "4"
+
+# The workspace uses resolver "3"; v2 and v3 behave identically from hakari's
+# perspective (see https://blog.rust-lang.org/2021/03/25/Rust-1.51.0.html).
+resolver = "3"
+
+# Triples Soliton developers actually build on (tools/setup-platforms.toml); the
+# bare-metal kernel targets stay out — the kernel crates are excluded below.
+platforms = [
+    "x86_64-unknown-linux-gnu",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+    "x86_64-pc-windows-msvc",
+]
+
+# Write out exact versions rather than a semver range.
+exact-versions = true
+
+# Dep lines on members stay "full" (`path = ..., version = ...`) so the layer-graph
+# lint sees every edge explicitly — the one sanctioned OS -> tools/workspace-hack
+# edge is named in `cargo xtask lint`, never hidden behind workspace inheritance.
+
+# The kernel builds hermetically for bare-metal targets: its crates carry no
+# third-party dependencies, so feature unification has nothing to unify — and a
+# kernel -> tools/ dependency edge would break the layer graph (`cargo xtask lint`
+# tools-isolation rule). Excluded from traversal (their deps stay out of the
+# unified output) and therefore from manage-deps (no dep lines land on them).
+[traversal-excludes]
+workspace-members = ["sol-abi", "sol-arch", "sol-core", "sol-sched", "sol-mem"]

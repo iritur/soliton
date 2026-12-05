@@ -9,6 +9,7 @@ description = "virtio transport and devices: block, network, GPU, input, console
 [dependencies]
 sol-runtime = { path = "../../runtime" }
 sol-component = { path = "../../component" }
+sol-workspace-hack = { version = "0.0.0", path = "../../../tools/workspace-hack" }
 
 [lints]
 workspace = true

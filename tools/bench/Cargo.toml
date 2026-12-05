@@ -8,3 +8,6 @@ description = "Benchmark harness and claims registry: every number against Linux
 
 [lints]
 workspace = true
+
+[dependencies]
+sol-workspace-hack = { version = "0.0.0", path = "../workspace-hack" }

@@ -19,6 +19,7 @@ path = "src/main.rs"
 sol-render = { path = "../render" }
 sol-runtime = { path = "../../system/runtime" }
 sol-component = { path = "../../system/component" }
+sol-workspace-hack = { version = "0.0.0", path = "../../tools/workspace-hack" }
 
 # Planned for M3: smithay (protocol state machines), wayland-backend (Rust back end).
 

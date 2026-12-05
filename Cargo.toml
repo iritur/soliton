@@ -39,6 +39,9 @@ members = [
   "system/services/logs",
 
   # the UI framework, the compositor library and the shell
+  "tools/workspace-hack",
+
+  # the UI framework, the compositor library and the shell
   "ui/render",
   "ui/text",
   "ui/layout",
@@ -56,6 +59,9 @@ members = [
   "tools/xtask",
   "tools/sim",
   "tools/bench",
+
+  # feature-unification stub managed by `cargo hakari` (config: .config/hakari.toml)
+  "tools/workspace-hack",
 ]
 
 [workspace.package]

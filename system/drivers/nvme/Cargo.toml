@@ -9,6 +9,7 @@ description = "NVMe driver: per-core queue pairs, rings to the storage domain."
 [dependencies]
 sol-runtime = { path = "../../runtime" }
 sol-component = { path = "../../component" }
+sol-workspace-hack = { version = "0.0.0", path = "../../../tools/workspace-hack" }
 
 [lints]
 workspace = true

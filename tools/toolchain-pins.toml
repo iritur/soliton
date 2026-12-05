@@ -19,7 +19,10 @@ min_version = "3.12"
 
 [limits]
 minimal_kernel_max_bytes = 2097152
-xtask_max_loc = 3000
+# 3100 (was 3000): the hakari layer-graph rule + fixtures (2026-12-05) are xtask-owned
+# per ADR-025 (AST lints stay in Rust). Reversal condition: the next new xtask command
+# past this line moves to Python dev scripting instead of growing this crate.
+xtask_max_loc = 3100
 
 [host_sysctl]
 # 2 = Arch default (blocks perf/rr/samply); 1 = rr & samply;

@@ -9,6 +9,7 @@ description = "The component SDK: manifest, lifecycle, state tree, version negot
 [dependencies]
 sol-abi = { path = "../../kernel/abi" }
 sol-runtime = { path = "../runtime" }
+sol-workspace-hack = { version = "0.0.0", path = "../../tools/workspace-hack" }
 
 [lints]
 workspace = true
