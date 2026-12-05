@@ -1,0 +1,950 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! The syscall dispatcher (§3.3 "the syscall surface is an artefact").
+//!
+//! One arm per implemented syscall; every right each arm checks comes from
+//! the one `sol_syscall!` declaration (`sol_abi::syscall::<name>::info()`),
+//! never from a mask restated here — that is the whole point of the artefact:
+//! the declaration is the authority, the dispatcher is a consumer, and a row
+//! that changes its requirements changes dispatch with it.
+//!
+//! The §3.3 interface rules this module enforces:
+//!
+//! - **Handle ownership is in the type.** A `Borrowed` operand is only
+//!   read; the `Consumed` operand of `handle_close` is consumed on success
+//!   only; `Produced` handles are written into the caller's out-slots on
+//!   success only. Validate everything first, then mutate: a failed call
+//!   consumes nothing and produces nothing.
+//! - **A user pointer is a newtype** that dereferences only through a
+//!   checked copy — `SysArgs` is that newtype for this slice: fixed-size,
+//!   `no_std`, no allocation, and the only way arm code sees caller data.
+//! - **The unimplemented is instrumented.** Every declared-but-not-yet-
+//!   dispatched row is named in [`UNIMPLEMENTED`] with its reason, and
+//!   dispatching it answers `INTERNAL_UNIMPLEMENTED` (never on the wire,
+//!   ADR-026) with the syscall id in `detail` — so what the kernel actually
+//!   exercises is always known, and a test pins the ledger to the surface.
+//!
+//! The `Caller` is explicit (the crate has no ambient current thread):
+//! `thread_exit` and `process_exit` act on the caller named in the call,
+//! exactly like every other arm.
+//!
+//! Status: M1 1.3 (`docs/plan/21-roadmap.md`). The IPC arms
+//! (`channel_*`, `port_*`, `event_*`, `futex_*`) join when the IPC object
+//! kinds are embedded as kernel objects — the cores already exist in
+//! [`crate::ipc`].
+
+#![deny(unsafe_code)]
+
+use core::result::Result;
+use sol_abi::syscall::{
+    RightsRequirement, handle_close, handle_duplicate, job_create, process_create, process_exit,
+    syscall_at, thread_create, thread_exit, thread_start,
+};
+use sol_abi::{
+    ARGUMENT_UNKNOWN_OPCODE, AUTHORITY_MISSING_RIGHT, INTERNAL_UNIMPLEMENTED, ObjType, Rights,
+    SolError,
+};
+
+use crate::handle::Handle;
+use crate::kernel::{Caller, Kernel};
+
+/// Most handle operands one call carries.
+const ARGS_HANDLES: usize = 4;
+
+/// Most produced handles one call writes back.
+const ARGS_OUT: usize = 2;
+
+/// Bytes of small control payload one call carries (bulk data belongs to a
+/// registered ring, §3.4 — a message that does not fit here is not a
+/// control message).
+const ARGS_PAYLOAD: usize = 64;
+
+/// The caller's arguments, copied in through the boundary newtype (§3.3
+/// rule three). Fixed-size, no allocation, no pointers: arms read decoded
+/// values, never raw guest memory.
+#[derive(Clone, Copy, Debug)]
+pub struct SysArgs {
+    handles: [Option<Handle>; ARGS_HANDLES],
+    out: [Option<Handle>; ARGS_OUT],
+    words: [u64; 4],
+    rights_request: u64,
+    payload: [u8; ARGS_PAYLOAD],
+    payload_len: u16,
+}
+
+impl SysArgs {
+    /// Empty arguments.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            handles: [const { None }; ARGS_HANDLES],
+            out: [const { None }; ARGS_OUT],
+            words: [0; 4],
+            rights_request: 0,
+            payload: [0; ARGS_PAYLOAD],
+            payload_len: 0,
+        }
+    }
+
+    /// Set handle operand `slot` (0-based).
+    pub fn with_handle(mut self, slot: usize, handle: Handle) -> Self {
+        if slot < ARGS_HANDLES {
+            self.handles[slot] = Some(handle);
+        }
+        self
+    }
+
+    /// Set scalar word `slot` (0-based).
+    pub const fn with_word(mut self, slot: usize, word: u64) -> Self {
+        if slot < 4 {
+            self.words[slot] = word;
+        }
+        self
+    }
+
+    /// Set the requested rights mask (the `handle_duplicate` argument).
+    #[must_use]
+    pub const fn with_rights_request(mut self, bits: u64) -> Self {
+        self.rights_request = bits;
+        self
+    }
+
+    /// Set the small control payload.
+    pub fn with_payload(mut self, bytes: &[u8]) -> Self {
+        let len = bytes.len().min(ARGS_PAYLOAD);
+        self.payload[..len].copy_from_slice(&bytes[..len]);
+        self.payload_len = len as u16;
+        self
+    }
+
+    /// Handle operand `slot`; `None` when the caller passed nothing there.
+    #[must_use]
+    pub const fn handle(&self, slot: usize) -> Option<Handle> {
+        if slot < ARGS_HANDLES {
+            self.handles[slot]
+        } else {
+            None
+        }
+    }
+
+    /// Scalar word `slot`.
+    #[must_use]
+    pub const fn word(&self, slot: usize) -> u64 {
+        if slot < 4 { self.words[slot] } else { 0 }
+    }
+
+    /// The requested rights mask, as raw bits.
+    #[must_use]
+    pub const fn rights_request(&self) -> u64 {
+        self.rights_request
+    }
+
+    /// The produced handles, for the caller to read after a successful
+    /// call. Failing calls leave every slot `None`.
+    #[must_use]
+    pub const fn produced(&self) -> &[Option<Handle>; ARGS_OUT] {
+        &self.out
+    }
+}
+
+impl Default for SysArgs {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Every declared-but-not-yet-dispatched syscall, with its reason (§3.3
+/// "the unimplemented is instrumented"). A test pins this to the surface:
+/// the ledger and the implemented arms must exactly partition
+/// `1..=SYSCALL_COUNT`.
+pub const UNIMPLEMENTED: &[(u32, &str)] = &[
+    (
+        6,
+        "channel objects join with the IPC integration slice (the cores exist in crate::ipc)",
+    ),
+    (7, "channel send moves through the IPC integration slice"),
+    (8, "channel receive moves through the IPC integration slice"),
+    (
+        9,
+        "port wait needs the kernel's wake-up glue over ipc::port",
+    ),
+    (10, "event signal moves through the IPC integration slice"),
+    (
+        11,
+        "futex wait needs the checked user-copy of the futex word first",
+    ),
+    (12, "futex wake moves through the IPC integration slice"),
+    (16, "event objects join with the IPC integration slice"),
+    (17, "event clear moves through the IPC integration slice"),
+    (18, "port objects join with the IPC integration slice"),
+    (19, "port queue moves through the IPC integration slice"),
+    (
+        20,
+        "port bind needs the source-type dispatch policy decided first",
+    ),
+    (21, "port cancel moves through the IPC integration slice"),
+    (22, "futex objects join with the IPC integration slice"),
+];
+
+/// Whether `id` is a declared syscall this dispatcher does not implement
+/// yet (as opposed to an id outside the surface: that is
+/// `ARGUMENT_UNKNOWN_OPCODE`).
+#[must_use]
+pub const fn is_unimplemented(id: u32) -> bool {
+    let mut i = 0;
+    while i < UNIMPLEMENTED.len() {
+        if UNIMPLEMENTED[i].0 == id {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Demand every rights requirement of `requirements` from a handle carrying
+/// `rights` — the dispatcher's one rights check, driven entirely by the
+/// declaration's rows.
+///
+/// A requirement whose mask the rights do not contain is refused with
+/// `AUTHORITY_MISSING_RIGHT` and the missing bits in `detail` — never
+/// clamped (§3.2). A requirement bound to another object type fails the
+/// same way (its mask is out of this handle's vocabulary by construction),
+/// which is exactly the `type` escape (ADR-028 #5): a full-rights handle of
+/// the wrong type satisfies nothing.
+fn require(requirements: &[RightsRequirement], rights: Rights) -> Result<(), SolError> {
+    for requirement in requirements {
+        let needed = match *requirement {
+            RightsRequirement::Any(needed) => needed,
+            RightsRequirement::On(_, needed) => needed,
+            // #[non_exhaustive] reserve: a future requirement kind must
+            // decide its own answer here — refusing (fail closed) keeps a
+            // forgotten arm from granting authority by accident.
+            _ => Rights::from_bits_retain(u64::MAX),
+        };
+        if !rights.contains(needed) {
+            let missing = needed.bits() & !rights.bits();
+            return Err(AUTHORITY_MISSING_RIGHT.with_detail(missing as u32));
+        }
+    }
+    Ok(())
+}
+
+impl Kernel {
+    /// Dispatch one syscall for `caller`. `id` is the wire number; `args`
+    /// the copied-in arguments; the produced handles (if any) are read back
+    /// through [`SysArgs::produced`] after `Ok`.
+    pub fn dispatch(
+        &mut self,
+        caller: Caller,
+        id: u32,
+        args: &mut SysArgs,
+    ) -> Result<(), SolError> {
+        // Outside the surface: not a ledger entry, an unknown opcode.
+        let Some(info) = syscall_at(id) else {
+            return Err(ARGUMENT_UNKNOWN_OPCODE.with_detail(id));
+        };
+        if is_unimplemented(id) {
+            return Err(INTERNAL_UNIMPLEMENTED.with_detail(id));
+        }
+
+        match id {
+            handle_close::ID => {
+                // Consumed on success only: resolution happens inside
+                // drop_handle, and a refused close consumes nothing.
+                let Some(handle) = args.handle(0) else {
+                    return Err(ARGUMENT_UNKNOWN_OPCODE.with_detail(0));
+                };
+                self.drop_handle(caller.process, handle)?;
+                Ok(())
+            }
+            handle_duplicate::ID => {
+                let Some(src) = args.handle(0) else {
+                    return Err(ARGUMENT_UNKNOWN_OPCODE.with_detail(0));
+                };
+                let (ty, rights, obj) = self.resolve_handle(caller.process, src)?;
+                // The declaration's row: `Any(DUPLICATE)`.
+                require(info.requirements, rights)?;
+                let Some(obj) = obj else {
+                    return Err(INTERNAL_UNIMPLEMENTED.with_detail(id));
+                };
+                let requested = Rights::from_bits_retain(args.rights_request());
+                let Some(narrowed) = rights.narrow(requested) else {
+                    let missing = requested.bits() & !rights.bits();
+                    return Err(AUTHORITY_MISSING_RIGHT.with_detail(missing as u32));
+                };
+                // Handle quota first: a refused call must not create and
+                // then roll back an object reference.
+                {
+                    let record = self.process_record(caller.process)?;
+                    let bound = record.limits().effective_handles();
+                    if record.table().live_handles() >= bound {
+                        return Err(sol_abi::RESOURCE_QUOTA_EXHAUSTED.with_detail(bound));
+                    }
+                }
+                let child = self.mint_handle(
+                    caller.process,
+                    obj,
+                    ty,
+                    narrowed,
+                    crate::handle::Link::local(src.index(), src.generation()),
+                )?;
+                args.out[0] = Some(child);
+                Ok(())
+            }
+            process_create::ID => {
+                let Some(job) = args.handle(0) else {
+                    return Err(ARGUMENT_UNKNOWN_OPCODE.with_detail(0));
+                };
+                let (_, rights, job_obj) = self.resolve_handle(caller.process, job)?;
+                // The declaration's row: `On(JOB, JOB_CREATE_PROCESS)`.
+                require(info.requirements, rights)?;
+                let Some(job_obj) = job_obj else {
+                    return Err(INTERNAL_UNIMPLEMENTED.with_detail(id));
+                };
+                // Room for the two produced handles before anything exists.
+                {
+                    let record = self.process_record(caller.process)?;
+                    let bound = record.limits().effective_handles();
+                    if record.table().live_handles() + 2 > bound {
+                        return Err(sol_abi::RESOURCE_QUOTA_EXHAUSTED.with_detail(bound));
+                    }
+                }
+                let (child, vmar) = self.create_process(caller.process, job_obj)?;
+                let child_handle = self.mint_handle(
+                    caller.process,
+                    child,
+                    ObjType::PROCESS,
+                    ObjType::PROCESS.vocabulary(),
+                    crate::handle::Link::NONE,
+                )?;
+                let vmar_handle = self.mint_handle(
+                    caller.process,
+                    vmar,
+                    ObjType::VMAR,
+                    ObjType::VMAR.vocabulary(),
+                    crate::handle::Link::NONE,
+                )?;
+                args.out[0] = Some(child_handle);
+                args.out[1] = Some(vmar_handle);
+                Ok(())
+            }
+            thread_create::ID => {
+                let Some(process) = args.handle(0) else {
+                    return Err(ARGUMENT_UNKNOWN_OPCODE.with_detail(0));
+                };
+                let (_, rights, process_obj) = self.resolve_handle(caller.process, process)?;
+                // The declaration's row: `On(PROCESS, PROCESS_CREATE_THREAD)`.
+                require(info.requirements, rights)?;
+                let Some(process_obj) = process_obj else {
+                    return Err(INTERNAL_UNIMPLEMENTED.with_detail(id));
+                };
+                {
+                    let record = self.process_record(caller.process)?;
+                    let bound = record.limits().effective_handles();
+                    if record.table().live_handles() >= bound {
+                        return Err(sol_abi::RESOURCE_QUOTA_EXHAUSTED.with_detail(bound));
+                    }
+                }
+                let thread = self.create_thread(caller.process, process_obj)?;
+                let thread_handle = self.mint_handle(
+                    caller.process,
+                    thread,
+                    ObjType::THREAD,
+                    ObjType::THREAD.vocabulary(),
+                    crate::handle::Link::NONE,
+                )?;
+                args.out[0] = Some(thread_handle);
+                Ok(())
+            }
+            thread_exit::ID => {
+                // No handle operand: acts on the caller.
+                self.exit_thread(caller.thread, args.word(0))
+            }
+            job_create::ID => {
+                let Some(parent) = args.handle(0) else {
+                    return Err(ARGUMENT_UNKNOWN_OPCODE.with_detail(0));
+                };
+                let (_, rights, parent_obj) = self.resolve_handle(caller.process, parent)?;
+                // The declaration's row: `On(JOB, JOB_CREATE_JOB)`.
+                require(info.requirements, rights)?;
+                let Some(parent_obj) = parent_obj else {
+                    return Err(INTERNAL_UNIMPLEMENTED.with_detail(id));
+                };
+                {
+                    let record = self.process_record(caller.process)?;
+                    let bound = record.limits().effective_handles();
+                    if record.table().live_handles() >= bound {
+                        return Err(sol_abi::RESOURCE_QUOTA_EXHAUSTED.with_detail(bound));
+                    }
+                }
+                let job = self.create_job(caller.process, parent_obj)?;
+                let job_handle = self.mint_handle(
+                    caller.process,
+                    job,
+                    ObjType::JOB,
+                    ObjType::JOB.vocabulary(),
+                    crate::handle::Link::NONE,
+                )?;
+                args.out[0] = Some(job_handle);
+                Ok(())
+            }
+            process_exit::ID => {
+                // No handle operand: acts on the caller's process.
+                self.exit_process(caller.process, args.word(0))
+            }
+            thread_start::ID => {
+                let Some(thread) = args.handle(0) else {
+                    return Err(ARGUMENT_UNKNOWN_OPCODE.with_detail(0));
+                };
+                let (_, rights, thread_obj) = self.resolve_handle(caller.process, thread)?;
+                // The declaration's row: `On(THREAD, THREAD_START)`.
+                require(info.requirements, rights)?;
+                let Some(thread_obj) = thread_obj else {
+                    return Err(INTERNAL_UNIMPLEMENTED.with_detail(id));
+                };
+                self.start_thread(thread_obj)
+            }
+            // The ledger is pinned to the surface by a test; this arm is
+            // unreachable for every declared id — but the match must be
+            // total, and an id that joins the surface without joining the
+            // ledger fails that test, not dispatch.
+            _ => Err(INTERNAL_UNIMPLEMENTED.with_detail(id)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::process::{ProcessLimits, STATE_EXITED as PROCESS_STATE_EXITED};
+    use crate::thread::{STATE_EXITED as THREAD_STATE_EXITED, STATE_STARTED};
+    use sol_abi::syscall::SYSCALL_COUNT;
+    use sol_abi::{
+        ARGUMENT_INVALID_FIELD, ARGUMENT_INVALID_FIELD as ARG_INVALID,
+        AUTHORITY_MISSING_CAPABILITY, AUTHORITY_REVOKED, INTERNAL_CORRUPT_STATE,
+        RESOURCE_QUOTA_EXHAUSTED,
+    };
+
+    const LIMITS: ProcessLimits = ProcessLimits {
+        max_handles: 8,
+        max_objects: 40,
+    };
+
+    /// A booted kernel, its caller, and the bootstrap handle values: slot 0
+    /// the root job, slot 1 the process itself, slot 2 the root Vmar, slot 3
+    /// the initial thread.
+    fn booted() -> (Kernel, Caller, [Handle; 4]) {
+        let (kernel, caller) = Kernel::boot(LIMITS).expect("boot");
+        let handles = [
+            Handle::from_raw(0, 1),
+            Handle::from_raw(1, 1),
+            Handle::from_raw(2, 1),
+            Handle::from_raw(3, 1),
+        ];
+        (kernel, caller, handles)
+    }
+
+    /// Dispatch `id` with a single handle operand.
+    fn call1(
+        kernel: &mut Kernel,
+        caller: Caller,
+        id: u32,
+        handle: Handle,
+    ) -> Result<SysArgs, SolError> {
+        let mut args = SysArgs::new().with_handle(0, handle);
+        kernel.dispatch(caller, id, &mut args)?;
+        Ok(args)
+    }
+
+    #[test]
+    fn the_ledger_and_the_arms_exactly_partition_the_surface() {
+        let implemented: [u32; 8] = [
+            handle_close::ID,
+            handle_duplicate::ID,
+            process_create::ID,
+            thread_create::ID,
+            thread_exit::ID,
+            job_create::ID,
+            process_exit::ID,
+            thread_start::ID,
+        ];
+        // The ledger names only real ids…
+        for (id, reason) in UNIMPLEMENTED {
+            assert!(
+                (*id >= 1 && *id <= SYSCALL_COUNT as u32),
+                "ledger id {id} outside the surface"
+            );
+            assert!(!reason.is_empty(), "ledger entry {id} carries no reason");
+            assert!(
+                !implemented.contains(id),
+                "ledger claims {id} unimplemented but an arm implements it"
+            );
+        }
+        // …and together they cover the surface exactly.
+        for id in 1..=SYSCALL_COUNT as u32 {
+            let covered = implemented.contains(&id) || is_unimplemented(id);
+            assert!(
+                covered,
+                "syscall {id} is neither implemented nor in the ledger"
+            );
+        }
+        assert_eq!(
+            implemented.len() + UNIMPLEMENTED.len(),
+            SYSCALL_COUNT,
+            "the partition is exact, no duplicates"
+        );
+    }
+
+    #[test]
+    fn unknown_opcodes_are_refused_with_the_opcode_named() {
+        let (mut kernel, caller, _) = booted();
+        for id in [0u32, SYSCALL_COUNT as u32 + 1, u32::MAX] {
+            let mut args = SysArgs::new();
+            let err = kernel
+                .dispatch(caller, id, &mut args)
+                .expect_err("outside the surface");
+            assert_eq!(err, ARGUMENT_UNKNOWN_OPCODE.with_detail(id));
+            assert!(args.produced()[0].is_none());
+        }
+    }
+
+    #[test]
+    fn ledgered_syscalls_answer_unimplemented_with_their_id() {
+        let (mut kernel, caller, handles) = booted();
+        for (id, _) in UNIMPLEMENTED {
+            let mut args = SysArgs::new().with_handle(0, handles[0]);
+            let err = kernel
+                .dispatch(caller, *id, &mut args)
+                .expect_err("ledgered");
+            assert_eq!(err, INTERNAL_UNIMPLEMENTED.with_detail(*id));
+            // Nothing was consumed or produced.
+            assert!(kernel.resolve_handle(caller.process, handles[0]).is_ok());
+            assert!(args.produced()[0].is_none());
+        }
+    }
+
+    #[test]
+    fn handle_close_consumes_exactly_its_own_reference() {
+        let (mut kernel, caller, handles) = booted();
+        call1(&mut kernel, caller, handle_close::ID, handles[2]).expect("the vmar handle closes");
+        let err = kernel
+            .resolve_handle(caller.process, handles[2])
+            .expect_err("the value is dead");
+        assert_eq!(err.code, AUTHORITY_REVOKED.code);
+
+        // Closing it again is refused and consumes nothing new.
+        let err =
+            call1(&mut kernel, caller, handle_close::ID, handles[2]).expect_err("already closed");
+        assert_eq!(err.code, AUTHORITY_REVOKED.code);
+
+        // The other bootstrap handles are untouched.
+        for handle in [handles[0], handles[1], handles[3]] {
+            assert!(kernel.resolve_handle(caller.process, handle).is_ok());
+        }
+        // A forged operand refuses before anything happens.
+        let forged = Handle::from_raw(2, 99);
+        let err = call1(&mut kernel, caller, handle_close::ID, forged).expect_err("forged");
+        assert_eq!(err.code, AUTHORITY_REVOKED.code);
+    }
+
+    #[test]
+    fn handle_duplicate_takes_its_right_from_the_declaration_and_narrows_only() {
+        let (mut kernel, caller, handles) = booted();
+
+        // A subset request succeeds and lands in out[0], on the source's
+        // lineage.
+        let send_only = (sol_abi::ObjType::JOB.vocabulary().bits()
+            & (Rights::DUPLICATE.bits() | Rights::JOB_CREATE_JOB.bits()))
+        .to_le_bytes();
+        let requested = u64::from_le_bytes(send_only);
+        let mut args = SysArgs::new()
+            .with_handle(0, handles[0])
+            .with_rights_request(requested);
+        kernel
+            .dispatch(caller, handle_duplicate::ID, &mut args)
+            .expect("a subset request");
+        let child = args.produced()[0].expect("produced on success");
+        let (_, child_rights, child_obj) =
+            kernel.resolve_handle(caller.process, child).expect("live");
+        assert_eq!(child_rights.bits(), requested, "exactly the requested mask");
+        assert_eq!(
+            kernel
+                .resolve_handle(caller.process, handles[0])
+                .expect("root")
+                .2,
+            child_obj,
+            "the child names the same object"
+        );
+
+        // A widening request is refused with the missing bits in detail —
+        // the check the declaration does not carry (narrowing is §3.2, the
+        // table's own rule).
+        let mut args = SysArgs::new()
+            .with_handle(0, child)
+            .with_rights_request(sol_abi::ObjType::JOB.vocabulary().bits());
+        let err = kernel
+            .dispatch(caller, handle_duplicate::ID, &mut args)
+            .expect_err("widening");
+        let expected_missing = sol_abi::ObjType::JOB.vocabulary().bits() & !requested;
+        assert_eq!(
+            err,
+            AUTHORITY_MISSING_RIGHT.with_detail(expected_missing as u32)
+        );
+        assert!(args.produced()[0].is_none(), "the refusal produced nothing");
+
+        // A handle narrowed below DUPLICATE cannot derive at all: the
+        // declaration's `Any(DUPLICATE)` requirement, applied through
+        // dispatch.
+        let no_dup = Rights::from_bits_retain(Rights::JOB_CREATE_JOB.bits());
+        // Mint such a handle directly (the kernel's narrow path allows it).
+        let job_obj = kernel
+            .resolve_handle(caller.process, handles[0])
+            .expect("root")
+            .2
+            .expect("named");
+        let pinned = kernel
+            .mint_handle(
+                caller.process,
+                job_obj,
+                ObjType::JOB,
+                no_dup,
+                crate::handle::Link::NONE,
+            )
+            .expect("minted");
+        let mut args = SysArgs::new()
+            .with_handle(0, pinned)
+            .with_rights_request(no_dup.bits());
+        let err = kernel
+            .dispatch(caller, handle_duplicate::ID, &mut args)
+            .expect_err("no DUPLICATE right");
+        assert_eq!(
+            err,
+            AUTHORITY_MISSING_RIGHT.with_detail(Rights::DUPLICATE.bits() as u32)
+        );
+        assert!(args.produced()[0].is_none());
+    }
+
+    #[test]
+    fn process_create_creates_under_the_job_and_returns_both_handles() {
+        let (mut kernel, caller, handles) = booted();
+        let mut args = SysArgs::new().with_handle(0, handles[0]);
+        kernel
+            .dispatch(caller, process_create::ID, &mut args)
+            .expect("created");
+        let child = args.produced()[0].expect("process handle");
+        let vmar = args.produced()[1].expect("vmar handle");
+        let (ty, _, child_obj) = kernel.resolve_handle(caller.process, child).expect("live");
+        assert_eq!(ty, ObjType::PROCESS);
+        let (ty, _, _) = kernel.resolve_handle(caller.process, vmar).expect("live");
+        assert_eq!(ty, ObjType::VMAR);
+        let _ = child_obj;
+
+        // The creator paid two objects on top of the bootstrap four.
+        assert_eq!(
+            kernel
+                .process_record(caller.process)
+                .expect("payer")
+                .charged_objects(),
+            6
+        );
+    }
+
+    #[test]
+    fn process_create_refuses_wrong_type_missing_right_and_quota_without_producing() {
+        // Wide handles, tight objects: the flood below must hit the OBJECT
+        // quota, not the caller's handle bound. The bootstrap layout is
+        // fixed, so the root-job handle is slot 0 at generation 1.
+        let (mut kernel, caller) = Kernel::boot(ProcessLimits {
+            max_handles: 16,
+            max_objects: 12,
+        })
+        .expect("boot");
+        let handles = [
+            Handle::from_raw(0, 1),
+            Handle::from_raw(1, 1),
+            Handle::from_raw(2, 1),
+            Handle::from_raw(3, 1),
+        ];
+
+        // The `type` escape: a THREAD handle offered as the job operand.
+        let mut args = SysArgs::new().with_handle(0, handles[3]);
+        let err = kernel
+            .dispatch(caller, process_create::ID, &mut args)
+            .expect_err("wrong type");
+        assert!(
+            err != AUTHORITY_REVOKED,
+            "a tagged rights refusal, not a revoke"
+        );
+        assert!(args.produced()[0].is_none() && args.produced()[1].is_none());
+
+        // The `rights` escape: a narrowed job handle without
+        // JOB_CREATE_PROCESS.
+        let without = Rights::from_bits_retain(
+            sol_abi::ObjType::JOB.vocabulary().bits() & !Rights::JOB_CREATE_PROCESS.bits(),
+        );
+        let job_obj = kernel
+            .resolve_handle(caller.process, handles[0])
+            .expect("root")
+            .2
+            .expect("named");
+        let pinned = kernel
+            .mint_handle(
+                caller.process,
+                job_obj,
+                ObjType::JOB,
+                without,
+                crate::handle::Link::NONE,
+            )
+            .expect("minted");
+        let mut args = SysArgs::new().with_handle(0, pinned);
+        let err = kernel
+            .dispatch(caller, process_create::ID, &mut args)
+            .expect_err("missing right");
+        assert_eq!(
+            err,
+            AUTHORITY_MISSING_RIGHT.with_detail(Rights::JOB_CREATE_PROCESS.bits() as u32)
+        );
+        assert!(args.produced()[0].is_none() && args.produced()[1].is_none());
+        assert_eq!(
+            kernel
+                .process_record(caller.process)
+                .expect("payer")
+                .charged_objects(),
+            4,
+            "the refused call charged nothing"
+        );
+
+        // The quota path: flood until a spawn refuses; the kernel stays
+        // consistent and nothing is produced.
+        let mut spawned = 0;
+        loop {
+            let mut args = SysArgs::new().with_handle(0, handles[0]);
+            match kernel.dispatch(caller, process_create::ID, &mut args) {
+                Ok(()) => spawned += 1,
+                Err(err) => {
+                    assert_eq!(err, RESOURCE_QUOTA_EXHAUSTED.with_detail(12));
+                    assert!(args.produced()[0].is_none() && args.produced()[1].is_none());
+                    break;
+                }
+            }
+            assert!(spawned < 50, "the quota never refused");
+        }
+        assert!(spawned >= 1, "at least one spawn fits the generous quota");
+    }
+
+    #[test]
+    fn thread_create_and_thread_start_walk_the_spine_through_the_declaration() {
+        let (mut kernel, caller, handles) = booted();
+
+        // A child process, then a thread of it.
+        let mut args = SysArgs::new().with_handle(0, handles[0]);
+        kernel
+            .dispatch(caller, process_create::ID, &mut args)
+            .expect("child");
+        let child = args.produced()[0].expect("process handle");
+
+        let mut args = SysArgs::new().with_handle(0, child);
+        kernel
+            .dispatch(caller, thread_create::ID, &mut args)
+            .expect("thread");
+        let thread = args.produced()[0].expect("thread handle");
+
+        // thread_start on the fresh thread: Initial -> Ready.
+        call1(&mut kernel, caller, thread_start::ID, thread).expect("started");
+
+        // Starting it again: the `state` escape, refused with the state tag.
+        let err =
+            call1(&mut kernel, caller, thread_start::ID, thread).expect_err("already started");
+        assert_eq!(err, ARGUMENT_INVALID_FIELD.with_detail(STATE_STARTED));
+
+        // A narrowed thread handle without THREAD_START is refused by the
+        // declaration's requirement.
+        let without = Rights::from_bits_retain(
+            sol_abi::ObjType::THREAD.vocabulary().bits() & !Rights::THREAD_START.bits(),
+        );
+        let (_, _, thread_obj) = kernel.resolve_handle(caller.process, thread).expect("live");
+        let pinned = kernel
+            .mint_handle(
+                caller.process,
+                thread_obj.expect("named"),
+                ObjType::THREAD,
+                without,
+                crate::handle::Link::NONE,
+            )
+            .expect("minted");
+        let err =
+            call1(&mut kernel, caller, thread_start::ID, pinned).expect_err("no THREAD_START");
+        assert_eq!(
+            err,
+            AUTHORITY_MISSING_RIGHT.with_detail(Rights::THREAD_START.bits() as u32)
+        );
+    }
+
+    #[test]
+    fn thread_exit_exits_the_caller_and_the_last_thread_exits_its_process() {
+        let (mut kernel, caller, handles) = booted();
+
+        // A child with one thread; the CHILD dispatches thread_exit from
+        // that thread.
+        let mut args = SysArgs::new().with_handle(0, handles[0]);
+        kernel
+            .dispatch(caller, process_create::ID, &mut args)
+            .expect("child");
+        let child = args.produced()[0].expect("process handle");
+        let mut args = SysArgs::new().with_handle(0, child);
+        kernel
+            .dispatch(caller, thread_create::ID, &mut args)
+            .expect("thread");
+        let child_thread = args.produced()[0].expect("thread handle");
+        let child_obj = kernel
+            .resolve_handle(caller.process, child)
+            .expect("live")
+            .2
+            .expect("named");
+        let child_thread_id = kernel
+            .resolve_handle(caller.process, child_thread)
+            .expect("live")
+            .2
+            .expect("named");
+        let child_caller = Caller {
+            process: child_obj,
+            thread: child_thread_id,
+        };
+
+        // The child's thread exits with code 42 — its process follows.
+        let mut args = SysArgs::new().with_word(0, 42);
+        kernel
+            .dispatch(child_caller, thread_exit::ID, &mut args)
+            .expect("the thread exits");
+        let child_obj = kernel
+            .resolve_handle(caller.process, child)
+            .expect("the tombstone is still referenced")
+            .2
+            .expect("named");
+        assert_eq!(
+            kernel.process_record(child_obj).expect("tombstone").state(),
+            crate::process::ProcessState::Exited { code: 42 }
+        );
+
+        // The boot process exits itself with process_exit. Its own handle
+        // release unwinds it entirely — the self-handle and the thread's
+        // structural link die in the same drain, so nothing is left to
+        // probe: the kernel ends empty.
+        let mut args = SysArgs::new().with_word(0, 7);
+        kernel
+            .dispatch(caller, process_exit::ID, &mut args)
+            .expect("the boot process exits");
+        assert_eq!(
+            kernel.live_objects(),
+            0,
+            "the whole tree unwound with its root process"
+        );
+        let _ = (PROCESS_STATE_EXITED, THREAD_STATE_EXITED);
+    }
+
+    #[test]
+    fn process_exit_refuses_a_dead_process_handle_without_touching_anything() {
+        let (mut kernel, caller, handles) = booted();
+        let mut args = SysArgs::new().with_handle(0, handles[0]);
+        kernel
+            .dispatch(caller, process_create::ID, &mut args)
+            .expect("child");
+        let child = args.produced()[0].expect("process handle");
+        let child_obj = kernel
+            .resolve_handle(caller.process, child)
+            .expect("live")
+            .2
+            .expect("named");
+        kernel.kill_process(child_obj).expect("killed");
+
+        // thread_create on the killed process: the `state` escape — the
+        // authority to act on a live process is gone.
+        let mut args = SysArgs::new().with_handle(0, child);
+        let err = kernel
+            .dispatch(caller, thread_create::ID, &mut args)
+            .expect_err("the process is dead");
+        assert_eq!(err.code, AUTHORITY_REVOKED.code);
+        assert!(args.produced()[0].is_none(), "the refusal produced nothing");
+    }
+
+    #[test]
+    fn job_create_grows_the_tree_only_downward_through_the_declaration() {
+        let (mut kernel, caller, handles) = booted();
+
+        // A child job under the root job.
+        let mut args = SysArgs::new().with_handle(0, handles[0]);
+        kernel
+            .dispatch(caller, job_create::ID, &mut args)
+            .expect("child job");
+        let child_job = args.produced()[0].expect("job handle");
+        let (ty, _, job_obj) = kernel
+            .resolve_handle(caller.process, child_job)
+            .expect("live");
+        assert_eq!(ty, ObjType::JOB);
+
+        // A process under the NEW job (the tree grows through handles).
+        let mut args = SysArgs::new().with_handle(0, child_job);
+        kernel
+            .dispatch(caller, process_create::ID, &mut args)
+            .expect("under the new job");
+        let child = args.produced()[0].expect("process handle");
+        let child_obj = kernel
+            .resolve_handle(caller.process, child)
+            .expect("live")
+            .2
+            .expect("named");
+        assert_eq!(
+            kernel.process_record(child_obj).expect("child").job(),
+            job_obj.expect("named"),
+            "the child process hangs off the new job"
+        );
+
+        // A narrowed job handle without JOB_CREATE_JOB is refused by the
+        // declaration's requirement, naming the missing bit.
+        let without = Rights::from_bits_retain(
+            sol_abi::ObjType::JOB.vocabulary().bits() & !Rights::JOB_CREATE_JOB.bits(),
+        );
+        let pinned = kernel
+            .mint_handle(
+                caller.process,
+                job_obj.expect("named"),
+                ObjType::JOB,
+                without,
+                crate::handle::Link::NONE,
+            )
+            .expect("minted");
+        let mut args = SysArgs::new().with_handle(0, pinned);
+        let err = kernel
+            .dispatch(caller, job_create::ID, &mut args)
+            .expect_err("no JOB_CREATE_JOB");
+        assert_eq!(
+            err,
+            AUTHORITY_MISSING_RIGHT.with_detail(Rights::JOB_CREATE_JOB.bits() as u32)
+        );
+        assert!(args.produced()[0].is_none());
+    }
+
+    #[test]
+    fn a_stale_operand_refuses_at_dispatch_exactly_like_the_table_does() {
+        let (mut kernel, caller, handles) = booted();
+        call1(&mut kernel, caller, handle_close::ID, handles[2]).expect("closed");
+        // Generation 0 names nothing.
+        let err = call1(
+            &mut kernel,
+            caller,
+            handle_close::ID,
+            Handle::from_raw(handles[2].index(), 0),
+        )
+        .expect_err("generation 0");
+        assert_eq!(err.code, sol_abi::AUTHORITY_MISSING_CAPABILITY.code);
+        // An index outside the table is an argument error.
+        let err = call1(
+            &mut kernel,
+            caller,
+            handle_close::ID,
+            Handle::from_raw(999, 1),
+        )
+        .expect_err("outside");
+        assert_eq!(err, ARG_INVALID.with_detail(999));
+        let _ = (INTERNAL_CORRUPT_STATE, AUTHORITY_MISSING_CAPABILITY);
+    }
+}

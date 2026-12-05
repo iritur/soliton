@@ -16,8 +16,15 @@
 #[cfg(test)]
 extern crate std;
 
+pub mod dispatch;
 pub mod handle;
 pub mod ipc;
+pub mod job;
+pub mod kernel;
 pub mod koid;
+pub mod object;
+pub mod process;
+pub mod thread;
+pub mod vmar;
 
 pub use handle::{Handle, HandleTable};

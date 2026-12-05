@@ -42,6 +42,8 @@ use sol_abi::{
     AUTHORITY_REVOKED, ObjType, RESOURCE_QUOTA_EXHAUSTED, Rights, SolError,
 };
 
+use crate::koid::KoId;
+
 /// A generation-carrying handle value (§3.3).
 ///
 /// `index` names a slot of one process's table; `generation` names the
@@ -94,6 +96,75 @@ impl Handle {
 /// derivation parent to be revoked through.
 const NO_PARENT: u32 = u32::MAX;
 
+/// Where a derivation parent lives: a slot of one table, with that table's
+/// occupant generation at duplicate time.
+///
+/// `owner` is `None` when the parent lives in *this* table — every wave-1
+/// link, and every standalone use. The kernel's tables carry `Some(owner)`:
+/// a copy made for transfer is a child of the handle it came from (§3.2),
+/// and that handle lives in the granting process's table, so a revoke must
+/// reach across tables (the kernel's revoke walks them).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Link {
+    /// The process whose table holds the parent handle; `None` = this table.
+    pub(crate) owner: Option<KoId>,
+    /// The parent handle's slot.
+    pub(crate) slot: u32,
+    /// The parent slot's generation when the link was made.
+    pub(crate) generation: u32,
+}
+
+impl Link {
+    /// A link to slot `slot` of *this* table.
+    pub(crate) const fn local(slot: u32, generation: u32) -> Self {
+        Self {
+            owner: None,
+            slot,
+            generation,
+        }
+    }
+
+    /// "Created, not derived."
+    pub(crate) const NONE: Self = Self {
+        owner: None,
+        slot: NO_PARENT,
+        generation: 0,
+    };
+
+    /// Whether the link names a real parent (as opposed to [`Link::NONE`]).
+    pub(crate) const fn is_linked(self) -> bool {
+        self.slot != NO_PARENT
+    }
+}
+
+/// One handle released from a table: what it named, what it carried, and
+/// the derivation lineage it sat on.
+///
+/// `close` and the kernel's take path both produce this: the kernel needs
+/// the object reference and the lineage to keep reference counts and
+/// revocation correct across tables; a standalone `close` only discards it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct RemovedHandle {
+    /// The kernel object the handle named, when the table knows one
+    /// (kernel-minted handles always do; standalone `insert` mints handles
+    /// whose object lives outside this table's model).
+    pub(crate) obj: Option<KoId>,
+    /// The object type every use was checked against.
+    pub(crate) ty: ObjType,
+    /// The rights mask the handle carried.
+    pub(crate) rights: Rights,
+    /// The derivation lineage the handle sat on — a child of the handle it
+    /// was duplicated from, possibly in another table.
+    pub(crate) lineage: Link,
+    /// The generation of the slot the handle occupied — what a revoke's
+    /// dead-set records, so descendants' links can be matched against the
+    /// dying slot exactly.
+    pub(crate) slot_generation: u32,
+    /// The slot the handle occupied — the absolute location a revoke's
+    /// dead-set records alongside the generation.
+    pub(crate) slot: u32,
+}
+
 /// One table slot. Copy-out, then validate (§3.4): nothing here is shared
 /// between cores, and every accessor copies the fields out before deciding.
 #[derive(Clone, Copy)]
@@ -106,15 +177,18 @@ struct Slot {
     /// The object type every use of this handle is checked against.
     /// Meaningless while `!occupied` (`EMPTY`'s placeholder is never read).
     obj: ObjType,
+    /// The kernel object this handle names, when the table was minted by
+    /// the kernel. `None` only for standalone-minted handles
+    /// ([`HandleTable::insert`]), whose object is outside this table's
+    /// model; the kernel never mints through that path.
+    obj_id: Option<KoId>,
     /// The rights mask, always a subset of `obj`'s vocabulary — kept by
     /// checking every stored mask through `ObjType::valid_rights` at mint.
     rights: Rights,
-    /// Derivation parent: the slot this handle was duplicated from, with the
-    /// parent's generation at duplicate time. The link stays valid only while
-    /// that slot still holds that occupant, which is what makes revocation
-    /// reach exactly the descendants and nothing else.
-    parent: u32,
-    parent_generation: u32,
+    /// Derivation parent. The link stays valid only while that slot still
+    /// holds that occupant, which is what makes revocation reach exactly
+    /// the descendants and nothing else.
+    parent: Link,
 }
 
 impl Slot {
@@ -124,9 +198,9 @@ impl Slot {
         generation: 0,
         occupied: false,
         obj: ObjType::PROCESS,
+        obj_id: None,
         rights: Rights::EMPTY,
-        parent: NO_PARENT,
-        parent_generation: 0,
+        parent: Link::NONE,
     };
 }
 
@@ -135,6 +209,7 @@ impl Slot {
 ///
 /// The `unsafe`-free guarantee is module policy (`#![deny(unsafe_code)]`
 /// above); the crate itself stays on the ADR-001 allow-list for later slices.
+#[derive(Clone, Copy)]
 pub struct HandleTable<const CAPACITY: usize> {
     slots: [Slot; CAPACITY],
 }
@@ -197,6 +272,18 @@ impl<const CAPACITY: usize> HandleTable<CAPACITY> {
         (self.slots[index].obj, self.slots[index].rights)
     }
 
+    /// Read everything a live handle carries, including the kernel object it
+    /// names. The kernel's dispatch and refcount paths resolve through here;
+    /// standalone callers see [`HandleTable::lookup`].
+    #[must_use]
+    const fn entry_full(&self, index: usize) -> (ObjType, Rights, Option<KoId>) {
+        (
+            self.slots[index].obj,
+            self.slots[index].rights,
+            self.slots[index].obj_id,
+        )
+    }
+
     /// First free slot, scanned from zero. First-fit keeps the choice
     /// deterministic without an allocator; the reversal condition is the
     /// measured claim: if handle allocation ever shows up in a profile, switch
@@ -214,22 +301,29 @@ impl<const CAPACITY: usize> HandleTable<CAPACITY> {
 
     /// Mint a handle in slot `index` for `obj`/`rights`, bumping the slot's
     /// generation first so every value minted by the previous occupant goes
-    /// stale at once. Generations start at `1`; `0` stays unmintable.
+    /// stale at once. Generations start at `1`; `0` stays unmintable — a slot
+    /// whose generation has wrapped through `u32::MAX` skips `0` and continues
+    /// at `1`, so a value carrying generation `0` can never resolve even after
+    /// four billion re-mints.
     const fn mint(
         &mut self,
         index: usize,
         obj: ObjType,
         rights: Rights,
-        parent: u32,
-        parent_gen: u32,
+        obj_id: Option<KoId>,
+        parent: Link,
     ) -> Handle {
-        self.slots[index].generation += 1;
+        let mut generation = self.slots[index].generation.wrapping_add(1);
+        if generation == 0 {
+            generation = 1;
+        }
+        self.slots[index].generation = generation;
         self.slots[index].occupied = true;
         self.slots[index].obj = obj;
+        self.slots[index].obj_id = obj_id;
         self.slots[index].rights = rights;
         self.slots[index].parent = parent;
-        self.slots[index].parent_generation = parent_gen;
-        Handle::from_raw(index as u32, self.slots[index].generation)
+        Handle::from_raw(index as u32, generation)
     }
 
     /// Create a root handle (no derivation parent) for `obj` carrying
@@ -246,7 +340,52 @@ impl<const CAPACITY: usize> HandleTable<CAPACITY> {
             return Err(AUTHORITY_MISSING_RIGHT.with_detail(offending.bits() as u32));
         }
         let index = self.first_free()?;
-        Ok(self.mint(index, obj, rights, NO_PARENT, 0))
+        Ok(self.mint(index, obj, rights, None, Link::NONE))
+    }
+
+    /// Mint a handle naming the kernel object `obj_id`, sitting on `parent`
+    /// — the crate-internal path for handles whose lineage points at a
+    /// handle in another table (a copy made for transfer, §3.2). The mask
+    /// must already be within the type's vocabulary: the kernel mints
+    /// masks it got from the object type's defaults or from an existing
+    /// handle, never from raw caller bits.
+    pub(crate) fn mint_linked_internal(
+        &mut self,
+        obj: ObjType,
+        rights: Rights,
+        obj_id: KoId,
+        parent: Link,
+    ) -> Result<Handle, SolError> {
+        let index = self.first_free()?;
+        Ok(self.mint(index, obj, rights, Some(obj_id), parent))
+    }
+
+    /// Derive a child handle of `src` naming the kernel object `obj_id,
+    /// with `parent` naming the source handle wherever it lives.
+    ///
+    /// The one derivation path: the public [`HandleTable::duplicate`] calls
+    /// it with a local link and no object, the kernel's cross-process paths
+    /// pass the source handle's owner. Checks run in this order, and none of
+    /// them stores anything: `src` must resolve; the source must carry
+    /// `DUPLICATE`; the request must be a subset of the source's mask.
+    pub(crate) fn mint_child_internal(
+        &mut self,
+        src: Handle,
+        requested: Rights,
+        obj_id: Option<KoId>,
+        parent: Link,
+    ) -> Result<Handle, SolError> {
+        let index = self.resolve(src)?;
+        let slot = self.slots[index];
+        if !slot.rights.contains(Rights::DUPLICATE) {
+            return Err(AUTHORITY_MISSING_RIGHT.with_detail(Rights::DUPLICATE.bits() as u32));
+        }
+        let Some(narrowed) = slot.rights.narrow(requested) else {
+            let missing = Rights::from_bits_retain(requested.bits() & !slot.rights.bits());
+            return Err(AUTHORITY_MISSING_RIGHT.with_detail(missing.bits() as u32));
+        };
+        let free = self.first_free()?;
+        Ok(self.mint(free, slot.obj, narrowed, obj_id, parent))
     }
 
     /// Derive a child handle of `src` carrying `requested` rights.
@@ -261,17 +400,12 @@ impl<const CAPACITY: usize> HandleTable<CAPACITY> {
     /// by construction — no separate per-type check is needed here.
     pub fn duplicate(&mut self, src: Handle, requested: Rights) -> Result<Handle, SolError> {
         let index = self.resolve(src)?;
-        let (_, rights) = self.entry(index);
-        if !rights.contains(Rights::DUPLICATE) {
-            return Err(AUTHORITY_MISSING_RIGHT.with_detail(Rights::DUPLICATE.bits() as u32));
-        }
-        let Some(narrowed) = rights.narrow(requested) else {
-            let missing = Rights::from_bits_retain(requested.bits() & !rights.bits());
-            return Err(AUTHORITY_MISSING_RIGHT.with_detail(missing.bits() as u32));
-        };
-        let slot = self.slots[index];
-        let free = self.first_free()?;
-        Ok(self.mint(free, slot.obj, narrowed, index as u32, slot.generation))
+        self.mint_child_internal(
+            src,
+            requested,
+            None,
+            Link::local(index as u32, self.slots[index].generation),
+        )
     }
 
     /// Read the type and rights a live handle carries.
@@ -286,6 +420,15 @@ impl<const CAPACITY: usize> HandleTable<CAPACITY> {
         }
     }
 
+    /// Read the type, rights and kernel object a live handle carries.
+    pub(crate) fn lookup_full(
+        &self,
+        handle: Handle,
+    ) -> Result<(ObjType, Rights, Option<KoId>), SolError> {
+        let index = self.resolve(handle)?;
+        Ok(self.entry_full(index))
+    }
+
     /// Close one handle, releasing exactly its kernel reference (§3.3).
     ///
     /// Closing does not cascade: derivation children survive, re-linked to
@@ -295,6 +438,16 @@ impl<const CAPACITY: usize> HandleTable<CAPACITY> {
     /// the dead value keeps resolving to "revoked" (never to the next
     /// occupant) for the diagnostics' sake.
     pub fn close(&mut self, handle: Handle) -> Result<(), SolError> {
+        self.splice_remove(handle)?;
+        Ok(())
+    }
+
+    /// [`HandleTable::close`], returning what the closed handle named: the
+    /// kernel's close path needs the object reference and the lineage. Only
+    /// *local* children are re-linked here — a child whose parent lives in
+    /// another table is the kernel's business, because this table cannot see
+    /// it ([`RemovedHandle::lineage`] carries the link out).
+    pub(crate) fn splice_remove(&mut self, handle: Handle) -> Result<RemovedHandle, SolError> {
         let index = self.resolve(handle)?;
         let slot = self.slots[index];
         // Splice the children to their grandparent before the slot dies, so
@@ -306,41 +459,148 @@ impl<const CAPACITY: usize> HandleTable<CAPACITY> {
         while i < CAPACITY {
             let child = self.slots[i];
             if child.occupied
-                && child.parent == index as u32
-                && child.parent_generation == slot.generation
+                && child.parent.owner.is_none()
+                && child.parent.slot == index as u32
+                && child.parent.generation == slot.generation
             {
                 self.slots[i].parent = slot.parent;
-                self.slots[i].parent_generation = slot.parent_generation;
             }
             i += 1;
         }
         self.slots[index].occupied = false;
-        Ok(())
+        Ok(RemovedHandle {
+            obj: slot.obj_id,
+            ty: slot.obj,
+            rights: slot.rights,
+            lineage: slot.parent,
+            slot_generation: slot.generation,
+            slot: index as u32,
+        })
+    }
+
+    /// Take a live handle out of the table *without* re-linking its local
+    /// children — the transfer and revoke path. The handle's slot is dead
+    /// from here on; children keep pointing at it, so the kernel's revoke
+    /// waves still reach them through [`RemovedHandle::lineage`], and a
+    /// `close`-like splice would wrongly detach them from the dying lineage.
+    pub(crate) fn take(&mut self, handle: Handle) -> Result<RemovedHandle, SolError> {
+        let index = self.resolve(handle)?;
+        let slot = self.slots[index];
+        self.slots[index].occupied = false;
+        Ok(RemovedHandle {
+            obj: slot.obj_id,
+            ty: slot.obj,
+            rights: slot.rights,
+            lineage: slot.parent,
+            slot_generation: slot.generation,
+            slot: index as u32,
+        })
+    }
+
+    /// The exact handle value of a live slot, or `None` — what tests use
+    /// to walk a table without guessing generations.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn live_slot(&self, index: usize) -> Option<Handle> {
+        let slot = self.slots.get(index)?;
+        slot.occupied
+            .then(|| Handle::from_raw(index as u32, slot.generation))
+    }
+
+    /// Empty the whole table, returning every live handle as a record — the
+    /// process-exit path, where every handle the process holds is released
+    /// at once. No splicing: the table dies here, so lineage links are
+    /// irrelevant (nothing will resolve them afterwards).
+    pub(crate) fn take_all(&mut self) -> (u32, [Option<RemovedHandle>; CAPACITY]) {
+        let mut records = [const { None }; CAPACITY];
+        let mut n = 0;
+        let mut i = 0;
+        while i < CAPACITY {
+            if self.slots[i].occupied {
+                let slot = self.slots[i];
+                self.slots[i].occupied = false;
+                records[n] = Some(RemovedHandle {
+                    obj: slot.obj_id,
+                    ty: slot.obj,
+                    rights: slot.rights,
+                    lineage: slot.parent,
+                    slot_generation: slot.generation,
+                    slot: i as u32,
+                });
+                n += 1;
+            }
+            i += 1;
+        }
+        (n as u32, records)
+    }
+
+    /// One wave of a kernel-wide revoke: free every live handle whose
+    /// lineage names a dead slot, returning the records via `freed`.
+    ///
+    /// `table_owner` resolves `Link.owner == None` links (this table) to
+    /// their absolute location; `is_dead` answers for absolute
+    /// `(owner, slot, generation)` triples. Called in waves by the kernel's
+    /// revoke until a wave frees nothing — the loop runs at most
+    /// derivation-depth + 1 times and cannot recurse.
+    pub(crate) fn reclaim_dead(
+        &mut self,
+        table_owner: KoId,
+        is_dead: &mut impl FnMut(Option<KoId>, u32, u32) -> bool,
+        freed: &mut [Option<RemovedHandle>; CAPACITY],
+    ) -> u32 {
+        let mut count = 0;
+        let mut i = 0;
+        while i < CAPACITY {
+            let slot = self.slots[i];
+            if slot.occupied
+                && slot.parent.is_linked()
+                && is_dead(
+                    slot.parent.owner.or(Some(table_owner)),
+                    slot.parent.slot,
+                    slot.parent.generation,
+                )
+            {
+                self.slots[i].occupied = false;
+                freed[count] = Some(RemovedHandle {
+                    obj: slot.obj_id,
+                    ty: slot.obj,
+                    rights: slot.rights,
+                    lineage: slot.parent,
+                    slot_generation: slot.generation,
+                    slot: i as u32,
+                });
+                count += 1;
+            }
+            i += 1;
+        }
+        count as u32
     }
 
     /// Revoke a handle and every derivation descendant of it (§3.2, F A20).
     ///
-    /// Iterative by construction: the root is freed, then full-table waves
-    /// free any live handle whose parent link names a slot that died in this
-    /// revoke (empty, generation still matching the recorded link — exactly
-    /// the slots killed here, since `close` re-links children away and
-    /// re-minting bumps the generation). Each wave frees one more derivation
-    /// level, so the loop runs at most derivation-depth + 1 times and cannot
-    /// recurse. Returns the number of handles revoked (always `>= 1`).
+    /// Iterative by construction: the root is taken (no splice — the lineage
+    /// must stay reachable), then full-table waves free any live handle whose
+    /// parent link names a slot that died in this revoke (empty, generation
+    /// still matching the recorded link — exactly the slots killed here,
+    /// since `close` re-links children away and re-minting bumps the
+    /// generation). Each wave frees one more derivation level, so the loop
+    /// runs at most derivation-depth + 1 times and cannot recurse. Returns
+    /// the number of handles revoked (always `>= 1`). Links into *other*
+    /// tables (`owner: Some`) are not this table's to free — the kernel's
+    /// revoke walks every table and the in-flight records.
     pub fn revoke(&mut self, root: Handle) -> Result<u32, SolError> {
-        let root_index = self.resolve(root)?;
-        self.slots[root_index].occupied = false;
+        self.take(root)?;
         let mut revoked = 1;
         loop {
             let mut freed_a_level = false;
             let mut i = 0;
             while i < CAPACITY {
                 let slot = self.slots[i];
-                if slot.occupied && slot.parent != NO_PARENT {
-                    let parent_index = slot.parent as usize;
+                if slot.occupied && slot.parent.is_linked() && slot.parent.owner.is_none() {
+                    let parent_index = slot.parent.slot as usize;
                     if let Some(parent) = self.slots.get(parent_index)
                         && !parent.occupied
-                        && parent.generation == slot.parent_generation
+                        && parent.generation == slot.parent.generation
                     {
                         self.slots[i].occupied = false;
                         revoked += 1;

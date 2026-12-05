@@ -1,0 +1,1724 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! The kernel: the object table, its per-kind pools, and the one place
+//! where references are counted (§3.2, M1 1.3).
+//!
+//! [`Kernel`] owns one fixed-capacity pool per object kind plus the
+//! [`ObjectTable`] that names them. Everything a caller can do to kernel
+//! state — create, mint a handle, drop a handle, transfer, exit, kill — is
+//! a method here, because every one of those steps moves a reference count,
+//! and the count is only correct if it moves at exactly one choke point.
+//!
+//! Rules this module exists to enforce (§3.2, F A20/A21, ADR-028):
+//!
+//! - **Create and mint are separate steps, always adjacent.** A fresh
+//!   object holds no reference; the create path mints the first handle (or
+//!   adds the structural link) back-to-back, and a failure after the alloc
+//!   destroys the object again — a refused call changes nothing.
+//! - **The creator pays.** Every object records the process charged for it;
+//!   the charge is checked against that process's quota *before* anything
+//!   is allocated, and refunded at destruction — even after the payer
+//!   exited (its tombstone record keeps the counter).
+//! - **Structural references mirror the tree.** A child job holds one
+//!   reference on its parent, a process on its job and on its root Vmar, a
+//!   thread on its process. They are added at creation and released at
+//!   destruction — never at exit, which is why a tombstone survives while
+//!   its threads are referenced.
+//! - **Destruction is a queue, not a stack.** `drain` destroys
+//!   lowest-index-first until quiet; a destructor that releases the last
+//!   reference of a dependency queues it for the same loop. Kill cascades
+//!   of any depth cost no call stack.
+//! - **A revoke crosses every table.** Wave-1 revoke handled one table;
+//!   here the dead slots are recorded absolutely (owner, slot, generation)
+//!   and waves run over every process's table and every in-flight transfer
+//!   until nothing more dies — a copy transferred to another process is
+//!   still a child (§3.2), and its death is the point of the exercise.
+//!
+//! Capacities are the M1 skeleton's generous constants; they move into the
+//! kernel profile configuration (`17-architecture.md` §3.9) when sol-core
+//! links into the boot binary.
+//!
+//! Status: M1 1.3 (`docs/plan/21-roadmap.md`); the IPC object kinds
+//! (channels, ports, events, futexes — `ipc`) and the syscall dispatcher
+//! join in the integration slice.
+
+#![deny(unsafe_code)]
+
+use core::result::Result;
+use sol_abi::{
+    ARGUMENT_INVALID_FIELD, AUTHORITY_MISSING_RIGHT, AUTHORITY_REVOKED, INTERNAL_CORRUPT_STATE,
+    ObjType, RESOURCE_QUOTA_EXHAUSTED, Rights, SolError,
+};
+
+use crate::handle::{Handle, Link, RemovedHandle};
+use crate::job::{JOB_CHILDREN, JOB_PROCESSES, Job};
+use crate::koid::KoId;
+use crate::object::{ObjSnapshot, ObjectTable};
+use crate::process::{PROCESS_KILLED, Process, ProcessLimits, ProcessState};
+use crate::thread::{Thread, ThreadState};
+use crate::vmar::Vmar;
+
+/// Object-table capacity: every object of every kind, at once.
+pub const OBJECTS: usize = 256;
+/// Job pool capacity.
+pub const JOBS: usize = 32;
+/// Process pool capacity.
+pub const PROCESSES: usize = 64;
+/// Thread pool capacity.
+pub const THREADS: usize = 64;
+/// Vmar pool capacity.
+pub const VMARS: usize = 64;
+/// In-flight transfer records (handles travelling through a channel).
+pub const IN_FLIGHT: usize = 16;
+
+/// Every slot that can die in one revoke: every handle slot of every
+/// process, plus every in-flight record.
+const REVOKE_DEAD: usize = PROCESSES * crate::process::PROCESS_HANDLES + IN_FLIGHT;
+
+/// Who called the kernel: a process and one of its threads.
+///
+/// Explicit, never ambient (invariant I6's sibling rule for authority):
+/// the dispatcher receives a `Caller` from the entry path; nothing in
+/// sol-core holds a "current thread".
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Caller {
+    /// The calling process.
+    pub process: KoId,
+    /// The calling thread.
+    pub thread: KoId,
+}
+
+/// One handle travelling through a channel, out of any table.
+///
+/// The record holds the reference the handle held; [`Kernel::transfer_in`]
+/// mints it into the destination table (still a child of the lineage it
+/// came from), [`Kernel::discard_in_flight`] releases it when the message
+/// dies unread.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct InFlight {
+    obj: KoId,
+    ty: ObjType,
+    rights: Rights,
+    lineage: Link,
+}
+
+/// The kernel.
+pub struct Kernel {
+    objects: ObjectTable<OBJECTS>,
+    jobs: [Option<Job>; JOBS],
+    processes: [Option<Process>; PROCESSES],
+    threads: [Option<Thread>; THREADS],
+    vmars: [Option<Vmar>; VMARS],
+    in_flight: [Option<InFlight>; IN_FLIGHT],
+}
+
+impl Kernel {
+    /// Boot the kernel: a root job, an initial process (with a root Vmar and
+    /// one running thread), and the bootstrap handles in the initial
+    /// process's table — the minimal form of §3.8's bootstrap set: a handle
+    /// to the root job (to create under), to its own process, and to its
+    /// root Vmar. Nothing else is inherited (F A22): authority arrives by
+    /// grant, never by descent.
+    ///
+    /// The initial process pays for all four bootstrap objects, so its
+    /// object quota applies from the first `process_create`; `limits` must
+    /// leave room for them (four objects) or the boot refuses.
+    ///
+    /// Returns the kernel and the [`Caller`] of the initial thread.
+    pub fn boot(limits: ProcessLimits) -> Result<(Kernel, Caller), SolError> {
+        let mut kernel = Kernel {
+            objects: ObjectTable::new(),
+            jobs: [const { None }; JOBS],
+            processes: [const { None }; PROCESSES],
+            threads: [const { None }; THREADS],
+            vmars: [const { None }; VMARS],
+            in_flight: [const { None }; IN_FLIGHT],
+        };
+
+        // The initial process's identity must exist before anything can name
+        // it as payer; the slot is allocated first and its record completed
+        // below.
+        let placeholder = KoId::from_packed(0);
+        let process = kernel.objects.alloc(ObjType::PROCESS, 0, placeholder)?;
+        let job = kernel.objects.alloc(ObjType::JOB, 0, process)?;
+        let vmar = kernel.objects.alloc(ObjType::VMAR, 0, process)?;
+        let thread = kernel.objects.alloc(ObjType::THREAD, 0, process)?;
+        kernel.set_payer(process, process)?;
+
+        // Charge before placing anything: four objects, and the refusal (a
+        // limits set too small to boot with) must not leave a half-booted
+        // kernel behind.
+        let mut init = Process::new(process, job, limits);
+        for _ in 0..4 {
+            init.charge_object()?;
+        }
+
+        kernel.jobs[0] = Some(Job::new(None));
+        kernel.vmars[0] = Some(Vmar::new());
+        kernel.threads[0] = Some(Thread::new(process));
+        {
+            let record = &mut kernel.processes[0];
+            *record = Some(init);
+            let placed = record.as_mut().expect("just placed");
+            placed.set_vmar(vmar)?;
+            placed.add_thread(thread)?;
+        }
+        // The initial process is a member of the root job — without this
+        // listing, kill_job(root) skips it and its pinned handles keep every
+        // tombstone in the tree alive forever.
+        kernel.jobs[0]
+            .as_mut()
+            .expect("the root job was just placed")
+            .add_process(process)?;
+
+        // Structural references: process -> job, process -> vmar,
+        // thread -> process.
+        kernel.objects.add_ref(job)?;
+        kernel.objects.add_ref(vmar)?;
+        kernel.objects.add_ref(process)?;
+
+        // Bootstrap handles, full default rights (§3.2: creation grants the
+        // type's default set; only derivation narrows).
+        kernel.mint_handle(
+            process,
+            job,
+            ObjType::JOB,
+            ObjType::JOB.vocabulary(),
+            Link::NONE,
+        )?;
+        kernel.mint_handle(
+            process,
+            process,
+            ObjType::PROCESS,
+            ObjType::PROCESS.vocabulary(),
+            Link::NONE,
+        )?;
+        kernel.mint_handle(
+            process,
+            vmar,
+            ObjType::VMAR,
+            ObjType::VMAR.vocabulary(),
+            Link::NONE,
+        )?;
+        // The initial thread, too: an object nothing references would sit at
+        // refs == 0 forever — never queued for destruction — while its
+        // structural reference pins the process. Every created object is
+        // made reachable in the same breath (the dispatcher mints after
+        // every create; boot is no exception).
+        kernel.mint_handle(
+            process,
+            thread,
+            ObjType::THREAD,
+            ObjType::THREAD.vocabulary(),
+            Link::NONE,
+        )?;
+
+        Ok((kernel, Caller { process, thread }))
+    }
+
+    /// The boot process's identity, for callers that keep only the
+    /// [`Caller`].
+    #[must_use]
+    pub const fn boot_process(caller: &Caller) -> KoId {
+        caller.process
+    }
+
+    // ---- resolution ----
+
+    /// What a live handle names: its type, rights and kernel object.
+    pub(crate) fn resolve_handle(
+        &mut self,
+        owner: KoId,
+        handle: Handle,
+    ) -> Result<(ObjType, Rights, Option<KoId>), SolError> {
+        let process = self.process_record(owner)?;
+        process.table().lookup_full(handle)
+    }
+
+    /// Snapshot an object id, refusing stale identities as revoked
+    /// authority (a live handle should never name a dead object — the
+    /// reference counting would have kept it alive — so this refusal is a
+    /// kernel bug, reported as such).
+    fn snapshot(&self, id: KoId) -> Result<ObjSnapshot, SolError> {
+        self.objects
+            .snapshot(id)
+            .ok_or_else(|| INTERNAL_CORRUPT_STATE.with_detail(id.index()))
+    }
+
+    /// The process record for `id`, copied out.
+    pub(crate) fn process_record(&self, id: KoId) -> Result<Process, SolError> {
+        let snap = self.snapshot(id)?;
+        if snap.kind != ObjType::PROCESS {
+            return Err(INTERNAL_CORRUPT_STATE.with_detail(id.index()));
+        }
+        self.processes[snap.cell as usize].ok_or(INTERNAL_CORRUPT_STATE.with_detail(snap.cell))
+    }
+
+    /// Mutable process record.
+    fn process_mut(&mut self, id: KoId) -> Result<&mut Process, SolError> {
+        let snap = self.snapshot(id)?;
+        if snap.kind != ObjType::PROCESS {
+            return Err(INTERNAL_CORRUPT_STATE.with_detail(id.index()));
+        }
+        self.processes[snap.cell as usize]
+            .as_mut()
+            .ok_or(INTERNAL_CORRUPT_STATE.with_detail(snap.cell))
+    }
+
+    /// Fix a slot's payer (bootstrap only: the initial process pays for
+    /// itself, and its id did not exist when the slot was allocated).
+    fn set_payer(&mut self, id: KoId, payer: KoId) -> Result<(), SolError> {
+        self.objects.set_payer(id, payer)
+    }
+
+    // ---- the reference choke point ----
+
+    /// Mint a handle for `obj` into `owner`'s table, counting the
+    /// reference. The owner's handle quota is checked first; a refused
+    /// mint changes nothing.
+    pub(crate) fn mint_handle(
+        &mut self,
+        owner: KoId,
+        obj: KoId,
+        ty: ObjType,
+        rights: Rights,
+        parent: Link,
+    ) -> Result<Handle, SolError> {
+        {
+            let process = self.process_record(owner)?;
+            let bound = process.limits().effective_handles();
+            if process.table().live_handles() >= bound {
+                return Err(RESOURCE_QUOTA_EXHAUSTED.with_detail(bound));
+            }
+        }
+        self.objects.add_ref(obj)?;
+        let minted = self
+            .process_mut(owner)?
+            .table_mut()
+            .mint_linked_internal(ty, rights, obj, parent);
+        if minted.is_err() {
+            // The quota check precludes the capacity failure, but the
+            // rollback is the invariant: a refused mint releases the
+            // reference it took.
+            self.objects.release_ref(obj)?;
+            self.drain()?;
+        }
+        minted
+    }
+
+    /// Close a handle, releasing its reference and draining what dies with
+    /// it. Returns the record the kernel dropped (the dispatcher's
+    /// `handle_close` arm ignores it).
+    pub(crate) fn drop_handle(
+        &mut self,
+        owner: KoId,
+        handle: Handle,
+    ) -> Result<RemovedHandle, SolError> {
+        let record = self.process_mut(owner)?.table_mut().splice_remove(handle)?;
+        if let Some(obj) = record.obj {
+            self.objects.release_ref(obj)?;
+        }
+        self.drain()?;
+        Ok(record)
+    }
+
+    /// Release one reference; the caller drains. Private shortcut that
+    /// keeps the `INTERNAL` refusal on kernel bugs.
+    fn release(&mut self, obj: KoId) -> Result<(), SolError> {
+        self.objects.release_ref(obj)?;
+        Ok(())
+    }
+
+    // ---- creation (check, allocate, link, charge — in that order) ----
+
+    /// Create a child job under `parent`, charged to `creator`.
+    pub(crate) fn create_job(&mut self, creator: KoId, parent: KoId) -> Result<KoId, SolError> {
+        let creator_record = self.process_record(creator)?;
+        let parent_snap = self.snapshot(parent)?;
+        if parent_snap.kind != ObjType::JOB {
+            return Err(INTERNAL_CORRUPT_STATE.with_detail(parent.index()));
+        }
+        let parent_cell = parent_snap.cell as usize;
+        let parent_job =
+            self.jobs[parent_cell].ok_or(INTERNAL_CORRUPT_STATE.with_detail(parent_cell as u32))?;
+
+        // Every bound is checked before anything is allocated.
+        if !parent_job.has_child_room() {
+            return Err(RESOURCE_QUOTA_EXHAUSTED.with_detail(JOB_CHILDREN as u32));
+        }
+        if !creator_record.has_object_room() {
+            return Err(RESOURCE_QUOTA_EXHAUSTED.with_detail(creator_record.limits().max_objects));
+        }
+        if !self.objects.has_free() {
+            return Err(RESOURCE_QUOTA_EXHAUSTED.with_detail(OBJECTS as u32));
+        }
+        let Some(cell) = (0..JOBS).find(|i| self.jobs[*i].is_none()) else {
+            return Err(RESOURCE_QUOTA_EXHAUSTED.with_detail(JOBS as u32));
+        };
+
+        let job = self.objects.alloc(ObjType::JOB, cell as u32, creator)?;
+        self.jobs[cell] = Some(Job::new(Some(parent)));
+        self.jobs[parent_cell]
+            .as_mut()
+            .ok_or(INTERNAL_CORRUPT_STATE.with_detail(parent_cell as u32))?
+            .add_child(job)?;
+        // Structural: the child holds one reference on its parent.
+        self.objects.add_ref(parent)?;
+        self.process_mut(creator)?.charge_object()?;
+        Ok(job)
+    }
+
+    /// Create a process under `job` — with its root Vmar — charged to
+    /// `creator`. Returns `(process, vmar)`: the pair `process_create`
+    /// returns, per its declared signature.
+    pub(crate) fn create_process(
+        &mut self,
+        creator: KoId,
+        job: KoId,
+    ) -> Result<(KoId, KoId), SolError> {
+        let creator_record = self.process_record(creator)?;
+        let job_snap = self.snapshot(job)?;
+        if job_snap.kind != ObjType::JOB {
+            return Err(INTERNAL_CORRUPT_STATE.with_detail(job.index()));
+        }
+        let job_cell = job_snap.cell as usize;
+        let parent_job =
+            self.jobs[job_cell].ok_or(INTERNAL_CORRUPT_STATE.with_detail(job_cell as u32))?;
+
+        // Two objects (process and root Vmar) at once: both bounds checked
+        // up front, so a refusal leaves nothing behind.
+        if !parent_job.has_process_room() {
+            return Err(RESOURCE_QUOTA_EXHAUSTED.with_detail(JOB_PROCESSES as u32));
+        }
+        if creator_record.charged_objects() + 2 > creator_record.limits().max_objects {
+            return Err(RESOURCE_QUOTA_EXHAUSTED.with_detail(creator_record.limits().max_objects));
+        }
+        if self.objects.live_objects() + 2 > OBJECTS as u32 {
+            return Err(RESOURCE_QUOTA_EXHAUSTED.with_detail(OBJECTS as u32));
+        }
+        let Some(process_cell) = (0..PROCESSES).find(|i| self.processes[*i].is_none()) else {
+            return Err(RESOURCE_QUOTA_EXHAUSTED.with_detail(PROCESSES as u32));
+        };
+        let Some(vmar_cell) = (0..VMARS).find(|i| self.vmars[*i].is_none()) else {
+            return Err(RESOURCE_QUOTA_EXHAUSTED.with_detail(VMARS as u32));
+        };
+
+        let process = self
+            .objects
+            .alloc(ObjType::PROCESS, process_cell as u32, creator)?;
+        let vmar = self
+            .objects
+            .alloc(ObjType::VMAR, vmar_cell as u32, creator)?;
+        // A child process inherits its creator's limits (the template rule
+        // of §3.8; the manifest model refines it at WP 1.5).
+        let limits = creator_record.limits();
+        let mut record = Process::new(process, job, limits);
+        record.set_vmar(vmar)?;
+        self.processes[process_cell] = Some(record);
+        self.vmars[vmar_cell] = Some(Vmar::new());
+        self.jobs[job_cell]
+            .as_mut()
+            .ok_or(INTERNAL_CORRUPT_STATE.with_detail(job_cell as u32))?
+            .add_process(process)?;
+        // Structural: process -> job, process -> its root Vmar.
+        self.objects.add_ref(job)?;
+        self.objects.add_ref(vmar)?;
+        self.process_mut(creator)?.charge_object()?;
+        self.process_mut(creator)?.charge_object()?;
+        Ok((process, vmar))
+    }
+
+    /// Create a not-yet-running thread in `process`, charged to `creator`.
+    pub(crate) fn create_thread(&mut self, creator: KoId, process: KoId) -> Result<KoId, SolError> {
+        let creator_record = self.process_record(creator)?;
+        let snap = self.snapshot(process)?;
+        if snap.kind != ObjType::PROCESS {
+            return Err(INTERNAL_CORRUPT_STATE.with_detail(process.index()));
+        }
+        let target = self.processes[snap.cell as usize]
+            .ok_or(INTERNAL_CORRUPT_STATE.with_detail(snap.cell))?;
+        // The `state` escape (ADR-028 #10): an exited process takes no new
+        // threads, and the authority to act on a live one is gone.
+        if target.state() != ProcessState::Alive {
+            return Err(AUTHORITY_REVOKED.with_detail(process.index()));
+        }
+        if !target.has_thread_room() {
+            return Err(
+                RESOURCE_QUOTA_EXHAUSTED.with_detail(crate::process::PROCESS_THREADS as u32)
+            );
+        }
+        if !creator_record.has_object_room() {
+            return Err(RESOURCE_QUOTA_EXHAUSTED.with_detail(creator_record.limits().max_objects));
+        }
+        if !self.objects.has_free() {
+            return Err(RESOURCE_QUOTA_EXHAUSTED.with_detail(OBJECTS as u32));
+        }
+        let Some(cell) = (0..THREADS).find(|i| self.threads[*i].is_none()) else {
+            return Err(RESOURCE_QUOTA_EXHAUSTED.with_detail(THREADS as u32));
+        };
+
+        let thread = self.objects.alloc(ObjType::THREAD, cell as u32, creator)?;
+        self.threads[cell] = Some(Thread::new(process));
+        self.process_mut(process)?.add_thread(thread)?;
+        // Structural: the thread holds one reference on its process.
+        self.objects.add_ref(process)?;
+        self.process_mut(creator)?.charge_object()?;
+        Ok(thread)
+    }
+
+    // ---- lifecycle ----
+
+    /// Exit one thread. When it was the last live thread of an alive
+    /// process, the process exits with the same code (§3.8).
+    pub(crate) fn exit_thread(&mut self, thread: KoId, code: u64) -> Result<(), SolError> {
+        let snap = self.snapshot(thread)?;
+        if snap.kind != ObjType::THREAD {
+            return Err(INTERNAL_CORRUPT_STATE.with_detail(thread.index()));
+        }
+        let Some(thread) = self.threads[snap.cell as usize] else {
+            return Err(INTERNAL_CORRUPT_STATE.with_detail(snap.cell));
+        };
+        if let Some(placed) = self.threads[snap.cell as usize].as_mut() {
+            placed.exit(code);
+        }
+        let owner = thread.process();
+        if !self.process_has_live_threads(owner)
+            && self.process_record(owner)?.state() == ProcessState::Alive
+        {
+            self.exit_process(owner, code)?;
+        }
+        Ok(())
+    }
+
+    /// Exit a process: the state moves on, its remaining threads exit with
+    /// the same code, its job is notified, and every handle it holds is
+    /// released. The record survives as a tombstone while referenced.
+    pub(crate) fn exit_process(&mut self, process: KoId, code: u64) -> Result<(), SolError> {
+        let snap = self.snapshot(process)?;
+        if snap.kind != ObjType::PROCESS {
+            return Err(INTERNAL_CORRUPT_STATE.with_detail(process.index()));
+        }
+        let record = self.processes[snap.cell as usize]
+            .ok_or(INTERNAL_CORRUPT_STATE.with_detail(snap.cell))?;
+        if let Some(placed) = self.processes[snap.cell as usize].as_mut() {
+            placed.exit(code)?;
+        }
+
+        // The remaining threads exit with the process; they stay listed —
+        // their records die when their last reference does, and until then
+        // they are honest tombstones of the process they name.
+        for thread in record.threads() {
+            if let Some(thread_snap) = self.objects.snapshot(thread)
+                && let Some(placed) = self.threads[thread_snap.cell as usize].as_mut()
+            {
+                placed.exit(code);
+            }
+        }
+        // Notify the job: one counter step, no asynchronous delivery (§3.7).
+        if let Some(job_snap) = self.objects.snapshot(record.job())
+            && let Some(job) = self.jobs[job_snap.cell as usize].as_mut()
+        {
+            job.note_process_exit();
+        }
+        // Release every handle the process held. Splice order does not
+        // matter — the table dies as a whole.
+        let (count, mut records) = self.process_mut(process)?.table_mut().take_all();
+        for slot in records.iter_mut().take(count as usize) {
+            if let Some(released) = slot.take()
+                && let Some(obj) = released.obj
+            {
+                self.release(obj)?;
+            }
+        }
+        self.drain()?;
+        Ok(())
+    }
+
+    /// Whether any thread of `process` is still un-exited.
+    fn process_has_live_threads(&self, process: KoId) -> bool {
+        let Ok(snap) = self.snapshot(process) else {
+            return false;
+        };
+        let Some(record) = self.processes[snap.cell as usize] else {
+            return false;
+        };
+        record.threads().any(|thread| {
+            self.objects.snapshot(thread).is_some_and(|thread_snap| {
+                self.threads[thread_snap.cell as usize]
+                    .is_some_and(|t| !matches!(t.state(), ThreadState::Exited { .. }))
+            })
+        })
+    }
+
+    /// Kill a process: it exits with [`PROCESS_KILLED`]. Killing a process
+    /// that already exited — or one whose destruction a sibling kill's
+    /// drain already finished — succeeds: the goal state already holds.
+    pub fn kill_process(&mut self, process: KoId) -> Result<(), SolError> {
+        let Some(snap) = self.objects.snapshot(process) else {
+            return Ok(());
+        };
+        if snap.kind != ObjType::PROCESS {
+            return Err(INTERNAL_CORRUPT_STATE.with_detail(process.index()));
+        }
+        if self.process_record(process)?.state() == ProcessState::Alive {
+            self.exit_process(process, PROCESS_KILLED)?;
+        }
+        Ok(())
+    }
+
+    /// Kill a job: every member process of it and of every descendant job
+    /// exits. Iterative by construction — the descendant jobs are collected
+    /// into a bounded worklist (a job is enqueued exactly once: it has one
+    /// parent), then their processes are killed lowest-job-first. No
+    /// recursion, whatever the depth.
+    pub fn kill_job(&mut self, job: KoId) -> Result<(), SolError> {
+        let Some(snap) = self.objects.snapshot(job) else {
+            return Ok(());
+        };
+        if snap.kind != ObjType::JOB {
+            return Err(INTERNAL_CORRUPT_STATE.with_detail(job.index()));
+        }
+
+        // Collect the subtree, breadth-first.
+        let mut work = [const { None::<KoId> }; JOBS];
+        let mut count = 1usize;
+        work[0] = Some(job);
+        let mut head = 0usize;
+        while head < count {
+            let current = work[head].expect("in range by construction");
+            head += 1;
+            // An earlier kill in this loop may already have destroyed this
+            // job (its members died, the unwind took the job with them):
+            // the goal state holds, so it is skipped like an exited
+            // process.
+            let Some(cell) = self.snapshot(current).ok().map(|snap| snap.cell as usize) else {
+                continue;
+            };
+            let Some(listed) = self.jobs[cell] else {
+                continue;
+            };
+            for child in listed.children() {
+                // A corrupt tree could theoretically loop; the worklist is
+                // exactly JOBS wide, and a tree of JOBS nodes fits. Skip an
+                // overrun instead of panicking — the kill still proceeds.
+                if count < JOBS {
+                    work[count] = Some(child);
+                    count += 1;
+                }
+            }
+        }
+
+        // Kill every member process, lowest job first: the exit cascade is
+        // the drain's business, not a call stack.
+        for current in work.iter().take(count).copied().flatten() {
+            let Some(cell) = self.snapshot(current).ok().map(|snap| snap.cell as usize) else {
+                continue;
+            };
+            let Some(listed) = self.jobs[cell] else {
+                continue;
+            };
+            for member in listed.processes() {
+                self.kill_process(member)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Start a thread: `Initial` becomes `Ready`. The state machine and its
+    /// refusal tags live on [`Thread::start`].
+    pub(crate) fn start_thread(&mut self, thread: KoId) -> Result<(), SolError> {
+        let snap = self.snapshot(thread)?;
+        if snap.kind != ObjType::THREAD {
+            return Err(INTERNAL_CORRUPT_STATE.with_detail(thread.index()));
+        }
+        let Some(placed) = self.threads[snap.cell as usize].as_mut() else {
+            return Err(INTERNAL_CORRUPT_STATE.with_detail(snap.cell));
+        };
+        placed.start()
+    }
+
+    // ---- transfer ----
+
+    /// Take a handle out of its table and hold it in flight — the kernel
+    /// side of putting a handle into a channel message. Requires
+    /// [`Rights::TRANSFER`]; the record keeps the reference and the
+    /// lineage, and the lineage's owner is normalized to an absolute
+    /// location so revocation can still reach it from anywhere.
+    pub fn transfer_out(&mut self, owner: KoId, handle: Handle) -> Result<usize, SolError> {
+        {
+            let process = self.process_record(owner)?;
+            let (_, rights, _) = process.table().lookup_full(handle)?;
+            if !rights.contains(Rights::TRANSFER) {
+                return Err(AUTHORITY_MISSING_RIGHT.with_detail(Rights::TRANSFER.bits() as u32));
+            }
+        }
+        let Some(slot) = (0..IN_FLIGHT).find(|i| self.in_flight[*i].is_none()) else {
+            return Err(RESOURCE_QUOTA_EXHAUSTED.with_detail(IN_FLIGHT as u32));
+        };
+        let (ty, rights, obj_opt) = self.resolve_handle(owner, handle)?;
+        let obj = obj_opt.ok_or_else(|| INTERNAL_CORRUPT_STATE.with_detail(handle.index()))?;
+        let mut record = self.process_mut(owner)?.table_mut().take(handle)?;
+        if record.lineage.is_linked() && record.lineage.owner.is_none() {
+            record.lineage.owner = Some(owner);
+        }
+        self.in_flight[slot] = Some(InFlight {
+            obj,
+            ty,
+            rights,
+            lineage: record.lineage,
+        });
+        Ok(slot)
+    }
+
+    /// Mint an in-flight handle into `owner`'s table — the kernel side of
+    /// receiving a message. The handle arrives as a child of the lineage it
+    /// came from; a full table leaves the record in flight, untouched.
+    pub fn transfer_in(&mut self, owner: KoId, slot: usize) -> Result<Handle, SolError> {
+        let record = *self
+            .in_flight
+            .get(slot)
+            .and_then(|held| held.as_ref())
+            .ok_or(ARGUMENT_INVALID_FIELD.with_detail(slot as u32))?;
+        let minted =
+            self.mint_handle(owner, record.obj, record.ty, record.rights, record.lineage)?;
+        self.in_flight[slot] = None;
+        // The record's reference is handed over, not duplicated: the new
+        // handle adds one and the record's own is released, so exactly one
+        // handle-reference exists before and after.
+        self.release(record.obj)?;
+        self.drain()?;
+        Ok(minted)
+    }
+
+    /// Release an in-flight record — the message died unread, and the
+    /// handle it carried is released through the same choke point.
+    pub fn discard_in_flight(&mut self, slot: usize) -> Result<(), SolError> {
+        let record = self
+            .in_flight
+            .get(slot)
+            .and_then(|held| held.as_ref())
+            .ok_or(ARGUMENT_INVALID_FIELD.with_detail(slot as u32))?;
+        let obj = record.obj;
+        self.in_flight[slot] = None;
+        self.release(obj)?;
+        self.drain()?;
+        Ok(())
+    }
+
+    // ---- revocation across tables ----
+
+    /// Revoke a handle and every derivation descendant of it — across
+    /// every process's table and every in-flight record (§3.2, F A20: a
+    /// copy made for transfer is a child, and "a revoke that a copy
+    /// escapes" is the bug this exists to make impossible).
+    ///
+    /// Iterative: the root dies, then waves free every handle whose
+    /// lineage names a slot that died in this revoke, recording each new
+    /// death until a wave frees nothing. Returns the number of handles
+    /// revoked (always >= 1).
+    pub fn revoke(&mut self, owner: KoId, handle: Handle) -> Result<u32, SolError> {
+        // Validate first: a forged or stale root refuses before anything
+        // dies.
+        self.resolve_handle(owner, handle)?;
+        let root = self.process_mut(owner)?.table_mut().take(handle)?;
+
+        // The dead set: absolute (owner, slot, generation) triples.
+        let mut dead = [(None::<KoId>, 0u32, 0u32); REVOKE_DEAD];
+        let mut dead_count = 1usize;
+        dead[0] = (Some(owner), root.slot, root.slot_generation);
+        if let Some(obj) = root.obj {
+            self.release(obj)?;
+        }
+        let mut revoked = 1u32;
+
+        let mut freed: [Option<RemovedHandle>; crate::process::PROCESS_HANDLES] =
+            [const { None }; crate::process::PROCESS_HANDLES];
+        loop {
+            let mut died_this_wave = 0u32;
+
+            for index in 0..PROCESSES {
+                let Some(record) = self.processes[index] else {
+                    continue;
+                };
+                let table_owner = record.id();
+                let mut is_dead = |parent_owner: Option<KoId>, slot: u32, generation: u32| {
+                    dead.iter().take(dead_count).any(|entry| {
+                        let (who, died_slot, died_gen) = *entry;
+                        who == parent_owner && died_slot == slot && died_gen == generation
+                    })
+                };
+                let count = self.process_mut(table_owner)?.table_mut().reclaim_dead(
+                    table_owner,
+                    &mut is_dead,
+                    &mut freed,
+                );
+                for slot in freed.iter_mut().take(count as usize) {
+                    let Some(record) = slot.take() else {
+                        continue;
+                    };
+                    dead[dead_count] = (Some(table_owner), record.slot, record.slot_generation);
+                    dead_count += 1;
+                    if let Some(obj) = record.obj {
+                        self.release(obj)?;
+                    }
+                    died_this_wave += 1;
+                }
+            }
+
+            // In-flight records: a handle travelling in a message dies with
+            // its lineage too. (Its own death orphans nothing: a record has
+            // no descendants — children are minted against the *lineage*,
+            // never against the record.)
+            for slot_index in 0..IN_FLIGHT {
+                let Some(record) = self.in_flight[slot_index] else {
+                    continue;
+                };
+                let parent = record.lineage;
+                if parent.is_linked()
+                    && dead.iter().take(dead_count).any(|entry| {
+                        let (who, died_slot, died_gen) = *entry;
+                        who == parent.owner
+                            && died_slot == parent.slot
+                            && died_gen == parent.generation
+                    })
+                {
+                    self.in_flight[slot_index] = None;
+                    self.release(record.obj)?;
+                    died_this_wave += 1;
+                }
+            }
+
+            if died_this_wave == 0 {
+                break;
+            }
+            revoked += died_this_wave;
+        }
+        self.drain()?;
+        Ok(revoked)
+    }
+
+    // ---- destruction ----
+
+    /// Destroy everything queued for destruction, lowest index first,
+    /// until quiet. A destructor that releases references queues more
+    /// objects for this same loop — kill cascades cost no call stack.
+    fn drain(&mut self) -> Result<(), SolError> {
+        while let Some(pending) = self.objects.take_pending() {
+            match pending.kind {
+                ObjType::JOB => {
+                    let Some(job) = self.jobs[pending.cell as usize].take() else {
+                        continue;
+                    };
+                    // Delist from the parent, and release the child's
+                    // structural reference on it — create_job added one, and
+                    // a chain of jobs unwinds bottom-up exactly through this
+                    // release.
+                    if let Some(parent) = job.parent() {
+                        if let Some(parent_snap) = self.objects.snapshot(parent)
+                            && parent_snap.kind == ObjType::JOB
+                            && let Some(parent_job) = self.jobs[parent_snap.cell as usize].as_mut()
+                        {
+                            parent_job.remove_child(pending.id);
+                        }
+                        let _ = self.release(parent);
+                    }
+                }
+                ObjType::PROCESS => {
+                    let Some(record) = self.processes[pending.cell as usize].take() else {
+                        continue;
+                    };
+                    // Whatever handles the tombstone still held (it exited,
+                    // then something kept the record alive and new handles
+                    // could not be minted — so this is normally empty).
+                    let mut leftover = record;
+                    let (count, mut records) = leftover.table_mut().take_all();
+                    for slot in records.iter_mut().take(count as usize) {
+                        if let Some(released) = slot.take()
+                            && let Some(obj) = released.obj
+                        {
+                            let _ = self.release(obj);
+                        }
+                    }
+                    if let Some(vmar) = record.vmar() {
+                        let _ = self.release(vmar);
+                    }
+                    if let Some(job_snap) = self.objects.snapshot(record.job())
+                        && job_snap.kind == ObjType::JOB
+                        && let Some(parent_job) = self.jobs[job_snap.cell as usize].as_mut()
+                    {
+                        parent_job.remove_process(pending.id);
+                    }
+                    self.release(record.job())?;
+                }
+                ObjType::THREAD => {
+                    let Some(thread) = self.threads[pending.cell as usize].take() else {
+                        continue;
+                    };
+                    let owner = thread.process();
+                    if let Some(owner_snap) = self.objects.snapshot(owner)
+                        && owner_snap.kind == ObjType::PROCESS
+                        && let Some(record) = self.processes[owner_snap.cell as usize].as_mut()
+                    {
+                        record.remove_thread(pending.id);
+                    }
+                    let _ = self.release(owner);
+                }
+                ObjType::VMAR => {
+                    self.vmars[pending.cell as usize] = None;
+                }
+                // IPC kinds join with the integration slice; nothing queues
+                // them yet.
+                _ => {}
+            }
+            self.objects.finish_destroy(pending.index);
+            // Refund the payer — its record may itself be a tombstone (or
+            // already destroyed, in which case there is no counter left to
+            // credit and the refund is honestly skipped).
+            if let Some(payer_snap) = self.objects.snapshot(pending.payer)
+                && payer_snap.kind == ObjType::PROCESS
+                && let Some(record) = self.processes[payer_snap.cell as usize].as_mut()
+            {
+                record.refund_object();
+            }
+        }
+        Ok(())
+    }
+
+    // ---- diagnostics ----
+
+    /// Live objects of every kind — tests and diagnostics.
+    #[must_use]
+    pub const fn live_objects(&self) -> u32 {
+        self.objects.live_objects()
+    }
+
+    /// Live objects of one kind.
+    #[must_use]
+    pub const fn count_kind(&self, kind: ObjType) -> u32 {
+        self.objects.count_kind(kind)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::process::PROCESS_HANDLES;
+    use std::vec::Vec;
+
+    /// Limits that leave a test tree room: eight handles (the bootstrap
+    /// set plus a spawn's pair), forty objects (a small forest).
+    const LIMITS: ProcessLimits = ProcessLimits {
+        max_handles: 8,
+        max_objects: 40,
+    };
+
+    /// A booted kernel and its initial caller.
+    fn booted() -> (Kernel, Caller) {
+        Kernel::boot(LIMITS).expect("a bootable kernel")
+    }
+
+    /// The kernel OBJECT the initial process's bootstrap job handle names.
+    fn root_job_obj(kernel: &mut Kernel, caller: &Caller) -> KoId {
+        let (ty, _, obj) = kernel
+            .resolve_handle(caller.process, Handle::from_raw(0, 1))
+            .expect("the bootstrap job handle is slot 0");
+        assert_eq!(ty, ObjType::JOB);
+        obj.expect("kernel-minted handles name objects")
+    }
+
+    /// The thread object `owner`'s table names for `process` (the one
+    /// `spawn_thread` just minted a handle to).
+    fn member_thread(kernel: &Kernel, owner: KoId, process: KoId) -> KoId {
+        let record = kernel.process_record(owner).expect("the owner");
+        for slot in 0..PROCESS_HANDLES {
+            if let Some(handle) = record.table().live_slot(slot)
+                && let Ok((ObjType::THREAD, _, Some(obj))) = record.table().lookup_full(handle)
+                && let Some(snap) = kernel.objects.snapshot(obj)
+                && snap.kind == ObjType::THREAD
+            {
+                let thread_cell = snap.cell;
+                if let Some(t) = kernel.threads[thread_cell as usize]
+                    && t.process() == process
+                {
+                    return obj;
+                }
+            }
+        }
+        panic!("no live thread handle names a thread of the process");
+    }
+
+    /// The live handle in `owner`'s table that names `obj`.
+    fn handle_naming(kernel: &Kernel, owner: KoId, obj: KoId) -> Handle {
+        let record = kernel.process_record(owner).expect("the owner");
+        for slot in 0..PROCESS_HANDLES {
+            if let Some(handle) = record.table().live_slot(slot)
+                && let Ok((_, _, Some(named))) = record.table().lookup_full(handle)
+                && named == obj
+            {
+                return handle;
+            }
+        }
+        panic!("no live handle in the table names the object");
+    }
+
+    /// The highest-slot live handle of `owner`'s table (tests mint in slot
+    /// order, so this is the most recent mint).
+    fn last_handle_of(kernel: &mut Kernel, owner: KoId) -> Handle {
+        let record = kernel.process_record(owner).expect("the owner");
+        for slot in (0..PROCESS_HANDLES).rev() {
+            if let Some(handle) = record.table().live_slot(slot) {
+                return handle;
+            }
+        }
+        panic!("the table has no live handle");
+    }
+
+    /// Create a process the way the dispatcher's `process_create` arm
+    /// does: create, then mint the process and Vmar handles into the
+    /// creator's table.
+    fn spawn_process(kernel: &mut Kernel, creator: KoId, job: KoId) -> (KoId, KoId) {
+        let (process, vmar) = kernel.create_process(creator, job).expect("created");
+        kernel
+            .mint_handle(
+                creator,
+                process,
+                ObjType::PROCESS,
+                ObjType::PROCESS.vocabulary(),
+                Link::NONE,
+            )
+            .expect("the process handle mints");
+        kernel
+            .mint_handle(
+                creator,
+                vmar,
+                ObjType::VMAR,
+                ObjType::VMAR.vocabulary(),
+                Link::NONE,
+            )
+            .expect("the vmar handle mints");
+        (process, vmar)
+    }
+
+    /// Create a thread the way the dispatcher's `thread_create` arm does.
+    fn spawn_thread(kernel: &mut Kernel, creator: KoId, process: KoId) -> KoId {
+        let thread = kernel.create_thread(creator, process).expect("thread");
+        kernel
+            .mint_handle(
+                creator,
+                thread,
+                ObjType::THREAD,
+                ObjType::THREAD.vocabulary(),
+                Link::NONE,
+            )
+            .expect("the thread handle mints");
+        thread
+    }
+
+    /// Create a child job the way the dispatcher's `job_create` arm does.
+    fn spawn_job(kernel: &mut Kernel, creator: KoId, parent: KoId) -> KoId {
+        let job = kernel.create_job(creator, parent).expect("job");
+        kernel
+            .mint_handle(
+                creator,
+                job,
+                ObjType::JOB,
+                ObjType::JOB.vocabulary(),
+                Link::NONE,
+            )
+            .expect("the job handle mints");
+        job
+    }
+
+    #[test]
+    fn boot_provides_the_root_job_self_and_vmar_bootstrap_handles() {
+        let (mut kernel, caller) = booted();
+
+        // The bootstrap set: root job (slot 0), the process itself (slot 1),
+        // its root Vmar (slot 2), its initial thread (slot 3). Nothing else
+        // is inherited (F A22).
+        assert_eq!(caller.process.index(), 0);
+        let (ty0, _, job0) = kernel
+            .resolve_handle(caller.process, Handle::from_raw(0, 1))
+            .expect("slot 0");
+        let (ty1, _, proc1) = kernel
+            .resolve_handle(caller.process, Handle::from_raw(1, 1))
+            .expect("slot 1");
+        let (ty2, _, vmar2) = kernel
+            .resolve_handle(caller.process, Handle::from_raw(2, 1))
+            .expect("slot 2");
+        let (ty3, _, thread3) = kernel
+            .resolve_handle(caller.process, Handle::from_raw(3, 1))
+            .expect("slot 3");
+        assert_eq!(
+            (ty0, ty1, ty2, ty3),
+            (
+                ObjType::JOB,
+                ObjType::PROCESS,
+                ObjType::VMAR,
+                ObjType::THREAD
+            )
+        );
+        assert_eq!(
+            kernel.objects.kind_of(job0.expect("named")),
+            Some(ObjType::JOB)
+        );
+        assert_eq!(
+            kernel.objects.kind_of(proc1.expect("named")),
+            Some(ObjType::PROCESS)
+        );
+        assert_eq!(
+            kernel.objects.kind_of(vmar2.expect("named")),
+            Some(ObjType::VMAR)
+        );
+        assert_eq!(
+            kernel.objects.kind_of(thread3.expect("named")),
+            Some(ObjType::THREAD)
+        );
+
+        // The boot objects: root job, initial process, thread, vmar — and
+        // the initial process paid for all four.
+        assert_eq!(kernel.live_objects(), 4);
+        assert_eq!(kernel.count_kind(ObjType::JOB), 1);
+        assert_eq!(kernel.count_kind(ObjType::PROCESS), 1);
+        assert_eq!(kernel.count_kind(ObjType::THREAD), 1);
+        assert_eq!(kernel.count_kind(ObjType::VMAR), 1);
+        assert_eq!(
+            kernel
+                .process_record(caller.process)
+                .expect("payer")
+                .charged_objects(),
+            4
+        );
+    }
+
+    #[test]
+    fn the_handle_quota_is_local_and_names_its_bound() {
+        let (mut kernel, caller) = booted();
+        let job = root_job_obj(&mut kernel, &caller);
+
+        // A sibling first: spawning mints into the creator's table, and the
+        // flood below fills it to the bound.
+        let (child, _) = spawn_process(&mut kernel, caller.process, job);
+
+        // Fill the table (bootstrap four plus the spawn's pair) to the
+        // bound of eight.
+        let live = kernel
+            .process_record(caller.process)
+            .expect("creator")
+            .table()
+            .live_handles();
+        for _ in live..LIMITS.max_handles {
+            kernel
+                .mint_handle(
+                    caller.process,
+                    job,
+                    ObjType::JOB,
+                    ObjType::JOB.vocabulary(),
+                    Link::NONE,
+                )
+                .expect("fits under the bound");
+        }
+        let err = kernel
+            .mint_handle(
+                caller.process,
+                job,
+                ObjType::JOB,
+                ObjType::JOB.vocabulary(),
+                Link::NONE,
+            )
+            .expect_err("the quota is spent");
+        assert_eq!(
+            err,
+            RESOURCE_QUOTA_EXHAUSTED.with_detail(LIMITS.max_handles)
+        );
+
+        // The sibling's own quota runs separately, untouched by the flood
+        // above.
+        kernel
+            .mint_handle(
+                child,
+                job,
+                ObjType::JOB,
+                ObjType::JOB.vocabulary(),
+                Link::NONE,
+            )
+            .expect("the child's own quota");
+        assert_eq!(
+            kernel
+                .process_record(child)
+                .expect("child")
+                .table()
+                .live_handles(),
+            1
+        );
+    }
+
+    #[test]
+    fn the_creator_pays_for_every_object_it_causes_and_refunds_restore_capacity() {
+        // A tight object budget: the bootstrap four, four spawned
+        // processes at two objects each — the fifth spawn refuses, and
+        // killing one spawn with its handles frees exactly its pair.
+        let (mut kernel, caller) = Kernel::boot(ProcessLimits {
+            max_handles: 14,
+            max_objects: 12,
+        })
+        .expect("boot");
+        let job = root_job_obj(&mut kernel, &caller);
+
+        let mut spawned = Vec::new();
+        for _ in 0..4 {
+            spawned.push(spawn_process(&mut kernel, caller.process, job));
+        }
+        assert_eq!(
+            kernel
+                .process_record(caller.process)
+                .expect("payer")
+                .charged_objects(),
+            12
+        );
+        let err = kernel
+            .create_process(caller.process, job)
+            .expect_err("the budget is spent");
+        assert_eq!(err, RESOURCE_QUOTA_EXHAUSTED.with_detail(12));
+
+        // Kill one spawn and release the creator's handles to it: the
+        // tombstone and its Vmar die, and the refund lands.
+        let (dead, dead_vmar) = spawned.pop().expect("one spawned");
+        kernel.kill_process(dead).expect("kill");
+        kernel
+            .drop_handle(caller.process, handle_naming(&kernel, caller.process, dead))
+            .expect("drop the process handle");
+        kernel
+            .drop_handle(
+                caller.process,
+                handle_naming(&kernel, caller.process, dead_vmar),
+            )
+            .expect("drop the vmar handle");
+        assert_eq!(
+            kernel
+                .process_record(caller.process)
+                .expect("payer")
+                .charged_objects(),
+            10
+        );
+
+        // Capacity restored, deterministically.
+        spawn_process(&mut kernel, caller.process, job);
+        assert_eq!(
+            kernel
+                .process_record(caller.process)
+                .expect("payer")
+                .charged_objects(),
+            12
+        );
+
+        // And when the payer itself exits, its whole table releases: every
+        // tombstone it kept alive dies with it, and the tree unwinds to
+        // nothing — the root job included (no handles, no members left).
+        kernel
+            .exit_process(caller.process, 0)
+            .expect("the creator exits");
+        assert_eq!(kernel.live_objects(), 0);
+    }
+
+    #[test]
+    fn the_last_thread_exits_its_process_and_the_tombstone_survives_while_referenced() {
+        let (mut kernel, caller) = booted();
+        let job = root_job_obj(&mut kernel, &caller);
+
+        let (child, _) = spawn_process(&mut kernel, caller.process, job);
+        let thread = spawn_thread(&mut kernel, caller.process, child);
+        assert_eq!(
+            kernel.process_record(child).expect("child").state(),
+            ProcessState::Alive
+        );
+
+        // The last thread exits: the process exits with the same code…
+        kernel.exit_thread(thread, 42).expect("exit");
+        assert_eq!(
+            kernel.process_record(child).expect("child").state(),
+            ProcessState::Exited { code: 42 }
+        );
+        // …but the tombstone lives: two references remain — the creator's
+        // handle and the exited thread's structural link. Dropping either
+        // keeps it alive; both take it down.
+        assert_eq!(kernel.count_kind(ObjType::PROCESS), 2);
+        kernel
+            .drop_handle(
+                caller.process,
+                handle_naming(&kernel, caller.process, child),
+            )
+            .expect("drop the creator's handle");
+        assert_eq!(
+            kernel.count_kind(ObjType::PROCESS),
+            2,
+            "the thread still references it"
+        );
+        kernel
+            .drop_handle(
+                caller.process,
+                handle_naming(&kernel, caller.process, thread),
+            )
+            .expect("drop the thread handle");
+        assert_eq!(
+            kernel.count_kind(ObjType::PROCESS),
+            1,
+            "only the boot process remains"
+        );
+        assert_eq!(
+            kernel.process_record(caller.process).expect("boot").state(),
+            ProcessState::Alive
+        );
+    }
+
+    #[test]
+    fn process_exit_releases_every_handle_and_notifies_the_job() {
+        let (mut kernel, caller) = booted();
+        let job_obj = root_job_obj(&mut kernel, &caller);
+
+        let (child, _) = spawn_process(&mut kernel, caller.process, job_obj);
+        // The child holds a handle to the root job, minted by its creator
+        // into the child's table (the bootstrap-grant shape of §3.8).
+        kernel
+            .mint_handle(
+                child,
+                job_obj,
+                ObjType::JOB,
+                ObjType::JOB.vocabulary(),
+                Link::NONE,
+            )
+            .expect("the child holds the job");
+
+        let refs_before = kernel.objects.snapshot(job_obj).expect("job").refs;
+        kernel.exit_process(child, 7).expect("exit");
+
+        // The child's handle is released, the job is notified…
+        let job_snap = kernel.objects.snapshot(job_obj).expect("job");
+        assert_eq!(job_snap.refs, refs_before - 1);
+        let root_cell = kernel.objects.snapshot(job_obj).expect("job").cell as usize;
+        assert_eq!(
+            kernel.jobs[root_cell].expect("root job").exits_notified(),
+            1,
+            "the exit was recorded, not delivered"
+        );
+        // …the tombstone survives (the creator's handle), and the exit code
+        // is the one it exited with. A second exit is refused with the
+        // state tag.
+        assert_eq!(kernel.count_kind(ObjType::PROCESS), 2);
+        assert_eq!(
+            kernel.process_record(child).expect("tombstone").state(),
+            ProcessState::Exited { code: 7 }
+        );
+        let err = kernel.exit_process(child, 8).expect_err("already exited");
+        assert_eq!(
+            err,
+            ARGUMENT_INVALID_FIELD.with_detail(crate::process::STATE_EXITED)
+        );
+    }
+
+    #[test]
+    fn killing_a_process_names_the_kill_and_stays_killed() {
+        let (mut kernel, caller) = booted();
+        let job = root_job_obj(&mut kernel, &caller);
+        let (child, _) = spawn_process(&mut kernel, caller.process, job);
+
+        kernel.kill_process(child).expect("first kill");
+        assert_eq!(
+            kernel.process_record(child).expect("tombstone").state(),
+            ProcessState::Exited {
+                code: PROCESS_KILLED
+            },
+            "a killed process is never mistaken for a clean exit"
+        );
+        // Killing it again succeeds: the goal state already holds.
+        kernel.kill_process(child).expect("idempotent");
+    }
+
+    #[test]
+    fn kill_job_takes_the_whole_subtree_and_leaves_nothing_reachable() {
+        // Sixteen handle slots: the creator holds every chain member's
+        // handle while building, so the tree is pinned by handles as well
+        // as by structure.
+        let (mut kernel, caller) = Kernel::boot(ProcessLimits {
+            max_handles: PROCESS_HANDLES as u32,
+            max_objects: 40,
+        })
+        .expect("boot");
+        let root = root_job_obj(&mut kernel, &caller);
+
+        // A chain of jobs, each under the previous, each holding a process
+        // with a thread — plus a wide fan under the root. Structural
+        // references hold the tree up (child -> parent, process -> job,
+        // thread -> process); the creator's handles pin the members.
+        let mut parent = root;
+        for _ in 0..8 {
+            let nested = spawn_job(&mut kernel, caller.process, parent);
+            // The member must exist BEFORE the job handle drops: the
+            // member's structural reference is what keeps the job out of
+            // the drain (a drop that empties an object's references destroys
+            // it in the same drain — the invariant the whole crate runs on).
+            let (member, member_vmar) = spawn_process(&mut kernel, caller.process, nested);
+            spawn_thread(&mut kernel, caller.process, member);
+            let job_handle = handle_naming(&kernel, caller.process, nested);
+            kernel
+                .drop_handle(caller.process, job_handle)
+                .expect("drop the job handle");
+            // The thread and Vmar handles can go too: the thread dies, the
+            // Vmar tombstone dies, and the member survives on its kept
+            // process handle.
+            let thread_handle = handle_naming(
+                &kernel,
+                caller.process,
+                member_thread(&kernel, caller.process, member),
+            );
+            kernel
+                .drop_handle(caller.process, thread_handle)
+                .expect("drop the thread handle");
+            let vmar_handle = handle_naming(&kernel, caller.process, member_vmar);
+            kernel
+                .drop_handle(caller.process, vmar_handle)
+                .expect("drop the vmar handle");
+            parent = nested;
+        }
+        for _ in 0..1 {
+            let (member, _) = spawn_process(&mut kernel, caller.process, root);
+            spawn_thread(&mut kernel, caller.process, member);
+        }
+
+        let before = kernel.live_objects();
+        assert!(before > 4, "the forest was built: {before} objects");
+
+        // The kill descends the whole subtree iteratively (a job is
+        // enqueued exactly once — one parent each). The initial process is
+        // a member of the root job too, so it dies as well; every thread,
+        // Vmar and tombstone follows when the drain reaches it.
+        kernel.kill_job(root).expect("the subtree dies");
+        // The boot process is itself a member of the root job, so the kill
+        // exits it too — and its wholesale handle release (including every
+        // pinning handle the test held) unwinds the tombstones in the same
+        // drain: the kernel ends empty, and the unwinding cost no call
+        // stack anywhere.
+        assert_eq!(kernel.live_objects(), 0, "nothing survives a root job kill");
+    }
+
+    /// What the dispatcher's `handle_duplicate` arm will do: derive a
+    /// narrowed child in `owner`'s table, parented on `src` (which lives in
+    /// that same table here — the transfer tests cover the cross-table
+    /// lineage through `transfer_out`'s normalization).
+    fn duplicate_like_dispatch(
+        kernel: &mut Kernel,
+        owner: KoId,
+        src: Handle,
+        keep: Rights,
+    ) -> Handle {
+        let (ty, rights, obj) = kernel.resolve_handle(owner, src).expect("live source");
+        assert!(rights.contains(Rights::DUPLICATE), "the source can derive");
+        let narrowed = rights.narrow(keep).expect("a subset request");
+        kernel
+            .mint_handle(
+                owner,
+                obj.expect("kernel-minted"),
+                ty,
+                narrowed,
+                Link::local(src.index(), src.generation()),
+            )
+            .expect("the derivation fits")
+    }
+
+    /// A narrowed but still useful job mask: derive and transfer, nothing
+    /// else.
+    fn send_only() -> Rights {
+        Rights::from_bits_retain(
+            Rights::DUPLICATE.bits() | Rights::TRANSFER.bits() | Rights::JOB_CREATE_JOB.bits(),
+        )
+    }
+
+    #[test]
+    fn a_cross_table_revoke_reaches_every_descendant_and_nothing_else() {
+        // The flagship case (ADR-028 #6, F A20): a narrowed copy is
+        // transferred to another process, a grandchild is derived there,
+        // and the revoke of the root still reaches all of it.
+        let (mut kernel, caller) = booted();
+        let root = Handle::from_raw(0, 1); // the bootstrap job handle
+        let job_obj = root_job_obj(&mut kernel, &caller);
+        let (peer, _) = spawn_process(&mut kernel, caller.process, job_obj);
+
+        let child = duplicate_like_dispatch(&mut kernel, caller.process, root, send_only());
+        let in_flight = kernel
+            .transfer_out(caller.process, child)
+            .expect("transferable");
+        let received = kernel.transfer_in(peer, in_flight).expect("received");
+
+        // The peer derives a grandchild from the received handle.
+        let grandchild =
+            duplicate_like_dispatch(&mut kernel, peer, received, Rights::JOB_CREATE_JOB);
+
+        // Revoke the root: the root, the transferred child and the
+        // grandchild die — every derivation descendant, wherever it lives.
+        let revoked = kernel.revoke(caller.process, root).expect("live root");
+        assert_eq!(revoked, 3, "root, transferred child, grandchild");
+
+        for (owner, handle) in [(caller.process, root), (peer, received), (peer, grandchild)] {
+            let err = kernel
+                .resolve_handle(owner, handle)
+                .expect_err("every descendant is dead");
+            assert_eq!(err.code, AUTHORITY_REVOKED.code);
+        }
+
+        // The root JOB OBJECT survives with exact algebra: before the
+        // revoke it carried two structural references (boot process, peer)
+        // and three handle references (root; the transferred child's
+        // landing, whose record consumed the child's own; the grandchild)
+        // = 5. The revoke releases exactly the three lineage handles.
+        assert_eq!(
+            kernel
+                .objects
+                .snapshot(job_obj)
+                .expect("the job survives")
+                .refs,
+            2,
+            "only the two structural references remain"
+        );
+        assert_eq!(kernel.count_kind(ObjType::JOB), 1);
+
+        // And the peer itself is untouched beyond the dead handles.
+        assert_eq!(
+            kernel.process_record(peer).expect("peer").state(),
+            ProcessState::Alive
+        );
+    }
+
+    #[test]
+    fn an_in_flight_record_dies_with_its_lineage() {
+        let (mut kernel, caller) = booted();
+        let root = Handle::from_raw(0, 1);
+        let job_obj = root_job_obj(&mut kernel, &caller);
+        let (peer, _) = spawn_process(&mut kernel, caller.process, job_obj);
+
+        let child = duplicate_like_dispatch(&mut kernel, caller.process, root, send_only());
+        let slot = kernel
+            .transfer_out(caller.process, child)
+            .expect("in flight");
+
+        // The revoke kills the root and the child; the message carrying the
+        // child dies with its lineage.
+        kernel.revoke(caller.process, root).expect("live root");
+        let err = kernel.transfer_in(peer, slot).expect_err("the record died");
+        assert_eq!(err, ARGUMENT_INVALID_FIELD.with_detail(slot as u32));
+    }
+
+    #[test]
+    fn a_close_does_not_cascade_across_tables_and_the_survivor_keeps_its_rights() {
+        let (mut kernel, caller) = booted();
+        let root = Handle::from_raw(0, 1);
+        let job_obj = root_job_obj(&mut kernel, &caller);
+        let (peer, _) = spawn_process(&mut kernel, caller.process, job_obj);
+
+        let child = duplicate_like_dispatch(&mut kernel, caller.process, root, send_only());
+        let slot = kernel
+            .transfer_out(caller.process, child)
+            .expect("in flight");
+        let received = kernel.transfer_in(peer, slot).expect("received");
+
+        // The ROOT handle is closed (not revoked): the derivation child in
+        // the peer SURVIVES — closing releases exactly one reference (§3.3)
+        // — and keeps its narrowed rights.
+        kernel
+            .drop_handle(caller.process, root)
+            .expect("close the root");
+        let (_, rights, _) = kernel
+            .resolve_handle(peer, received)
+            .expect("the copy survives");
+        assert!(rights.contains(Rights::TRANSFER));
+        assert_eq!(kernel.count_kind(ObjType::PROCESS), 2);
+    }
+
+    #[test]
+    fn transfer_requires_the_transfer_right_and_leaves_nothing_behind() {
+        let (mut kernel, caller) = booted();
+        let job_obj = root_job_obj(&mut kernel, &caller);
+
+        // A handle minted without TRANSFER (the dispatcher's narrow path
+        // produces exactly such masks) cannot travel.
+        let rooted =
+            Rights::from_bits_retain(Rights::DUPLICATE.bits() | Rights::JOB_CREATE_JOB.bits());
+        let held = kernel
+            .mint_handle(caller.process, job_obj, ObjType::JOB, rooted, Link::NONE)
+            .expect("minted");
+        let err = kernel
+            .transfer_out(caller.process, held)
+            .expect_err("no TRANSFER right");
+        assert_eq!(
+            err,
+            AUTHORITY_MISSING_RIGHT.with_detail(Rights::TRANSFER.bits() as u32)
+        );
+        // Nothing was taken: the handle still resolves in its table.
+        assert!(kernel.resolve_handle(caller.process, held).is_ok());
+
+        // With TRANSFER, the round trip lands in a peer's table carrying
+        // the same rights.
+        let (peer, _) = spawn_process(&mut kernel, caller.process, job_obj);
+        let transferable = Rights::from_bits_retain(rooted.bits() | Rights::TRANSFER.bits());
+        let moving = kernel
+            .mint_handle(
+                caller.process,
+                job_obj,
+                ObjType::JOB,
+                transferable,
+                Link::NONE,
+            )
+            .expect("minted");
+        let slot = kernel.transfer_out(caller.process, moving).expect("taken");
+        assert!(
+            kernel.resolve_handle(caller.process, moving).is_err(),
+            "taken from the table"
+        );
+        let arrived = kernel.transfer_in(peer, slot).expect("delivered");
+        let (_, arrived_rights, _) = kernel.resolve_handle(peer, arrived).expect("resolves");
+        assert_eq!(arrived_rights, transferable, "rights travel unchanged");
+
+        // An unknown in-flight slot refuses with the slot named.
+        let err = kernel.transfer_in(peer, 7).expect_err("no record there");
+        assert_eq!(err, ARGUMENT_INVALID_FIELD.with_detail(7));
+    }
+
+    #[test]
+    fn a_full_destination_table_leaves_the_record_in_flight() {
+        let (mut kernel, caller) = Kernel::boot(ProcessLimits::generous()).expect("boot");
+        let job_obj = root_job_obj(&mut kernel, &caller);
+        let (peer, _) = spawn_process(&mut kernel, caller.process, job_obj);
+
+        let transferable = ObjType::JOB.vocabulary();
+        let moving = kernel
+            .mint_handle(
+                caller.process,
+                job_obj,
+                ObjType::JOB,
+                transferable,
+                Link::NONE,
+            )
+            .expect("minted");
+        let slot = kernel.transfer_out(caller.process, moving).expect("taken");
+
+        // Fill the peer's table (it started empty) to its inherited bound.
+        let bound = kernel
+            .process_record(peer)
+            .expect("peer")
+            .limits()
+            .effective_handles();
+        for _ in 0..bound {
+            kernel
+                .mint_handle(peer, job_obj, ObjType::JOB, transferable, Link::NONE)
+                .expect("filling the peer's table");
+        }
+        let err = kernel
+            .transfer_in(peer, slot)
+            .expect_err("the peer's table is full");
+        assert_eq!(err, RESOURCE_QUOTA_EXHAUSTED.with_detail(bound));
+
+        // The record is intact: free one slot and the delivery succeeds.
+        let newest = last_handle_of(&mut kernel, peer);
+        kernel.drop_handle(peer, newest).expect("free one slot");
+        kernel
+            .transfer_in(peer, slot)
+            .expect("the record survived the refusal");
+    }
+
+    #[test]
+    fn a_destroyed_object_never_resolves_again_even_after_slot_reuse() {
+        let (mut kernel, caller) = booted();
+        let job = root_job_obj(&mut kernel, &caller);
+        let (child, _) = spawn_process(&mut kernel, caller.process, job);
+        let stale = child;
+        kernel
+            .drop_handle(
+                caller.process,
+                handle_naming(&kernel, caller.process, child),
+            )
+            .expect("drop the child's last handle");
+        assert_eq!(kernel.objects.snapshot(stale), None, "destroyed");
+
+        // The slot is reused by the next process; the stale id still
+        // refuses.
+        let (next, _) = spawn_process(&mut kernel, caller.process, job);
+        assert_eq!(next.index(), stale.index(), "first-fit took the slot");
+        assert_ne!(
+            next.generation(),
+            stale.generation(),
+            "the generation moved"
+        );
+        assert_eq!(kernel.objects.snapshot(stale), None);
+        assert!(kernel.objects.snapshot(next).is_some());
+    }
+
+    #[test]
+    fn destroying_a_dependency_queues_its_dependents_for_the_same_drain() {
+        // A thread references its process; dropping the last handle of the
+        // thread after its process exited cascades: the thread dies, its
+        // structural reference releases the process tombstone, the
+        // tombstone's destruction releases the job and Vmar references —
+        // one drain per drop, no recursion, whatever the dependency depth.
+        let (mut kernel, caller) = booted();
+        let job = root_job_obj(&mut kernel, &caller);
+        let (child, child_vmar) = spawn_process(&mut kernel, caller.process, job);
+        let thread = spawn_thread(&mut kernel, caller.process, child);
+
+        // Exit the child's thread: the child process exits with it.
+        kernel.exit_thread(thread, 0).expect("the thread exits");
+        assert_eq!(
+            kernel.process_record(child).expect("tombstone").state(),
+            ProcessState::Exited { code: 0 }
+        );
+
+        // Drop the creator's child handle first: the tombstone survives on
+        // the exited thread's structural link alone.
+        kernel
+            .drop_handle(
+                caller.process,
+                handle_naming(&kernel, caller.process, child),
+            )
+            .expect("drop the child handle");
+        assert_eq!(
+            kernel.count_kind(ObjType::PROCESS),
+            2,
+            "the thread still pins it"
+        );
+
+        // Drop the thread handle: the thread dies, and its structural
+        // reference takes the child tombstone (and its Vmar) with it — one
+        // drain, no recursion.
+        kernel
+            .drop_handle(
+                caller.process,
+                handle_naming(&kernel, caller.process, thread),
+            )
+            .expect("drop the thread handle");
+        assert_eq!(
+            kernel.count_kind(ObjType::THREAD),
+            1,
+            "only the boot thread remains"
+        );
+        assert_eq!(
+            kernel.count_kind(ObjType::PROCESS),
+            1,
+            "only the boot process remains"
+        );
+        assert_eq!(
+            kernel.count_kind(ObjType::VMAR),
+            2,
+            "the child's Vmar survives on the creator's handle"
+        );
+
+        // Dropping that last handle unwinds the Vmar too.
+        kernel
+            .drop_handle(
+                caller.process,
+                handle_naming(&kernel, caller.process, child_vmar),
+            )
+            .expect("drop the child's vmar handle");
+        assert_eq!(
+            kernel.count_kind(ObjType::VMAR),
+            1,
+            "only the boot Vmar remains"
+        );
+    }
+}
