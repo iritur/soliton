@@ -1,0 +1,290 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! Boot-time frame allocation over the Limine memory map.
+//!
+//! The pool is deliberately small: a bump cursor per usable region plus a
+//! bounded LIFO free stack. It exists so user-mode address spaces can be
+//! built and torn down before the roadmap 1.4 `sol-mem` buddy allocator
+//! takes over real memory policy — every allocation here is accounted by
+//! its caller and the whole pool is a placeholder with a reversal date.
+//! Pure bookkeeping lives on the host-tested side; the only physical
+//! assumption is 4 KiB frames.
+
+use crate::limine::{MEMMAP_USABLE, MemmapSnapshot};
+
+/// Frame size every pool operation works in (4 KiB, the x86-64 base page).
+pub const FRAME_SIZE: u64 = 0x1000;
+
+/// Upper bound on usable regions tracked (the memmap snapshot bound, kept
+/// local so the pool does not depend on the Limine copy's shape).
+const MAX_REGIONS: usize = crate::limine::MAX_MEMMAP_ENTRIES;
+
+/// Upper bound on simultaneously freed-then-unreclaimed frames. The guest
+/// wave tears down eleven address spaces of at most ten frames each; a
+/// full stack means a teardown bug, not a capacity question.
+const MAX_FREE_STACK: usize = 512;
+
+/// A bump region: frames are carved from the top downward, so the pool
+/// hands out the highest free physical addresses of each region first and
+/// the low firmware-visible pages stay untouched.
+#[derive(Debug, Clone, Copy)]
+struct BumpRegion {
+    /// One past the next frame to hand out (physical).
+    cursor_top: u64,
+    /// Physical base of the region (never handed out past this).
+    base: u64,
+}
+
+impl BumpRegion {
+    /// Frames remaining in this region.
+    const fn remaining(&self) -> u64 {
+        (self.cursor_top - self.base) / FRAME_SIZE
+    }
+}
+
+/// Allocation failures with distinct meanings for boot diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FramePoolError {
+    /// Every region is exhausted and the free stack is empty.
+    Exhausted,
+    /// The free stack is full — a teardown bug, not a capacity question.
+    FreeListFull,
+    /// The value is not a frame this pool can represent.
+    Misaligned,
+}
+
+/// The boot frame pool: region cursors plus a bounded free stack.
+#[derive(Debug)]
+pub struct FramePool {
+    regions: [BumpRegion; MAX_REGIONS],
+    region_count: usize,
+    free: [u64; MAX_FREE_STACK],
+    free_len: usize,
+}
+
+impl FramePool {
+    /// Builds a pool over the usable regions of a Limine memmap snapshot.
+    ///
+    /// Region bases are rounded up and ends truncated down to the frame
+    /// size, so every handed-out frame is 4 KiB aligned and lies entirely
+    /// inside the region; a region whose usable span is sub-frame is
+    /// dropped.
+    #[must_use]
+    pub fn from_snapshot(snapshot: &MemmapSnapshot) -> Self {
+        let mut pool = Self {
+            regions: [BumpRegion {
+                cursor_top: 0,
+                base: 0,
+            }; MAX_REGIONS],
+            region_count: 0,
+            free: [0; MAX_FREE_STACK],
+            free_len: 0,
+        };
+        for entry in &snapshot.entries[..snapshot.len] {
+            if entry.entry_type != MEMMAP_USABLE {
+                continue;
+            }
+            let base = entry.base.div_ceil(FRAME_SIZE) * FRAME_SIZE;
+            let end = entry.base.saturating_add(entry.length) / FRAME_SIZE * FRAME_SIZE;
+            if end <= base {
+                continue;
+            }
+            if pool.region_count >= MAX_REGIONS {
+                break;
+            }
+            pool.regions[pool.region_count] = BumpRegion {
+                cursor_top: end,
+                base,
+            };
+            pool.region_count += 1;
+        }
+        pool
+    }
+
+    /// An empty pool (host tests, and the failure path that must not
+    /// allocate).
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            regions: [BumpRegion {
+                cursor_top: 0,
+                base: 0,
+            }; MAX_REGIONS],
+            region_count: 0,
+            free: [0; MAX_FREE_STACK],
+            free_len: 0,
+        }
+    }
+
+    /// Allocates one 4 KiB physical frame: the free stack first (LIFO),
+    /// then the highest-address bump cursor.
+    pub fn alloc(&mut self) -> Result<u64, FramePoolError> {
+        if self.free_len > 0 {
+            self.free_len -= 1;
+            return Ok(self.free[self.free_len]);
+        }
+        // Pick the region whose cursor is highest: allocation walks
+        // physical memory downward across regions.
+        let mut best: Option<usize> = None;
+        for (i, region) in self.regions[..self.region_count].iter().enumerate() {
+            if region.remaining() == 0 {
+                continue;
+            }
+            match best {
+                Some(b) if self.regions[b].cursor_top >= region.cursor_top => {}
+                _ => best = Some(i),
+            }
+        }
+        let Some(i) = best else {
+            return Err(FramePoolError::Exhausted);
+        };
+        self.regions[i].cursor_top -= FRAME_SIZE;
+        Ok(self.regions[i].cursor_top)
+    }
+
+    /// Returns one frame to the pool.
+    ///
+    /// # Errors
+    ///
+    /// [`FramePoolError::Misaligned`] when `frame` is not 4 KiB aligned;
+    /// [`FramePoolError::FreeListFull`] when the bounded free stack cannot
+    /// take it (the caller treats that as a teardown bug).
+    pub fn free(&mut self, frame: u64) -> Result<(), FramePoolError> {
+        if !frame.is_multiple_of(FRAME_SIZE) {
+            return Err(FramePoolError::Misaligned);
+        }
+        if self.free_len >= MAX_FREE_STACK {
+            return Err(FramePoolError::FreeListFull);
+        }
+        self.free[self.free_len] = frame;
+        self.free_len += 1;
+        Ok(())
+    }
+
+    /// Total frames the pool can still hand out, free stack included.
+    #[must_use]
+    pub fn remaining(&self) -> u64 {
+        let mut total = u64::from(self.free_len as u32);
+        for region in &self.regions[..self.region_count] {
+            total += region.remaining();
+        }
+        total
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::limine::{MEMMAP_USABLE, MemmapEntry, MemmapSnapshot};
+
+    fn snapshot(entries: &[(u64, u64)]) -> MemmapSnapshot {
+        let mut snap = MemmapSnapshot::empty();
+        for (i, (base, length)) in entries.iter().enumerate() {
+            snap.entries[i] = MemmapEntry {
+                base: *base,
+                length: *length,
+                entry_type: MEMMAP_USABLE,
+            };
+            snap.len += 1;
+        }
+        snap
+    }
+
+    #[test]
+    fn pool_allocates_from_region_tops_downward() {
+        // 0x1000..0x5000 = four frames; allocation must return the TOP
+        // frame first and walk down.
+        let mut pool = FramePool::from_snapshot(&snapshot(&[(0x1000, 0x4000)]));
+        assert_eq!(pool.remaining(), 4);
+        assert_eq!(pool.alloc(), Ok(0x4000));
+        assert_eq!(pool.alloc(), Ok(0x3000));
+        assert_eq!(pool.alloc(), Ok(0x2000));
+        assert_eq!(pool.alloc(), Ok(0x1000));
+        assert_eq!(pool.alloc(), Err(FramePoolError::Exhausted));
+    }
+
+    #[test]
+    fn pool_aligns_region_bases_and_truncates_lengths() {
+        // Base 0x1800 rounds up to 0x2000; end 0x5100 truncates down to
+        // 0x5000: frames 0x2000..0x5000, allocation walks down from 0x4000.
+        // A mid-frame region end must never produce a misaligned frame.
+        let mut pool = FramePool::from_snapshot(&snapshot(&[(0x1800, 0x3900)]));
+        assert_eq!(pool.remaining(), 3);
+        assert_eq!(pool.alloc(), Ok(0x4000));
+        assert_eq!(pool.alloc(), Ok(0x3000));
+        assert_eq!(pool.alloc(), Ok(0x2000));
+        assert_eq!(pool.alloc(), Err(FramePoolError::Exhausted));
+
+        // A region too small for one frame is dropped whole.
+        let mut empty = FramePool::from_snapshot(&snapshot(&[(0x10, 0x10)]));
+        assert_eq!(empty.remaining(), 0);
+        assert_eq!(
+            empty.alloc(),
+            Err(FramePoolError::Exhausted),
+            "sub-frame regions are dropped"
+        );
+    }
+
+    #[test]
+    fn freed_frames_are_reused_lifo_before_the_bump_cursor() {
+        let mut pool = FramePool::from_snapshot(&snapshot(&[(0x1000, 0x3000)]));
+        let a = pool.alloc().expect("frame a");
+        let b = pool.alloc().expect("frame b");
+        pool.free(a).expect("free a");
+        pool.free(b).expect("free b");
+        // LIFO: b comes back first.
+        assert_eq!(pool.alloc(), Ok(b));
+        assert_eq!(pool.alloc(), Ok(a));
+        // Then the bump cursor serves the rest.
+        assert!(pool.alloc().is_ok());
+    }
+
+    #[test]
+    fn free_refuses_misaligned_frames_and_reports_full_stack() {
+        let mut pool = FramePool::from_snapshot(&snapshot(&[(0x1000, 0x2000)]));
+        assert_eq!(pool.free(0x1234), Err(FramePoolError::Misaligned));
+
+        // Fill the free stack to capacity: freeing one more must refuse.
+        for i in 0..MAX_FREE_STACK {
+            let frame = 0x100_0000 + u64::from(i as u32) * FRAME_SIZE;
+            pool.free(frame).expect("freeing into an empty stack");
+        }
+        assert_eq!(pool.free(0x9000), Err(FramePoolError::FreeListFull));
+    }
+
+    #[test]
+    fn allocation_prefers_the_highest_region_and_counts_everything() {
+        let mut pool = FramePool::from_snapshot(&snapshot(&[
+            (0x1000, 0x3000),    // low region: frames 0x1000..0x4000
+            (0x10_0000, 0x3000), // high region: frames 0x10_0000..0x103000
+        ]));
+        assert_eq!(pool.remaining(), 6);
+        // The highest cursor serves first, even across regions.
+        assert_eq!(pool.alloc(), Ok(0x102_000));
+        assert_eq!(pool.alloc(), Ok(0x101_000));
+        assert_eq!(pool.alloc(), Ok(0x100_000));
+        // Then it drops to the low region's top.
+        assert_eq!(pool.alloc(), Ok(0x3000));
+    }
+
+    #[test]
+    fn empty_pool_and_snapshot_edge_cases() {
+        let mut pool = FramePool::empty();
+        assert_eq!(pool.remaining(), 0);
+        assert_eq!(pool.alloc(), Err(FramePoolError::Exhausted));
+
+        // An all-zero snapshot entry ( Limine never sends one, but the
+        // construction must not divide-by-zero or hand out frame 0 as a
+        // region cursor artifact).
+        let mut snap = MemmapSnapshot::empty();
+        snap.entries[0] = MemmapEntry {
+            base: 0,
+            length: 0x2000,
+            entry_type: MEMMAP_USABLE,
+        };
+        snap.len = 1;
+        let mut pool = FramePool::from_snapshot(&snap);
+        let f = pool.alloc().expect("frame");
+        assert_eq!(f, 0x1000, "frame 0 is a real frame when the map says so");
+        pool.free(f).expect("round trip");
+    }
+}
