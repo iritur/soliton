@@ -28,7 +28,9 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import lock as slot_lock
@@ -158,7 +160,7 @@ def write_vmx(
     return path
 
 
-def _validate_qemu_path(label: str, path: Path, *, forbid_colon: bool = False) -> str:
+def validate_qemu_path(label: str, path: Path, *, forbid_colon: bool = False) -> str:
     raw = str(path)
     if any(ord(c) < 0x20 or ord(c) == 0x7F for c in raw):
         raise ValueError(f"QEMU {label} path contains control character: {raw!r}")
@@ -167,6 +169,13 @@ def _validate_qemu_path(label: str, path: Path, *, forbid_colon: bool = False) -
     if forbid_colon and ":" in raw:
         raise ValueError(f"QEMU {label} path contains forbidden ':': {raw!r}")
     return raw
+
+
+def _validate_qemu_option(label: str, value: str) -> str:
+    """A QEMU option value is one argv item: no control characters, no whitespace, nothing empty."""
+    if not value or any(ord(c) < 0x20 or ord(c) == 0x7F or c.isspace() for c in value):
+        raise ValueError(f"QEMU {label} option is empty or contains whitespace/control characters: {value!r}")
+    return value
 
 
 def build_qemu_args(
@@ -182,32 +191,61 @@ def build_qemu_args(
     iommu: bool,
     gdb_port: int | None,
     iso_path: Path | None = None,
+    display: str = "none",
+    serial: str = "stdio",
+    accel: str | None = None,
+    cpu_model: str | None = None,
+    machine: str | None = None,
+    disk_format: str = "raw",
+    persistent: bool = False,
+    usb: bool = False,
+    nic: str = "none",
+    reboot: bool = False,
+    extra: Sequence[str] = (),
 ) -> list[str]:
-    ovmf_code_s = _validate_qemu_path("ovmf_code", ovmf_code)
-    ovmf_vars_s = _validate_qemu_path("ovmf_vars", ovmf_vars)
-    qmp_sock_s = _validate_qemu_path("qmp_sock", qmp_sock)
-    vvfat_s = _validate_qemu_path("vvfat_dir", vvfat_dir, forbid_colon=True) if vvfat_dir is not None else None
-    image_s = _validate_qemu_path("image_path", image_path) if image_path is not None else None
-    iso_s = _validate_qemu_path("iso_path", iso_path) if iso_path is not None else None
-
-    machine = "q35,kernel-irqchip=split" if iommu else "q35"
+    """The QEMU command line for one boot. The keyword defaults are what vm.py and the T3 gate use;
+    run.py passes the developer's choices (display, serial, accelerator, extra disks)."""
+    ovmf_code_s = validate_qemu_path("ovmf_code", ovmf_code)
+    ovmf_vars_s = validate_qemu_path("ovmf_vars", ovmf_vars)
+    qmp_sock_s = validate_qemu_path("qmp_sock", qmp_sock)
+    vvfat_s = validate_qemu_path("vvfat_dir", vvfat_dir, forbid_colon=True) if vvfat_dir is not None else None
+    image_s = validate_qemu_path("image_path", image_path) if image_path is not None else None
+    iso_s = validate_qemu_path("iso_path", iso_path) if iso_path is not None else None
+    display_s = _validate_qemu_option("display", display)
+    serial_s = _validate_qemu_option("serial", serial)
+    nic_s = _validate_qemu_option("nic", nic)
+    machine_s = (
+        _validate_qemu_option("machine", machine) if machine else ("q35,kernel-irqchip=split" if iommu else "q35")
+    )
+    accel_s = _validate_qemu_option("accel", accel) if accel else None
+    for arg in extra:
+        if any(ord(c) < 0x20 or ord(c) == 0x7F for c in arg):
+            raise ValueError(f"QEMU extra argument contains a control character: {arg!r}")
+    # `accel` names the accelerator outright; the `kvm` flag only decides when it is not named.
+    uses_kvm = (accel_s or "kvm") == "kvm" and (accel_s is not None or kvm)
+    cpu_s = (
+        _validate_qemu_option("cpu", cpu_model)
+        if cpu_model
+        else ("host" if uses_kvm else "qemu64,+avx2,+bmi1,+bmi2,+fma")
+    )
     # Note: omit `-no-shutdown` so `isa-debug-exit` exits QEMU cleanly with code 33
     # instead of pausing the VM until timeout; `-display none` keeps OVMF's default
     # standard VGA/GOP framebuffer active so Limine hands the kernel a real GOP FB.
     args = [
         "-machine",
-        machine,
+        machine_s,
         "-m",
         str(ram_mib),
         "-smp",
         str(cpus),
         "-display",
-        "none",
+        display_s,
         "-serial",
-        "stdio",
-        "-no-reboot",
-        "-net",
-        "none",
+        serial_s,
+        *([] if reboot else ["-no-reboot"]),
+    ]
+    args += ["-net", "none"] if nic_s == "none" else ["-nic", nic_s]
+    args += [
         "-drive",
         f"if=pflash,format=raw,readonly=on,file={ovmf_code_s}",
         "-drive",
@@ -217,22 +255,32 @@ def build_qemu_args(
         "-device",
         f"isa-debug-exit,iobase=0x{QEMU_DEBUG_EXIT_PORT:x},iosize=0x04",
     ]
-    if kvm:
-        args.extend(["-accel", "kvm", "-cpu", "host"])
+    if accel_s is not None:
+        args.extend(["-accel", accel_s, "-cpu", cpu_s])
+    elif uses_kvm:
+        args.extend(["-accel", "kvm", "-cpu", cpu_s])
     else:
-        args.extend(["-accel", "tcg", "-cpu", "qemu64,+avx2,+bmi1,+bmi2,+fma"])
+        args.extend(["-accel", "tcg", "-cpu", cpu_s])
     if iommu:
         args.extend(["-device", "intel-iommu,intremap=on"])
+    if usb:
+        args.extend(["-device", "qemu-xhci", "-device", "usb-kbd", "-device", "usb-tablet"])
     if vvfat_s is not None:
         # Use virtio-blk with readonly=on because q35 AHCI rejects read-only `fat:ro:` nodes.
         args.extend(["-drive", f"if=virtio,format=raw,readonly=on,file=fat:ro:{vvfat_s}"])
     elif image_s is not None:
-        args.extend(["-drive", f"format=raw,snapshot=on,file={image_s}"])
+        # snapshot=on unless the developer asked for a persistent disk: a boot never rewrites the image.
+        args.extend(
+            [
+                "-drive",
+                f"format={_validate_qemu_option('format', disk_format)},{'' if persistent else 'snapshot=on,'}file={image_s}",
+            ]
+        )
     elif iso_s is not None:
         args.extend(["-drive", f"media=cdrom,readonly=on,file={iso_s}"])
     if gdb_port is not None:
         args.extend(["-gdb", f"tcp:127.0.0.1:{gdb_port}", "-S"])
-    return args
+    return [*args, *extra]
 
 
 def qmp_command(sock_path: Path, execute: str) -> dict[str, object]:
@@ -317,6 +365,60 @@ def run_selftest() -> int:
         except ValueError:
             pass
 
+    # run.py's choices: the defaults above stay the T3 contract, these are the developer knobs.
+    def args_for(**overrides: Any) -> list[str]:
+        """build_qemu_args on a fixed VM, with the developer knobs overridden per case."""
+        kw: dict[str, Any] = {
+            "image_path": None,
+            "vvfat_dir": Path("/tmp/vv"),
+            "ovmf_code": Path("/usr/share/edk2/x64/OVMF_CODE.4m.fd"),
+            "ovmf_vars": Path("/tmp/vars.fd"),
+            "qmp_sock": Path("/tmp/qmp.sock"),
+            "cpus": 2,
+            "ram_mib": 512,
+            "kvm": True,
+            "iommu": False,
+            "gdb_port": 1234,
+        }
+        kw.update(overrides)
+        return build_qemu_args(**kw)
+
+    dev = args_for(
+        display="gtk",
+        serial="mon:stdio",
+        accel="tcg",
+        cpu_model="max",
+        machine="q35,mem-merge=off",
+        usb=True,
+        nic="user,model=e1000e",
+        reboot=True,
+        extra=("-d", "int"),
+    )
+    assert dev[dev.index("-display") + 1] == "gtk" and dev[dev.index("-serial") + 1] == "mon:stdio"
+    assert dev[dev.index("-accel") + 1] == "tcg" and dev[dev.index("-cpu") + 1] == "max", "a named accelerator wins"
+    assert "q35,mem-merge=off" in dev and "-no-reboot" not in dev and "-net" not in dev
+    assert "user,model=e1000e" in dev and "usb-kbd" in dev and "usb-tablet" in dev and dev[-2:] == ["-d", "int"]
+    assert "tcp:127.0.0.1:1234" in dev and "-S" in dev
+    vmdk = args_for(vvfat_dir=None, image_path=Path("/tmp/a.vmdk"), disk_format="vmdk", persistent=True)
+    assert "format=vmdk,file=/tmp/a.vmdk" in vmdk, "persistent disks drop the snapshot"
+    plain = args_for()
+    assert (
+        "format=raw,snapshot=on,file=/tmp/vv" not in plain
+        and "if=virtio,format=raw,readonly=on,file=fat:ro:/tmp/vv" in plain
+    )
+    for knob, bad in (
+        ("display", "gtk x"),
+        ("serial", "stdio\n"),
+        ("nic", ""),
+        ("accel", "kvm -x"),
+        ("extra", ("a\x1b",)),
+    ):
+        try:
+            args_for(**{knob: bad})
+            raise AssertionError(f"build_qemu_args accepted an unsafe {knob}: {bad!r}")
+        except ValueError:
+            pass
+
     vmx = render_vmx(vmdk="soliton-minimal.vmdk", iso="soliton-minimal.iso", profile="minimal")
     for needle in (
         'firmware = "efi"',
@@ -325,10 +427,10 @@ def run_selftest() -> int:
         'serial0.fileType = "file"',
     ):
         assert needle in vmx, needle
-    for vmdk, iso, profile in (('x"\ny=1', "a.iso", "minimal"), ("a", "b", "p\nq"), ("a", "b", "p/q")):
+    for bad_vmdk, bad_iso, bad_profile in (('x"\ny=1', "a.iso", "minimal"), ("a", "b", "p\nq"), ("a", "b", "p/q")):
         try:
-            render_vmx(vmdk=vmdk, iso=iso, profile=profile)
-            raise AssertionError(f"render_vmx accepted an unsafe name: {(vmdk, iso, profile)}")
+            render_vmx(vmdk=bad_vmdk, iso=bad_iso, profile=bad_profile)
+            raise AssertionError(f"render_vmx accepted an unsafe name: {(bad_vmdk, bad_iso, bad_profile)}")
         except ValueError:
             pass
     with tempfile.TemporaryDirectory(prefix="soliton-vmx-") as td:

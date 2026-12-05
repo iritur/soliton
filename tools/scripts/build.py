@@ -22,6 +22,7 @@ import argparse
 import dataclasses
 import datetime
 import json
+import struct
 import subprocess
 import sys
 import tempfile
@@ -651,6 +652,66 @@ def size_lines(results: Sequence[StepResult]) -> list[tuple[str, str]]:
     return [(line.strip(), A_DIM) for r in results for line in r.output.splitlines() if line.startswith("size ")]
 
 
+# The Limine marker magics (kernel/arch/src/limine.rs). A kernel whose PT_LOAD segments carry a
+# stray copy of the end-marker magic boots into "base revision 3 unsupported": the bootloader
+# takes the stray for the *first* end marker, finds it ahead of the start marker and leaves the
+# protocol unprocessed. Release builds used to dodge this by optimiser luck (383efaa); this
+# scan is the tripwire for the whole class, in every build mode.
+LIMINE_START = (0xF6B8F4B39DE7D1AE, 0xFAB91A6940FCB9CF, 0x785C6ED015D3E316, 0x181E920A7852B9D9)
+LIMINE_END = (0xADC0E0531BB10D03, 0x9572709F31764C62)
+LIMINE_TAG = (0xF9562B2D5C95A6C8, 0x6A7B384944536BDC)
+
+
+def scan_limine_markers(data: bytes) -> dict[str, list[int]]:
+    """8-aligned file offsets of each full marker magic inside a PT_LOAD segment; {} when not an ELF64 image."""
+    if len(data) < 0x40 or data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
+        return {}
+    ph_size, ph_count = struct.unpack_from("<HH", data, 0x36)
+    ph_off = struct.unpack_from("<Q", data, 0x20)[0]
+    spans = []
+    for i in range(ph_count):
+        p_type, _flags, p_offset, _vaddr, _paddr, p_filesz, _memsz, _align = struct.unpack_from(
+            "<IIQQQQQQ", data, ph_off + i * ph_size
+        )
+        if p_type == 1:
+            spans.append((p_offset, p_offset + p_filesz))
+    out: dict[str, list[int]] = {}
+    for name, magic in (("start", LIMINE_START), ("end", LIMINE_END), ("tag", LIMINE_TAG)):
+        needle = b"".join(struct.pack("<Q", word) for word in magic)
+        hits, pos = [], 0
+        while True:
+            pos = data.find(needle, pos)
+            if pos < 0:
+                break
+            if pos % 8 == 0 and any(begin <= pos and pos + len(needle) <= end for begin, end in spans):
+                hits.append(pos)
+            pos += 1
+        out[name] = hits
+    return out
+
+
+def marker_lines(opts: BuildOptions) -> list[tuple[str, str]]:
+    """Post-build tripwire: a kernel whose Limine markers are ambiguous cannot boot."""
+    out: list[tuple[str, str]] = []
+    for profile in opts.profiles:
+        elf = elf_path(opts, profile)
+        if not elf.is_file():
+            continue
+        scan = scan_limine_markers(elf.read_bytes())
+        if not scan:
+            continue  # not an ELF64 image: nothing to judge here
+        starts, ends, tags = scan["start"], scan["end"], scan["tag"]
+        if starts and ends and len(tags) == 1 and max(starts) < min(ends):
+            continue
+        message = (
+            f"  ! {rel(elf)}: Limine markers ambiguous ({len(starts)} start / {len(ends)} end / {len(tags)} base-revision tag in PT_LOAD)"
+            " — booting will fail with “base revision 3 unsupported”. A stray copy of a marker constant"
+            " in .rodata does this; see markers_intact() in kernel/arch/src/limine.rs."
+        )
+        out.append((message, A_ERR))
+    return out
+
+
 def boot_notes(opts: BuildOptions) -> list[tuple[str, str]]:
     fmt = boot_format(opts)
     if fmt is None:
@@ -724,6 +785,7 @@ def json_doc(
             for r in results
         ]
         doc["ok"] = all_ok(results)
+        doc["marker_warnings"] = [text.strip() for text, _attr in marker_lines(opts)]
     return doc
 
 
@@ -796,7 +858,12 @@ def show_result(
     for text, attr in result_lines(results):
         out(c(attr, text))
     out("")
-    for text, _attr in [*artifact_lines(opts, existing_only=True), *size_lines(results), *boot_notes(opts)]:
+    for text, _attr in [
+        *artifact_lines(opts, existing_only=True),
+        *size_lines(results),
+        *marker_lines(opts),
+        *boot_notes(opts),
+    ]:
         out(text)
     for text, attr in gaps_lines(gaps, heading="Skipped for missing prerequisites"):
         out(c(attr, text) if attr != A_NORMAL else text)
@@ -865,6 +932,7 @@ def _build_and_result(
             ("", A_NORMAL),
             *artifact_lines(opts, existing_only=True),
             *size_lines(results),
+            *marker_lines(opts),
             *boot_notes(opts),
             (f"Log: {rel(log_path)}", A_DIM),
         ]
@@ -1040,6 +1108,32 @@ def run_selftest() -> int:
     import io
     import os
     import tomllib
+
+    def mini_elf(payload: bytes) -> bytes:
+        """A minimal ELF64 with one PT_LOAD covering `payload` at file offset 0x80."""
+        ident = b"\x7fELF" + bytes([2, 1, 1, 0]) + b"\0" * 8
+        header = struct.pack("<HHIQQQIHHHHHH", 2, 0x3E, 1, 0, 0x40, 0, 0, 64, 56, 1, 0, 0, 0)
+        phdr = struct.pack(
+            "<IIQQQQQQ", 1, 5, 0x80, 0xFFFFFFFF80000000, 0xFFFFFFFF80000000, len(payload), len(payload), 0x1000
+        )
+        return ident + header + phdr + b"\0" * 8 + payload  # payload sits at the declared p_offset 0x80
+
+    def words(*values: int) -> bytes:
+        return b"".join(struct.pack("<Q", value) for value in values)
+
+    start, end, tag = LIMINE_START, LIMINE_END, LIMINE_TAG
+    good = mini_elf(words(*start, *tag, *end) + b"\0" * 8)
+    scan = scan_limine_markers(good)
+    assert (
+        [hex(x) for x in scan["start"]] == ["0x80"]
+        and [hex(x) for x in scan["tag"]] == ["0xa0"]
+        and [hex(x) for x in scan["end"]] == ["0xb0"]
+    ), scan
+    # a stray end marker ahead of the start marker: the 383efaa bug, seen from the outside
+    broken = mini_elf(words(*end, *start, *tag, *end) + b"\0" * 8)
+    scan = scan_limine_markers(broken)
+    assert len(scan["end"]) == 2 and scan["end"][0] < scan["start"][0], scan
+    assert scan_limine_markers(b"\x7fELFshort") == {} and scan_limine_markers(b"\x7fELF" + b"\3" + b"\0" * 200) == {}
 
     from tui import (
         KEY_DOWN,
@@ -1296,12 +1390,24 @@ def run_selftest() -> int:
             raise AssertionError("_q accepted a quote")
         except ValueError:
             pass
+        # The marker tripwire: silent on a good image and on a non-ELF file, an error line on 383efaa-style ambiguity.
+        elf.write_bytes(b"\x7fELF" + b"\0" * 123)
+        assert marker_lines(opts) == []
+        elf.write_bytes(good)
+        assert marker_lines(opts) == []
+        elf.write_bytes(broken)
+        lines = marker_lines(opts)
+        assert len(lines) == 1 and lines[0][1] == A_ERR, lines
+        assert "Limine markers ambiguous (1 start / 2 end / 1 base-revision tag" in lines[0][0], lines[0][0]
+        assert "markers_intact()" in lines[0][0]
+        warn = json_doc(opts, [], [], results=[])["marker_warnings"]
+        assert warn and "ambiguous" in warn[0]
 
         # A report line flags an image older than its kernel ELF.
         os.utime(vv, (1_000, 1_000))
         os.utime(elf, (2_000, 2_000))
-        lines = [line for line, _attr in artifact_lines(opts, existing_only=True, now=3_000)]
-        assert lines[0].endswith("(16 min ago)") and lines[1].endswith("older than the kernel ELF: rebuild"), lines
+        stale = [line for line, _attr in artifact_lines(opts, existing_only=True, now=3_000)]
+        assert stale[0].endswith("(16 min ago)") and stale[1].endswith("older than the kernel ELF: rebuild"), stale
 
         # The image steps really run image.py and vm.py: the VMware bundle end to end where the host has the tools.
         bundle = dataclasses.replace(vmware, kernel=False, kernel_dir=str(root / "k"), out_dir=str(root / "i"))
@@ -1476,8 +1582,8 @@ def run_selftest() -> int:
         assert all(set(row) >= {"path", "kind", "size", "age"} for row in listed["artifacts"])
 
     print(
-        "build selftest: OK (presets → flags → options form, plans, gaps, manifest, real image steps, "
-        "TUI + plain flows, --dry-run/--json/--list)"
+        "build selftest: OK (presets → flags → options form, plans, gaps, manifest, Limine marker tripwire, "
+        "real image steps, TUI + plain flows, --dry-run/--json/--list)"
     )
     return 0
 
