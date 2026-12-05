@@ -58,8 +58,8 @@ pacman = ["python", "uv", "ruff", "ty", "mypy", "python-pytest", "python-pyelfto
 title = "QEMU/KVM, OVMF UEFI, Limine & disk-image tools"
 milestone = "M0"
 tiers = "T3-T5"
-description = "QEMU x86_64 with KVM, EDK2 OVMF UEFI firmware, Limine bootloader, and FAT/GPT/ISO image tools (libisoburn provides xorriso)."
-pacman = ["qemu-system-x86", "edk2-ovmf", "limine", "mtools", "dosfstools", "gptfdisk", "libisoburn"]
+description = "QEMU x86_64 with KVM, EDK2 OVMF UEFI firmware, Limine bootloader, and FAT/GPT/ISO image tools (libisoburn provides xorriso; qemu-img converts raw images to VMware .vmdk)."
+pacman = ["qemu-system-x86", "edk2-ovmf", "limine", "mtools", "dosfstools", "gptfdisk", "libisoburn", "qemu-img"]
 
 [groups.cargo_core]
 title = "Cargo test, supply-chain & workspace tools"
