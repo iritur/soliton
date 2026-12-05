@@ -17,6 +17,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import faulthandler
 import json
 import os
 import re
@@ -219,32 +220,60 @@ def check_ci_yaml_plain_scalars(wt: Path) -> list[str]:
     return problems
 
 
-def _run_py(wt: Path, rel_script: str, extra: list[str]) -> subprocess.CompletedProcess[str]:
+def _bounded_run(
+    cmd: list[str], *, cwd: Path, env: dict[str, str] | None, timeout_s: int
+) -> subprocess.CompletedProcess[str]:
+    """Run a child under a hard wall-clock bound and return rc=124 on expiry.
+
+    A wedged child must become a NAMED red check inside the summary, not a
+    job that sits in progress until GitHub's 6-hour default kills it (that
+    exact zombie is why CI hung all of 2026-12-05)."""
+    try:
+        return subprocess.run(
+            cmd,
+            cwd=cwd,
+            shell=False,
+            capture_output=True,
+            text=True,
+            check=False,
+            env=env,
+            timeout=timeout_s,
+        )
+    except subprocess.TimeoutExpired as exc:
+        tail = f"TIMEOUT after {timeout_s}s (host cwd={cwd.name}, cmd={' '.join(cmd[:3])}...)"
+        return subprocess.CompletedProcess(
+            args=cmd,
+            returncode=124,
+            stdout=_decode_text(exc.stdout),
+            stderr=(f"{tail}\n" + _decode_text(exc.stderr)),
+        )
+
+
+def _decode_text(stream: object) -> str:
+    """subprocess.TimeoutExpired hands back bytes/str depending on mode — normalize."""
+    if isinstance(stream, bytes):
+        return stream.decode(errors="replace")
+    return stream or ""
+
+
+def _run_py(
+    wt: Path, rel_script: str, extra: list[str], timeout_s: int = 300
+) -> subprocess.CompletedProcess[str]:
     script_path = (wt / rel_script).resolve(strict=True)
     script_path.relative_to(wt)
-    return subprocess.run(
+    return _bounded_run(
         ["/usr/bin/python3", "-I", str(script_path), *extra],
         cwd=wt,
-        shell=False,
-        capture_output=True,
-        text=True,
-        check=False,
+        env=None,
+        timeout_s=timeout_s,
     )
 
 
 def _run_cargo(
-    wt: Path, args: list[str], extra_env: dict[str, str] | None = None
+    wt: Path, args: list[str], extra_env: dict[str, str] | None = None, timeout_s: int = 2400
 ) -> subprocess.CompletedProcess[str]:
     env = {**os.environ, **extra_env} if extra_env else None
-    return subprocess.run(
-        ["cargo", *args],
-        cwd=wt,
-        shell=False,
-        capture_output=True,
-        text=True,
-        check=False,
-        env=env,
-    )
+    return _bounded_run(["cargo", *args], cwd=wt, env=env, timeout_s=timeout_s)
 
 
 def _summarize_boot_output(stdout: str) -> str:
@@ -348,7 +377,7 @@ def _run_t3_profile_boots(
             if iommu:
                 vm_args.append("--iommu")
             t0 = time.monotonic()
-            vm_res = _run_py(wt, "tools/scripts/vm.py", vm_args)
+            vm_res = _run_py(wt, "tools/scripts/vm.py", vm_args, timeout_s=600)
             vm_ok = vm_res.returncode == 0
             vm_detail = (
                 _summarize_boot_output(vm_res.stdout)
@@ -399,6 +428,7 @@ def _run_t3_profile_boots(
                         "--expect-not",
                         "gop: unavailable",
                     ],
+                    timeout_s=600,
                 )
                 bg_ok = bg_res.returncode == 0
                 bg_detail = (
@@ -431,7 +461,7 @@ def _run_deep_instruments(
     t0 = time.monotonic()
     if not record(
         "loom litmus",
-        _run_cargo(wt, ["test", "-p", "sol-abi", "--features", "loom", "--", "litmus"]),
+        _run_cargo(wt, ["test", "-p", "sol-abi", "--features", "loom", "--", "litmus"], timeout_s=3600),
         t0,
     ):
         return False
@@ -445,6 +475,7 @@ def _run_deep_instruments(
                 wt,
                 [f"+{nightly}", "miri", "test", "-p", "sol-abi"],
                 extra_env={"CARGO_TARGET_DIR": "target/nightly"},
+                timeout_s=3600,
             ),
             t0,
         ):
@@ -570,26 +601,26 @@ def run_tier(
             return False, results, []
     else:
         t0 = time.monotonic()
-        if not record("cargo fmt --check", _run_cargo(wt, ["fmt", "--all", "--check"]), t0):
+        if not record("cargo fmt --check", _run_cargo(wt, ["fmt", "--all", "--check"], timeout_s=300), t0):
             return False, results, []
 
         t0 = time.monotonic()
-        if not record("clippy xtask", _run_cargo(wt, ["clippy", "-p", "soliton-xtask", "--all-targets", "--", "-D", "warnings"]), t0):
+        if not record("clippy xtask", _run_cargo(wt, ["clippy", "-p", "soliton-xtask", "--all-targets", "--", "-D", "warnings"], timeout_s=1200), t0):
             return False, results, []
 
         t0 = time.monotonic()
-        if not record("xtask selftest", _run_cargo(wt, ["xtask", "selftest"]), t0):
+        if not record("xtask selftest", _run_cargo(wt, ["xtask", "selftest"], timeout_s=600), t0):
             return False, results, []
 
         t0 = time.monotonic()
-        t_res = _run_cargo(wt, ["test", "--workspace"])
+        t_res = _run_cargo(wt, ["test", "--workspace"], timeout_s=2700)
         if not record("cargo test --workspace", t_res, t0):
             return False, results, []
         for m in re.finditer(r"^test\s+(\S+)\s+\.\.\.\s+ok$", t_res.stdout, re.MULTILINE):
             executed_ids.add(f"xtask:{m.group(1)}")
 
         t0 = time.monotonic()
-        if not record("cargo check --workspace", _run_cargo(wt, ["check", "--workspace"]), t0):
+        if not record("cargo check --workspace", _run_cargo(wt, ["check", "--workspace"], timeout_s=1200), t0):
             return False, results, []
 
         # hakari feature-unification gate (ADR-024): the generated stub must match
@@ -597,9 +628,9 @@ def run_tier(
         # loud skip with instructions (owner rule 2026-12-04), never a silent pass.
         if _has_cargo_plugin("cargo-hakari"):
             t0 = time.monotonic()
-            ok = record("hakari verify", _run_cargo(wt, ["hakari", "verify"]), t0)
+            ok = record("hakari verify", _run_cargo(wt, ["hakari", "verify"], timeout_s=300), t0)
             if ok:
-                ok = record("hakari dep lines", _run_cargo(wt, ["hakari", "manage-deps", "-n"]), t0)
+                ok = record("hakari dep lines", _run_cargo(wt, ["hakari", "manage-deps", "-n"], timeout_s=300), t0)
             if not ok:
                 return False, results, []
         else:
@@ -615,7 +646,7 @@ def run_tier(
 
         if tier >= 2 and shutil.which("cargo-deny") and (wt / "tools" / "deny.toml").is_file():
             t0 = time.monotonic()
-            r = _run_cargo(wt, ["deny", "--config", "tools/deny.toml", "check", "bans", "licenses", "sources"])
+            r = _run_cargo(wt, ["deny", "--config", "tools/deny.toml", "check", "bans", "licenses", "sources"], timeout_s=600)
             if not record("cargo deny", r, t0):
                 return False, results, []
 
@@ -714,6 +745,10 @@ def main() -> int:
     wt = resolve_worktree(args.worktree)
     changed = git_changed_paths(wt, args.base)
     classification = classify_diff(changed)
+
+    # Breadcrumbs: if this interpreter ever wedges outside a bounded child, the
+    # stack lands in the CI job log every 10 min instead of a silent 6-hour hang.
+    faulthandler.dump_traceback_later(600, repeat=True)
 
     if args.classify:
         payload = {"worktree": str(wt), "base": args.base, "changed": changed, **classification}
