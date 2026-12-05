@@ -47,6 +47,30 @@ pub const LIMINE_HHDM_REQUEST_ID: [u64; 4] = [
     0x6398_4e95_9a98_244b,
 ];
 
+/// Limine memory-map request ID.
+pub const LIMINE_MEMMAP_REQUEST_ID: [u64; 4] = [
+    LIMINE_COMMON_MAGIC[0],
+    LIMINE_COMMON_MAGIC[1],
+    0x67cf_3d9d_378a_806f,
+    0xe304_acdf_c50c_3c62,
+];
+
+/// Limine memory-map entry type: memory the kernel may freely use.
+pub const MEMMAP_USABLE: u64 = 0;
+/// Limine memory-map entry type: bootloader-owned until boot info parsing ends.
+pub const MEMMAP_BOOTLOADER_RECLAIMABLE: u64 = 5;
+/// Limine memory-map entry type: the kernel image and modules.
+pub const MEMMAP_EXECUTABLE_AND_MODULES: u64 = 6;
+
+/// Limine executable-file request ID — answers with the loaded kernel
+/// file, whose `address` field is the physical base of the image.
+pub const LIMINE_EXECUTABLE_FILE_REQUEST_ID: [u64; 4] = [
+    LIMINE_COMMON_MAGIC[0],
+    LIMINE_COMMON_MAGIC[1],
+    0xad97_e90e_83f1_ed67,
+    0x31eb_5d1c_5ff2_3b69,
+];
+
 /// Limine `memory_model` tag indicating direct linear RGB pixels.
 pub const LIMINE_FRAMEBUFFER_RGB: u8 = 1;
 
@@ -171,6 +195,146 @@ impl SyncCell<HhdmRequest> {
         // SAFETY: aligned volatile read of the offset field.
         Some(unsafe { ptr::read_volatile(offset_ptr) })
     }
+}
+
+/// One Limine memory-map entry (`struct limine_memmap_entry`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemmapEntry {
+    /// Physical base address of the region.
+    pub base: u64,
+    /// Length of the region in bytes.
+    pub length: u64,
+    /// Region type — [`MEMMAP_USABLE`] is the only type a frame pool may take.
+    pub entry_type: u64,
+}
+
+/// Limine memory-map response (`struct limine_memmap_response`).
+///
+/// `entries` points at an array of entry POINTERS (the Limine response
+/// convention), not at a flat entry array.
+#[repr(C)]
+pub struct MemmapResponse {
+    pub revision: u64,
+    pub entry_count: u64,
+    pub entries: *const *const MemmapEntry,
+}
+
+/// Limine memory-map request (`struct limine_memmap_request`).
+#[repr(C)]
+pub struct MemmapRequest {
+    pub id: [u64; 4],
+    pub revision: u64,
+    pub response: *const MemmapResponse,
+}
+
+impl MemmapRequest {
+    /// Constructs a revision-0 memory-map request with a null response slot.
+    pub const fn new() -> Self {
+        Self {
+            id: LIMINE_MEMMAP_REQUEST_ID,
+            revision: 0,
+            response: ptr::null(),
+        }
+    }
+}
+
+impl Default for MemmapRequest {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Upper bound on memory-map entries copied out of the bootloader's table.
+/// OVMF's firmware map plus Limine's own reservations stay far below this;
+/// a table that exceeds the bound is refused rather than truncated.
+pub const MAX_MEMMAP_ENTRIES: usize = 64;
+
+/// A kernel-owned copy of the bootloader's usable memory-map entries.
+///
+/// The copy exists so frame allocation never re-reads Limine-owned bytes:
+/// the map is read exactly once, here, and the kernel owns its snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemmapSnapshot {
+    pub entries: [MemmapEntry; MAX_MEMMAP_ENTRIES],
+    pub len: usize,
+}
+
+impl MemmapSnapshot {
+    /// An empty snapshot.
+    pub const fn empty() -> Self {
+        Self {
+            entries: [MemmapEntry {
+                base: 0,
+                length: 0,
+                entry_type: 0,
+            }; MAX_MEMMAP_ENTRIES],
+            len: 0,
+        }
+    }
+}
+
+/// Why the memory map could not be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemmapError {
+    /// Limine left the response pointer null.
+    NoResponse,
+    /// The bootloader's table does not fit [`MAX_MEMMAP_ENTRIES`].
+    TooManyEntries,
+    /// The response named a null entries array.
+    NullEntries,
+}
+
+/// Reads the bootloader's memory map into a kernel-owned snapshot, keeping
+/// only [`MEMMAP_USABLE`] regions.
+///
+/// Errors name the protocol failure — the caller must not guess at memory
+/// it was not told about.
+pub fn usable_memmap(req: &SyncCell<MemmapRequest>) -> Result<MemmapSnapshot, MemmapError> {
+    let req_ptr = req.as_ptr();
+    // SAFETY: `req_ptr` comes from `&req`, so projecting to `response` stays
+    // within the same valid, aligned `MemmapRequest` allocation.
+    let resp_field = unsafe { &raw const (*req_ptr).response };
+    // SAFETY: aligned pointer-sized volatile read of the response slot.
+    let resp_ptr = unsafe { ptr::read_volatile(resp_field) };
+    if resp_ptr.is_null() {
+        return Err(MemmapError::NoResponse);
+    }
+    // SAFETY: the non-null response points at a Limine-populated, aligned
+    // response that stays alive for the kernel's lifetime.
+    let count_ptr = unsafe { &raw const (*resp_ptr).entry_count };
+    // SAFETY: field projection within the same Limine-owned response.
+    let entries_ptr = unsafe { &raw const (*resp_ptr).entries };
+    // SAFETY: aligned volatile read of the response's entry count.
+    let count = unsafe { ptr::read_volatile(count_ptr) };
+    // SAFETY: aligned volatile read of the response's entries pointer.
+    let entry_table = unsafe { ptr::read_volatile(entries_ptr) };
+    if count > MAX_MEMMAP_ENTRIES as u64 {
+        return Err(MemmapError::TooManyEntries);
+    }
+    if entry_table.is_null() {
+        return Err(MemmapError::NullEntries);
+    }
+
+    let mut snapshot = MemmapSnapshot::empty();
+    for i in 0..count as usize {
+        // SAFETY: `i < count` bounds the Limine-populated entry-pointer
+        // array.
+        let slot = unsafe { entry_table.add(i) };
+        // SAFETY: `slot` points at one pointer of the response's table.
+        let entry_ptr = unsafe { ptr::read_volatile(slot) };
+        if entry_ptr.is_null() {
+            return Err(MemmapError::NullEntries);
+        }
+        // SAFETY: the entry pointer names one Limine-populated entry.
+        let entry = unsafe { ptr::read_volatile(entry_ptr) };
+        if entry.entry_type == MEMMAP_USABLE {
+            let slot = snapshot.len;
+            snapshot.entries[slot] = entry;
+            snapshot.len += 1;
+        }
+    }
+    Ok(snapshot)
 }
 
 /// Limine framebuffer request (`struct limine_framebuffer_request`).
@@ -356,6 +520,99 @@ pub static LIMINE_HHDM_REQUEST: SyncCell<HhdmRequest> = SyncCell::new(HhdmReques
 #[cfg(target_os = "none")]
 #[used]
 #[unsafe(no_mangle)]
+#[unsafe(link_section = ".limine_requests")]
+pub static LIMINE_MEMMAP_REQUEST: SyncCell<MemmapRequest> = SyncCell::new(MemmapRequest::new());
+
+/// Limine executable-file request (`struct limine_executable_file_request`).
+#[repr(C)]
+pub struct ExecutableFileRequest {
+    pub id: [u64; 4],
+    pub revision: u64,
+    pub response: *const ExecutableFileResponse,
+}
+
+impl ExecutableFileRequest {
+    /// Constructs a revision-0 request with a null response slot.
+    pub const fn new() -> Self {
+        Self {
+            id: LIMINE_EXECUTABLE_FILE_REQUEST_ID,
+            revision: 0,
+            response: ptr::null(),
+        }
+    }
+}
+
+impl Default for ExecutableFileRequest {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Limine executable-file response (`struct limine_executable_file_response`).
+#[repr(C)]
+pub struct ExecutableFileResponse {
+    pub revision: u64,
+    pub file: *const LimineFile,
+}
+
+/// Limine file descriptor (`struct limine_file`), narrowed to the fields
+/// the kernel reads.
+#[repr(C)]
+pub struct LimineFile {
+    pub revision: u64,
+    /// Physical address of the file's load base (for the kernel: where
+    /// `0xffffffff80000000` landed in physical memory).
+    pub address: u64,
+    pub size: u64,
+    pub path: *const u8,
+    pub string: *const u8,
+    pub media_type: u32,
+    pub unused: u32,
+    pub tftp_ipv4: [u8; 4],
+    pub tftp_port: u32,
+    pub partition_index: u32,
+    pub mbr_disk_id: u32,
+}
+
+#[cfg(target_os = "none")]
+#[used]
+#[unsafe(no_mangle)]
+#[unsafe(link_section = ".limine_requests")]
+pub static LIMINE_EXECUTABLE_FILE_REQUEST: SyncCell<ExecutableFileRequest> =
+    SyncCell::new(ExecutableFileRequest::new());
+
+impl SyncCell<ExecutableFileRequest> {
+    /// Volatile-loads the physical base the kernel image was loaded at.
+    pub fn kernel_physical_base(&self) -> Option<u64> {
+        let req_ptr = self.as_ptr();
+        // SAFETY: field projection within the request allocation.
+        let resp_field = unsafe { &raw const (*req_ptr).response };
+        // SAFETY: aligned pointer-sized volatile read.
+        let resp_ptr = unsafe { ptr::read_volatile(resp_field) };
+        if resp_ptr.is_null() {
+            return None;
+        }
+        // SAFETY: Limine-populated response alive for the kernel lifetime.
+        let file_field = unsafe { &raw const (*resp_ptr).file };
+        // SAFETY: aligned volatile read.
+        let file_ptr = unsafe { ptr::read_volatile(file_field) };
+        if file_ptr.is_null() {
+            return None;
+        }
+        // SAFETY: field projection within the Limine file descriptor.
+        let addr_field = unsafe { &raw const (*file_ptr).address };
+        // SAFETY: aligned volatile read.
+        let address = unsafe { ptr::read_volatile(addr_field) };
+        if address == 0 {
+            return None;
+        }
+        Some(address)
+    }
+}
+
+#[cfg(target_os = "none")]
+#[used]
+#[unsafe(no_mangle)]
 #[unsafe(link_section = ".limine_requests_end")]
 pub static LIMINE_REQUESTS_END_MARKER: SyncCell<[u64; 2]> =
     SyncCell::new(LIMINE_REQUESTS_END_MAGIC);
@@ -485,6 +742,94 @@ mod tests {
             ptr::write_volatile(resp_slot, ptr::from_ref(&resp));
         }
         assert_eq!(req.offset(), Some(0xffff_8000_0000_0000));
+    }
+
+    #[test]
+    fn memmap_request_keeps_only_usable_regions_and_refuses_overflow() {
+        assert_eq!(
+            LIMINE_MEMMAP_REQUEST_ID,
+            [
+                LIMINE_COMMON_MAGIC[0],
+                LIMINE_COMMON_MAGIC[1],
+                0x67cf_3d9d_378a_806f,
+                0xe304_acdf_c50c_3c62,
+            ]
+        );
+        assert_eq!(size_of::<MemmapEntry>(), 24);
+        assert_eq!(size_of::<MemmapRequest>(), 48);
+        assert_eq!(offset_of!(MemmapRequest, response), 40);
+
+        // Unpopulated request reads as NoResponse.
+        let req = SyncCell::new(MemmapRequest::new());
+        assert_eq!(usable_memmap(&req), Err(MemmapError::NoResponse));
+
+        // Simulate Limine populating a mixed table: usable, reserved,
+        // bootloader-reclaimable, kernel. Only the usable one is copied.
+        let table = [
+            MemmapEntry {
+                base: 0x1000,
+                length: 0x10_0000,
+                entry_type: MEMMAP_USABLE,
+            },
+            MemmapEntry {
+                base: 0,
+                length: 0x1000,
+                entry_type: 2, // reserved
+            },
+            MemmapEntry {
+                base: 0x2000_0000,
+                length: 0x400_0000,
+                entry_type: MEMMAP_BOOTLOADER_RECLAIMABLE,
+            },
+            MemmapEntry {
+                base: 0xffff_ffff_8000_0000,
+                length: 0x10_0000,
+                entry_type: MEMMAP_EXECUTABLE_AND_MODULES,
+            },
+        ];
+        // The response convention: an array of entry POINTERS.
+        let ptrs: [*const MemmapEntry; 4] =
+            core::array::from_fn(|i| core::ptr::from_ref(&table[i]));
+        let resp = MemmapResponse {
+            revision: 0,
+            entry_count: table.len() as u64,
+            entries: ptrs.as_ptr(),
+        };
+        let req_mut = req.as_mut_ptr();
+        // SAFETY: `req` is local to this test, so field projection stays in bounds.
+        let resp_slot = unsafe { &raw mut (*req_mut).response };
+        // SAFETY: aligned volatile write of a pointer-sized slot owned by this test.
+        unsafe {
+            ptr::write_volatile(resp_slot, ptr::from_ref(&resp));
+        }
+
+        let snapshot = usable_memmap(&req).expect("a populated table");
+        assert_eq!(snapshot.len, 1);
+        assert_eq!(snapshot.entries[0].base, 0x1000);
+        assert_eq!(snapshot.entries[0].length, 0x10_0000);
+
+        // An overflowing table is refused, not truncated.
+        let big = [MemmapEntry {
+            base: 0,
+            length: 0x1000,
+            entry_type: MEMMAP_USABLE,
+        }; MAX_MEMMAP_ENTRIES + 1];
+        let big_ptrs: [*const MemmapEntry; MAX_MEMMAP_ENTRIES + 1] =
+            core::array::from_fn(|i| core::ptr::from_ref(&big[i]));
+        let big_resp = MemmapResponse {
+            revision: 0,
+            entry_count: big.len() as u64,
+            entries: big_ptrs.as_ptr(),
+        };
+        let req2 = SyncCell::new(MemmapRequest::new());
+        let slot2 = req2.as_mut_ptr();
+        // SAFETY: `req2` is local to this test.
+        let resp2_slot = unsafe { &raw mut (*slot2).response };
+        // SAFETY: aligned volatile write of a slot owned by this test.
+        unsafe {
+            ptr::write_volatile(resp2_slot, ptr::from_ref(&big_resp));
+        }
+        assert_eq!(usable_memmap(&req2), Err(MemmapError::TooManyEntries));
     }
 
     #[test]

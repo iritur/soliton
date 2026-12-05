@@ -59,6 +59,36 @@ impl GsBaseOps for NativeGsBase {
     }
 }
 
+/// Parks `value` in `IA32_KERNEL_GS_BASE`, the MSR `swapgs` exchanges
+/// with `IA32_GS_BASE`.
+///
+/// The exchange contract: `swapgs` swaps GS.base and this MSR, so while
+/// the kernel runs (GS.base = kernel per-CPU area), this MSR must hold
+/// the *user's* base — 0 until a guest exists (`syscall_entry`'s stub
+/// swaps at entry to pick the kernel base up, and swaps again at exit /
+/// `enter_user` to hand the user side back). Writing the KERNEL base
+/// here makes every exchange a no-op and hands ring 3 the kernel's
+/// per-CPU base — a total boundary failure with the base inverted from
+/// the one the name suggests.
+///
+/// # Safety
+///
+/// Ring 0 boot context; exactly once per CPU, before the syscall
+/// interface is enabled.
+pub unsafe fn write_kernel_gs_base(value: u64) {
+    // SAFETY: `wrmsr` to IA32_KERNEL_GS_BASE is ring-0-only, no memory
+    // operands.
+    unsafe {
+        core::arch::asm!(
+            "wrmsr",
+            in("ecx") IA32_KERNEL_GS_BASE,
+            in("eax") value as u32,
+            in("edx") (value >> 32) as u32,
+            options(nostack),
+        );
+    }
+}
+
 /// Registration failures with distinct meanings for boot diagnostics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PerCpuError {
