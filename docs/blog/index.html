@@ -74,19 +74,91 @@
           </a>
         </li>
 
+        <li class="entry-item">
+          <a class="entry-link" href="02/index.html">
+            <span class="entry-num">02</span>
+            <span>
+              <span class="entry-title">Segments After Segmentation: The Long-Mode GDT, TSS and the IST Double-Fault Stack</span>
+              <span class="entry-summary">
+                kernel/arch, Part 1 of 4 — why 64-bit mode still demands a descriptor table,
+                how const-constructed tables and a packed 104-byte TSS give Soliton its
+                selectors and its double-fault safety net, and what the byte-level tests pin.
+              </span>
+            </span>
+            <span class="entry-meta">
+              2026-12-05<br />
+              <span class="entry-tag">M1.2 · kernel/arch</span>
+            </span>
+          </a>
+        </li>
+
+        <li class="entry-item">
+          <a class="entry-link" href="03/index.html">
+            <span class="entry-num">03</span>
+            <span>
+              <span class="entry-title">Canonical Bits: Four-Level Paging as Host-Testable Pure Logic</span>
+              <span class="entry-summary">
+                kernel/arch, Part 2 of 4 — canonical addresses, the PML4-to-PT walk, PTE
+                constructors that refuse misaligned frames instead of truncating them, and
+                CR3/PCID packing proven byte-exact against the SDM on the host.
+              </span>
+            </span>
+            <span class="entry-meta">
+              2026-12-05<br />
+              <span class="entry-tag">M1.2 · kernel/arch</span>
+            </span>
+          </a>
+        </li>
+
+        <li class="entry-item">
+          <a class="entry-link" href="04/index.html">
+            <span class="entry-num">04</span>
+            <span>
+              <span class="entry-title">Interrupts Before Trouble: The IDT, Naked Entry Stubs and the Triple-Fault-Proof Boot</span>
+              <span class="entry-summary">
+                kernel/arch, Part 3 of 4 — why the IDT loads before the GDT swap, how naked
+                stubs and one shared trampoline route 32 exceptions plus every stray vector
+                into a single dispatcher, and why an unconfigured IRQ can no longer kill boot.
+              </span>
+            </span>
+            <span class="entry-meta">
+              2026-12-05<br />
+              <span class="entry-tag">M1.2 · kernel/arch</span>
+            </span>
+          </a>
+        </li>
+
+        <li class="entry-item">
+          <a class="entry-link" href="05/index.html">
+            <span class="entry-num">05</span>
+            <span>
+              <span class="entry-title">Counting Without a Clock: TSC Reading, CPUID Leaf 0x15 and Deadline Math</span>
+              <span class="entry-summary">
+                kernel/arch, Part 4 of 4 — rdtsc in ring 0, frequency from CPUID leaf 0x15
+                with the register-order trap pinned by test, overflow-checked deadline math,
+                and the TSC-deadline timer the scheduler will inherit.
+              </span>
+            </span>
+            <span class="entry-meta">
+              2026-12-05<br />
+              <span class="entry-tag">M1.2 · kernel/arch</span>
+            </span>
+          </a>
+        </li>
+
         <li class="entry-item is-planned">
           <div class="entry-planned-row">
-            <span class="entry-num">02</span>
+            <span class="entry-num">06</span>
             <span>
               <span class="entry-title">The .zcode/ Harness: Agents, Skills, Process Hooks &amp; Workflows</span>
               <span class="entry-summary">
-                Next entry — how Soliton structures 17 role agents, 13 skills, fail-closed Python
+                Planned — how Soliton structures 17 role agents, 13 skills, fail-closed Python
                 PreToolUse/PostToolUse/Stop hooks, and repaired dynamic workflows for AI-assisted
                 OS development.
               </span>
             </span>
             <span class="entry-meta">
-              Next Entry<br />
+              Planned<br />
               <span class="entry-tag">M0.6 · Harness</span>
             </span>
           </div>
