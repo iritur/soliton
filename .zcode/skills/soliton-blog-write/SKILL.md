@@ -50,15 +50,17 @@ docs/blog/
 ├── workflow/index.html     # engineering workflow & T0–T5 tiers
 ├── milestones/index.html   # visual work progress, timeline, done / now / to-do
 ├── phases/index.html       # five architectural build phases & gate schedule
-├── 01/index.html           # entry 01
-└── 02/index.html           # entry 02
+├── 01/index.html           # entry 01 — M0.1 tooling & verification
+└── 02..05/index.html       # kernel/arch series — GDT, paging, IDT, TSC
 ```
 
 - **Top navigation menu (constant across all pages):** `Index`, `Workflow`, `Milestones`, `Phases` using explicit relative `index.html` links (`../index.html`, `../workflow/index.html`, `../milestones/index.html`, `../phases/index.html` from any subdirectory).
 - **HTML files are named `index.html` only** inside named or zero-padded numbered folders (`01/`, `02/`, …).
 - **Explicit relative `index.html` links everywhere** — NEVER root-absolute (`/css/style.css`, `/01/`) and NEVER bare folder hrefs (`../01/`, `./02/`), because bare directories break when opened locally via `file://`.
 - **Zero external requests:** no Google Fonts, no CDN CSS/JS, no remote images. Pure standalone HTML + local `css/style.css`.
-- **`Contents` rail:** every post includes the sticky right `.toc-rail` listing every `<section id="...">` in exact order.
+- **Three-column article canvas (posts and wide pages):** the `.article-grid` reserves a left margin column, the central prose column, and the right margin column. The article text fills the ENTIRE central column — never cap it with a narrower `max-width`. The sticky `.toc-rail` (`Contents`) lives in the right margin column and lists every `<section id="...">` in exact order. The left margin column is used by floated margin components, placed directly after the anchor paragraph, each ≤ 260 characters so stacked notes stay near their anchors:
+  - `<aside class="margin-note"><span class="mn-num">M1</span>Text…</aside>` — side notes, spec quotes, cross-references, marks (`.is-plain` drops the top rule);
+  - `<aside class="margin-figure">` with a minimal inline SVG + `figcaption` (`Fig. M1 — …`) — small margin diagrams.
 - **Archive, pager & progress sync:** when adding entry `NN`, add its row to `docs/blog/index.html`, wire the previous entry `(NN-1)/index.html`'s "Next" pager link to `../NN/index.html`, and update `docs/blog/milestones/index.html` (and the status strip on `index.html`) whenever a milestone work package advances.
 
 ## 6. Pre-publish verification checklist
