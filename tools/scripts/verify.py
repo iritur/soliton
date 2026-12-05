@@ -778,7 +778,10 @@ def main() -> int:
         print(f"Soliton verify T{args.tier} ({wt.name}) — classes={classification['classes']}")
         for r in results:
             tag = " OK " if r.ok else "FAIL"
-            print(f"  [{tag}] {r.name:<24} {r.elapsed_s:5.2f}s  {r.detail[:90]}")
+            # A red check's detail IS the diagnostic — truncating it to table width
+            # once cost a CI debugging round (the assert values never reached the log).
+            limit = 90 if r.ok else 600
+            print(f"  [{tag}] {r.name:<24} {r.elapsed_s:5.2f}s  {r.detail[:limit]}")
         print(f"Summary: {'PASS' if ok else 'FAIL'} ({len(results)} checks, {total_s:.2f}s)")
     return 0 if ok else 1
 
