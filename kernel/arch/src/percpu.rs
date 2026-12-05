@@ -59,19 +59,22 @@ impl GsBaseOps for NativeGsBase {
     }
 }
 
-/// Arms the `swapgs` pair for ring 3: writes `value` to
-/// `IA32_KERNEL_GS_BASE`, the MSR `swapgs` exchanges with `IA32_GS_BASE`.
+/// Parks `value` in `IA32_KERNEL_GS_BASE`, the MSR `swapgs` exchanges
+/// with `IA32_GS_BASE`.
 ///
-/// Before any guest enters, both GS MSRs must name the same kernel per-CPU
-/// area: the kernel runs with `IA32_GS_BASE`, and the first `swapgs` at
-/// syscall entry swaps the two — if `IA32_KERNEL_GS_BASE` still held 0, the
-/// guest-side GS base would silently become the kernel area (a total
-/// boundary failure).
+/// The exchange contract: `swapgs` swaps GS.base and this MSR, so while
+/// the kernel runs (GS.base = kernel per-CPU area), this MSR must hold
+/// the *user's* base — 0 until a guest exists (`syscall_entry`'s stub
+/// swaps at entry to pick the kernel base up, and swaps again at exit /
+/// `enter_user` to hand the user side back). Writing the KERNEL base
+/// here makes every exchange a no-op and hands ring 3 the kernel's
+/// per-CPU base — a total boundary failure with the base inverted from
+/// the one the name suggests.
 ///
 /// # Safety
 ///
-/// Ring 0 boot context; exactly once per CPU, before the syscall interface
-/// is enabled.
+/// Ring 0 boot context; exactly once per CPU, before the syscall
+/// interface is enabled.
 pub unsafe fn write_kernel_gs_base(value: u64) {
     // SAFETY: `wrmsr` to IA32_KERNEL_GS_BASE is ring-0-only, no memory
     // operands.

@@ -545,9 +545,15 @@ struct Driver {
     /// space; every teardown switches back here first, so a freed address
     /// space is never the active one.
     kernel_cr3: u64,
-    /// Physical frame of the current program page (results are read back
-    /// through HHDM after the guest exits).
+    /// Physical frame of the current program page (the guest-written
+    /// copy is diagnostic only — see the authoritative trace below).
     prog_frame: u64,
+    /// The AUTHORITATIVE per-step returns, recorded kernel-side at
+    /// dispatch. The guest also writes a copy into its program page, but
+    /// the page is guest-writable: trusting it would let a payload forge
+    /// a green verdict (ADR-028's "an escape that SUCCEEDS turns the
+    /// boot red" dies with that trust).
+    trace: [u64; MAX_STEPS],
     /// The address space torn down after the verdict.
     space: Option<AddressSpace>,
 }
@@ -711,7 +717,9 @@ fn com1_print_num(a: &str, n: u64, b: &str) {
 /// shared-mutability marker lives on the alias lines (the exclusivity
 /// invariant is boot-CPU-only access, documented on each accessor).
 type KernelMut = &'static mut sol_core::kernel::Kernel; // ALLOW-STATIC-MUT: &mut into a SyncCell static; boot-CPU exclusivity is the invariant
+#[cfg(target_os = "none")]
 type PoolMut = &'static mut FramePool; // ALLOW-STATIC-MUT: &mut into a SyncCell static; boot-CPU exclusivity is the invariant
+#[cfg(target_os = "none")]
 type DriverMut = &'static mut Driver; // ALLOW-STATIC-MUT: &mut into a SyncCell static; boot-CPU exclusivity is the invariant
 
 /// Kernel and pool accessors for the router and driver.
@@ -1064,8 +1072,14 @@ pub extern "sysv64" fn sol_syscall_router(frame: &mut TrapFrame) {
     let base = 0x0050_0000 + (HEADER_QWORDS * 8) as u64;
     let region_end = base + (MAX_STEPS * BLOCK_SIZE) as u64;
     let block_size = BLOCK_SIZE as u64;
-    // The pointer must name a step boundary inside the program page.
-    if block_va < base || block_va >= region_end || (block_va - base) % block_size != 0 {
+    // The pointer must name a step boundary inside the program page — or
+    // exactly the built-in runaway exit block (the payload's clean
+    // termination for a script that runs past its steps).
+    let exit_block_va = 0x0050_0000 + EXIT_BLOCK_OFFSET as u64;
+    let at_exit_block = block_va == exit_block_va;
+    let step_aligned =
+        block_va >= base && block_va < region_end && (block_va - base) % block_size == 0;
+    if (!step_aligned && !at_exit_block) || (at_exit_block && block_va % 8 != 0) {
         com1_print_hex("guest FAIL: syscall block pointer ", block_va, "");
         fail_and_advance();
     }
@@ -1149,6 +1163,13 @@ fn answer_syscall_impl(frame: &mut TrapFrame) {
     });
     frame.rax = encoded;
     write_back(block_addr, encoded, &produced_raw);
+    // Record the authoritative return for this step.
+    {
+        let driver = unsafe { driver_ref() };
+        if step_index < MAX_STEPS {
+            driver.trace[step_index] = encoded;
+        }
+    }
 
     if id == sol_abi::syscall::process_exit::ID {
         // The guest ended its life. Everything from the verdict through
@@ -1220,18 +1241,9 @@ extern "sysv64" fn finish_script() -> ! {
             }
         }
     }
-    let hhdm = unsafe { *HHDM_OFFSET.as_ptr() };
-    let prog_frame = unsafe { driver_ref().prog_frame };
-    let page = hhdm + prog_frame;
-
-    // Read the recorded trace.
-    let mut results = [0u64; MAX_STEPS];
-    for (i, result) in results.iter_mut().enumerate() {
-        // SAFETY: the results array is within the program frame.
-        *result = unsafe {
-            core::ptr::read_unaligned((page + (RESULTS_OFFSET + i * 8) as u64) as *const u64)
-        };
-    }
+    // The authoritative trace is the kernel-side record; the guest's
+    // copy in its program page is diagnostic only.
+    let results = unsafe { driver_ref() }.trace;
 
     let verdict = verify_trace(&results[..MAX_STEPS], &expects[..count]);
     match verdict {
@@ -1613,6 +1625,7 @@ const fn space_err_text(err: SpaceError) -> &'static str {
         SpaceError::NotUserHalf => "not user half",
         SpaceError::MisalignedFrame => "misaligned frame",
         SpaceError::OwnedOverflow => "owned overflow",
+        SpaceError::KernelHalfUserBit => "kernel-half USER bit",
     }
 }
 
@@ -1670,18 +1683,27 @@ pub unsafe fn launch() -> ! {
     }
     let mut excluded = [0u64; sol_arch::address_space::MAX_TABLE_FRAMES + 2];
     // The kernel image's own span, as frame bases: span_start..span_end.
+    // SILENT TRUNCATION IS A BOUNDARY FAILURE: a dropped entry lets the
+    // pool hand kernel translation frames (or the trampoline) to a guest,
+    // so saturation fails the boot instead of shrinking the list.
     let mut excluded_len = 0usize;
     let mut span_frame = span_start / 0x1000 * 0x1000;
-    while span_frame < span_end && excluded_len < excluded.len() {
+    while span_frame < span_end {
+        if excluded_len >= excluded.len() {
+            com1_print("guest FAIL: kernel image span exceeded the exclusion list");
+            crate::guest_exit(sol_arch::QEMU_DEBUG_EXIT_FAILURE);
+        }
         excluded[excluded_len] = span_frame;
         excluded_len += 1;
         span_frame += 0x1000;
     }
     for &frame in &table_frames.frames[..table_frames.len] {
-        if excluded_len < excluded.len() {
-            excluded[excluded_len] = frame;
-            excluded_len += 1;
+        if excluded_len >= excluded.len() {
+            com1_print("guest FAIL: table frames exceeded the exclusion list");
+            crate::guest_exit(sol_arch::QEMU_DEBUG_EXIT_FAILURE);
         }
+        excluded[excluded_len] = frame;
+        excluded_len += 1;
     }
     excluded[..excluded_len].sort_unstable();
 
@@ -1743,6 +1765,7 @@ extern "sysv64" fn guest_main() -> ! {
             fixture: None,
             kernel_cr3: AddressSpace::current_cr3(),
             prog_frame: 0,
+            trace: [0; MAX_STEPS],
             space: None,
         });
     }

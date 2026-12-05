@@ -202,10 +202,41 @@ impl<M: LapicMmio> Lapic<M> {
 }
 
 /// BSP LAPIC MMIO base pointer for the interrupt path (the IDT timer stub's
-/// EOI write). `AtomicPtr` because idt.rs touches it from interrupt context
-/// once timers land; today IF never unmasks, but the type is already sound
-/// for that future.
+/// EOI write). `AtomicPtr` because idt.rs touches it from interrupt context.
+/// The real interrupt invariant since the guest wave: IF is clear in ring 0
+/// and set only in ring 3 (SFMASK clears it at entry, the sysret path
+/// restores it) — so every IDT handler must stay GS-clean (no `swapgs`, no
+/// `gs:`-relative access) until a conditional swapgs lands with real guest
+/// fault handling.
 static BSP_LAPIC_MMIO: AtomicPtr<u32> = AtomicPtr::new(core::ptr::null_mut());
+
+/// Masks both 8259 PICs (all IRQ lines off).
+///
+/// The LAPIC replaces the PICs as the interrupt controller, but the PICs
+/// still sit at their legacy ports: firmware may leave IRQ lines unmasked
+/// at the legacy vector offset, and an unexpected IRQ0 would then enter
+/// vector 8 — the #DF gate. Masked, the PICs stay silent forever.
+///
+/// # Safety
+///
+/// Ring 0 boot context, before the IDT is armed with external handlers;
+/// port I/O to 0x20/0x21/0xA0/0xA1 is device-side and idempotent.
+pub unsafe fn mask_legacy_pics() {
+    use crate::serial::PortIo as _;
+    // SAFETY: legacy master PIC ports, disjoint from COM1/QEMU-exit; the
+    // mask write is idempotent and honored by any 8259-compatible pair.
+    unsafe {
+        if let Some(mut master) = crate::serial::X86PortRange::new(0x20, 2) {
+            master.outb(0x21, 0xff);
+        }
+    }
+    // SAFETY: legacy slave PIC ports, same contract as the master.
+    unsafe {
+        if let Some(mut slave) = crate::serial::X86PortRange::new(0xa0, 2) {
+            slave.outb(0xa1, 0xff);
+        }
+    }
+}
 
 /// Acknowledges the LAPIC timer stub interrupt if the BSP LAPIC is armed.
 ///
@@ -458,6 +489,11 @@ pub unsafe fn ensure_lapic_window_mapped(hhdm_offset: u64) -> Result<(), &'stati
 ///
 /// Returns the LAPIC xAPIC id for boot diagnostics, or the failing reason.
 pub fn bring_up(hhdm_offset: u64) -> Result<u32, &'static str> {
+    // The legacy PICs go silent before anything can interrupt: the LAPIC
+    // is the only controller from here on.
+    //
+    // SAFETY: ring 0 BSP boot, pre-IDT-arming.
+    unsafe { mask_legacy_pics() };
     // SAFETY: ring 0 BSP boot, single owner of the bootloader hierarchy.
     unsafe { ensure_lapic_window_mapped(hhdm_offset) }?;
     let virt = LAPIC_MMIO_PHYS_BASE

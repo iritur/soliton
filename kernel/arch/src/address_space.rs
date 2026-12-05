@@ -36,6 +36,10 @@ pub enum SpaceError {
     /// The space owns more frames than [`OWNED_FRAMES_MAX`] — a build
     /// bug, not a runtime condition.
     OwnedOverflow,
+    /// A kernel-half PML4 entry copied from the running kernel carried the
+    /// USER bit — that mapping would be guest-readable, so the space
+    /// refuses to exist.
+    KernelHalfUserBit,
 }
 
 /// Leaf mapping permission for a user page.
@@ -89,7 +93,11 @@ impl AddressSpace {
         // The kernel half is a copy of the kernel's own top level, so every
         // guest translates kernel addresses identically. Entries 256..512
         // are copied by value; the kernel's lower levels are shared through
-        // the copied pointers, never mutated here.
+        // the copied pointers, never mutated here. EVERY copied entry is
+        // checked for the USER bit: one set bit anywhere in the kernel half
+        // would silently expose that mapping to every guest (a firmware or
+        // bootloader change could set it) — the space refuses to build
+        // instead.
         //
         // SAFETY: both pointers alias frames the pool owns (the fresh PML4
         // and the running kernel's CR3), and the copy ranges do not overlap.
@@ -101,6 +109,15 @@ impl AddressSpace {
         // SAFETY: disjoint 256-entry ranges of two owned frames.
         unsafe {
             core::ptr::copy_nonoverlapping(src, dst, 256);
+        }
+        for i in 0..256usize {
+            // SAFETY: `dst.add(i)` stays within the 512-entry table.
+            let slot = unsafe { dst.add(i) };
+            // SAFETY: the destination table is pool-owned, initialized above.
+            let entry = Pte::from_bits(unsafe { core::ptr::read_volatile(slot) });
+            if entry.flags() & Pte::USER != 0 {
+                return Err(SpaceError::KernelHalfUserBit);
+            }
         }
         let mut space = Self {
             pml4_phys,
@@ -545,6 +562,25 @@ mod tests {
         let before = h.pool.remaining();
         space.teardown(&mut h.pool).expect("teardown");
         assert!(h.pool.remaining() > before, "frames returned");
+    }
+
+    #[test]
+    fn a_user_bit_in_the_kernel_half_refuses_the_space() {
+        let mut h = Harness::new(32);
+        let kernel_cr3 = h.fake_kernel_pml4();
+        // Poison one kernel-half entry with USER before the space copies it.
+        let kernel_table = (h.hhdm + kernel_cr3) as *mut u64;
+        let poisoned = Pte::table(h.pool.alloc().expect("frame"), Pte::WRITABLE | Pte::USER)
+            .expect("aligned")
+            .bits();
+        wr(kernel_table.wrapping_add(300), poisoned);
+
+        let res = AddressSpace::new(h.hhdm, kernel_cr3, &mut h.pool);
+        assert_eq!(
+            res.err(),
+            Some(SpaceError::KernelHalfUserBit),
+            "a guest-readable kernel mapping refuses the space"
+        );
     }
 
     #[test]
