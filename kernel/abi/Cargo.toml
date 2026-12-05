@@ -16,5 +16,10 @@ loom = []
 [dev-dependencies]
 loom = "0.7"
 
+# `cfg(kani)` is set only by `cargo kani` (T4 proofs in kani_proofs.rs);
+# registered here so the normal build's check-cfg knows it is intentional.
+# `cfg(kani)` is set only by `cargo kani` (T4 proofs in kani_proofs.rs);
+# registered to check-cfg by build.rs so the unexpected_cfgs lint stays quiet.
+
 [lints]
 workspace = true
