@@ -225,7 +225,7 @@ impl Kernel {
     // ---- resolution ----
 
     /// What a live handle names: its type, rights and kernel object.
-    pub(crate) fn resolve_handle(
+    pub fn resolve_handle(
         &mut self,
         owner: KoId,
         handle: Handle,
@@ -326,6 +326,23 @@ impl Kernel {
     fn release(&mut self, obj: KoId) -> Result<(), SolError> {
         self.objects.release_ref(obj)?;
         Ok(())
+    }
+
+    /// The lifecycle state of a process — what diagnostics and the negative
+    /// suite probe without reaching into the pool.
+    pub fn process_state(&self, id: KoId) -> Result<ProcessState, SolError> {
+        Ok(self.process_record(id)?.state())
+    }
+
+    /// The job a process hangs off — what the negative suite pins authority
+    /// flow against.
+    pub fn process_job(&self, id: KoId) -> Result<KoId, SolError> {
+        Ok(self.process_record(id)?.job())
+    }
+
+    /// Objects a process is still the payer of — the quota counter.
+    pub fn charged_objects(&self, id: KoId) -> Result<u32, SolError> {
+        Ok(self.process_record(id)?.charged_objects())
     }
 
     // ---- creation (check, allocate, link, charge — in that order) ----

@@ -28,3 +28,11 @@ pub mod thread;
 pub mod vmar;
 
 pub use handle::{Handle, HandleTable};
+// The wire vocabulary travels with the kernel API: every public signature
+// here names these types, and the negative suite (an external test crate)
+// needs them to pin exact refusals.
+pub use sol_abi::{
+    ARGUMENT_INVALID_FIELD, ARGUMENT_UNKNOWN_OPCODE, AUTHORITY_MISSING_CAPABILITY,
+    AUTHORITY_MISSING_RIGHT, AUTHORITY_REVOKED, INTERNAL_UNIMPLEMENTED, ObjType,
+    RESOURCE_QUOTA_EXHAUSTED, Rights, SolError,
+};
