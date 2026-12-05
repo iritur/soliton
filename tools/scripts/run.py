@@ -1490,7 +1490,7 @@ def run_selftest() -> int:
         ScriptedInputExhausted,
     )
 
-    saved = {name: globals()[name] for name in ("BUILD_DIR", "EXIT_GRACE_S", "boot")}
+    saved = {name: globals()[name] for name in ("BUILD_DIR", "EXIT_GRACE_S", "boot", "resolve_accel")}
     saved_env = {k: os.environ.get(k) for k in ("FAKE_EXIT", "FAKE_TAIL", "FAKE_PAUSE", "DISPLAY", "WAYLAND_DISPLAY")}
 
     def fake(argv: Sequence[str], opts: RunOptions, **kw: Any) -> BootResult:
@@ -1895,6 +1895,16 @@ def run_selftest() -> int:
                 def fake_boot(o: RunOptions, plan: Plan) -> int:
                     booted.append(o.profile)
                     return 7
+
+                # The sessions test the dialog flow, not the accelerator probe:
+                # with "auto" resolving to a gap on KVM-less hosts (CI runners),
+                # run_smoke takes the "cannot run" dialog instead of PASS and the
+                # key script diverges — the 2026-12-05 CI hang. Only "auto" is
+                # faked; the explicit-accelerator asserts above ran on the real
+                # probe, and it is restored with the rest of the globals below.
+                globals()["resolve_accel"] = lambda accel: (
+                    ("kvm", None) if accel == "auto" else saved["resolve_accel"](accel)
+                )
 
                 code, cv = session([KEY_ENTER, KEY_TAB, KEY_ENTER, KEY_ENTER], RunOptions(), [], boot=fake_boot)
                 assert code == 7 and booted == ["minimal"], (
