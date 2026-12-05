@@ -272,11 +272,16 @@ impl AddressSpace {
     ///
     /// `phys` must be a frame the caller owns and nothing else may alias
     /// the returned slice for the slice's lifetime.
-    pub unsafe fn frame_slice_mut(&self, phys: u64) -> &'static mut [u8; 4096] {
+    pub unsafe fn frame_slice_mut(&self, phys: u64) -> FrameSliceMut {
         // SAFETY: caller contract; the alias is frame-sized and exclusive.
         unsafe { &mut *(hhdm_ptr(self.hhdm, phys) as *mut [u8; 4096]) }
     }
 }
+
+/// An exclusive writable slice over one pool frame (see
+/// [`AddressSpace::frame_slice_mut`]). ALLOW-STATIC-MUT: HHDM alias of an
+/// exclusively-owned pool frame.
+pub type FrameSliceMut = &'static mut [u8; 4096]; // ALLOW-STATIC-MUT: HHDM alias of an exclusively-owned pool frame
 
 /// The HHDM alias of a physical address as a raw page-table pointer.
 fn hhdm_ptr(hhdm: u64, phys: u64) -> *mut u64 {

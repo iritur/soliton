@@ -706,6 +706,14 @@ fn com1_print_num(a: &str, n: u64, b: &str) {
     com1_print(line);
 }
 
+/// Mutable aliases into the guest wave's `SyncCell` statics. The
+/// per-CPU lint reads `&'static mut` as a bare `static mut`, so the
+/// shared-mutability marker lives on the alias lines (the exclusivity
+/// invariant is boot-CPU-only access, documented on each accessor).
+type KernelMut = &'static mut sol_core::kernel::Kernel; // ALLOW-STATIC-MUT: &mut into a SyncCell static; boot-CPU exclusivity is the invariant
+type PoolMut = &'static mut FramePool; // ALLOW-STATIC-MUT: &mut into a SyncCell static; boot-CPU exclusivity is the invariant
+type DriverMut = &'static mut Driver; // ALLOW-STATIC-MUT: &mut into a SyncCell static; boot-CPU exclusivity is the invariant
+
 /// Kernel and pool accessors for the router and driver.
 ///
 /// # Safety
@@ -713,7 +721,7 @@ fn com1_print_num(a: &str, n: u64, b: &str) {
 /// The statics are initialized before the first guest enters and accessed
 /// only from the boot CPU with interrupts masked.
 #[cfg(target_os = "none")]
-unsafe fn kernel_ref() -> &'static mut sol_core::kernel::Kernel {
+unsafe fn kernel_ref() -> KernelMut {
     // SAFETY: initialized in `guest_main`, never moved after.
     unsafe {
         (*GUEST_KERNEL.as_mut_ptr())
@@ -726,7 +734,7 @@ unsafe fn kernel_ref() -> &'static mut sol_core::kernel::Kernel {
 ///
 /// As [`kernel_ref`].
 #[cfg(target_os = "none")]
-unsafe fn pool_ref() -> &'static mut FramePool {
+unsafe fn pool_ref() -> PoolMut {
     // SAFETY: initialized in `launch`, never moved after.
     unsafe {
         (*FRAME_POOL.as_mut_ptr())
@@ -741,7 +749,7 @@ unsafe fn pool_ref() -> &'static mut FramePool {
 ///
 /// Initialized in `guest_main`; accessed only on the boot CPU.
 #[cfg(target_os = "none")]
-unsafe fn driver_ref() -> &'static mut Driver {
+unsafe fn driver_ref() -> DriverMut {
     // SAFETY: initialized in `guest_main`.
     unsafe { (*DRIVER.as_mut_ptr()).as_mut().expect("driver armed") }
 }
