@@ -98,11 +98,14 @@ fn cmd_run_micro(args: &[String]) -> Result<(), String> {
         BaselineProfile::LinuxFeatureMatched => "fsync+direct-io",
         BaselineProfile::LinuxDefault => "buffered",
         BaselineProfile::Soliton => "soliton-native",
+        // the python-side suites never go through run-micro; these arms only keep the match total
+        BaselineProfile::Count | BaselineProfile::Boot | BaselineProfile::Footprint | BaselineProfile::Render => "not-applicable",
     };
     let net_mode = match profile {
         BaselineProfile::LinuxFeatureMatched => "single-flow-loopback",
         BaselineProfile::LinuxDefault => "default",
         BaselineProfile::Soliton => "soliton-native",
+        BaselineProfile::Count | BaselineProfile::Boot | BaselineProfile::Footprint | BaselineProfile::Render => "not-applicable",
     };
 
     let machine = capture_machine_identity();
