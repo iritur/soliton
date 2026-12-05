@@ -244,10 +244,14 @@ pub struct DoubleFaultStack {
     pub bytes: [u8; DOUBLE_FAULT_IST_SIZE],
 }
 
-/// The BSP's IST1 stack backing storage.
-pub static DOUBLE_FAULT_STACK: DoubleFaultStack = DoubleFaultStack {
+/// The BSP's IST1 stack backing storage. SyncCell-wrapped like the TSS:
+/// the CPU — not any Rust code — pushes the #DF frame onto this memory,
+/// so LLVM's constant promotion must never see it as a read-only global
+/// (a plain zeroed static lands in `.rodata`, and the first real double
+/// fault would fault again, turning #DF into a triple fault).
+pub static DOUBLE_FAULT_STACK: SyncCell<DoubleFaultStack> = SyncCell::new(DoubleFaultStack {
     bytes: [0; DOUBLE_FAULT_IST_SIZE],
-};
+});
 
 /// The BSP TSS. `SyncCell`-wrapped (limine.rs pattern) because link-time
 /// addresses cannot be cast to integers in const eval — `load_kernel_gdt`
@@ -271,7 +275,8 @@ const TSS_LIMIT: u16 = (core::mem::size_of::<AlignedTaskStateSegment>() - 1) as 
 /// Bootstrap-processor boot only: exactly one thread exists, interrupts are
 /// clear, and no other code reads these statics until `lgdt` consumes the GDT.
 pub unsafe fn arm_bsp_tables() {
-    let stack_top = (&raw const DOUBLE_FAULT_STACK as usize + DOUBLE_FAULT_IST_SIZE) as u64;
+    let stack_top =
+        (core::ptr::addr_of!(DOUBLE_FAULT_STACK) as usize + DOUBLE_FAULT_IST_SIZE) as u64;
     let tss = TaskStateSegment64 {
         ist: [stack_top, 0, 0, 0, 0, 0, 0],
         ..TaskStateSegment64::zeroed()

@@ -20,6 +20,13 @@ SECTIONS
 {
     . = 0xffffffff80000000;
 
+    /* The kernel's virtual span: physical span = Limine's load base plus
+     * the offset of any address inside these bounds. The frame pool
+     * excludes the whole span — a boot allocation that hands out the
+     * kernel's own .bss frames corrupts the kernel silently (this is not
+     * theoretical; the guest wave's first program page landed there). */
+    __image_start = .;
+
     .rodata : {
         *(.rodata .rodata.*)
     } :rodata
@@ -28,6 +35,9 @@ SECTIONS
 
     .text : {
         *(.text .text.*)
+        /* The guest-wave payload lives in its own section so the copy
+         * into the user code page is bound to exactly these bytes. */
+        KEEP(*(.guest.payload))
     } :text
 
     . = ALIGN(0x1000);
@@ -48,6 +58,18 @@ SECTIONS
         *(.bss .bss.*)
         *(COMMON)
     } :data
+
+    /* The guest wave's trampoline stack: placed AFTER every other static
+     * so the stack's downward growth can never run through kernel data.
+     * (As plain .bss it was placed early and the later statics sat inside
+     * its span — the first boot probe wrote straight through them.) */
+    .guest_trampoline (NOLOAD) : {
+        . = ALIGN(0x1000);
+        KEEP(*(.guest_trampoline))
+        . = ALIGN(0x1000);
+    } :data
+
+    __image_end = .;
 
     /DISCARD/ : {
         *(.eh_frame*)

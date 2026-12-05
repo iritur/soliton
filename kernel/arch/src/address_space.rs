@@ -176,9 +176,14 @@ impl AddressSpace {
             } else {
                 let frame = pool.alloc().map_err(SpaceError::Frames)?;
                 self.own_frame(frame)?;
-                // Intermediate tables are supervisor-only: the guest's
-                // leaves are reachable, its table pages are not.
-                let link = Pte::table(frame, Pte::WRITABLE).expect("pool frames are 4 KiB aligned");
+                // Intermediates carry USER: on x86-64 a ring-3 walk fails
+                // unless every level of the path is user-accessible.
+                // This does not expose the table pages themselves — the
+                // bits only modulate leaf permission for the subtree;
+                // the table pages are reachable only through the
+                // supervisor half (HHDM), never through a user VA.
+                let link = Pte::table(frame, Pte::WRITABLE | Pte::USER)
+                    .expect("pool frames are 4 KiB aligned");
                 // SAFETY: the link write lands in an owned table slot.
                 unsafe {
                     core::ptr::write_volatile(slot, link.bits());
@@ -203,10 +208,25 @@ impl AddressSpace {
     /// The caller must not hold kernel references into the previous
     /// address space's user pages across the switch.
     pub unsafe fn activate(&self) {
-        // SAFETY: CR3 loads are ring-0 only; the frame was initialized by
-        // `new` and mappings were built before activation.
+        // SAFETY: the frame was initialized by `new` and mappings were
+        // built before activation.
         unsafe {
-            core::arch::asm!("mov cr3, {v}", v = in(reg) self.pml4_phys, options(nostack));
+            Self::activate_cr3(self.pml4_phys);
+        }
+    }
+
+    /// Loads an arbitrary CR3 value.
+    ///
+    /// # Safety
+    ///
+    /// The caller must not hold kernel references into the previous
+    /// address space's user pages across the switch, and `cr3` must name
+    /// an initialized page-table root.
+    pub unsafe fn activate_cr3(cr3: u64) {
+        // SAFETY: CR3 loads are ring-0 only; the caller owns the table
+        // contract.
+        unsafe {
+            core::arch::asm!("mov cr3, {v}", v = in(reg) cr3, options(nostack));
         }
     }
 
@@ -261,6 +281,114 @@ impl AddressSpace {
 /// The HHDM alias of a physical address as a raw page-table pointer.
 fn hhdm_ptr(hhdm: u64, phys: u64) -> *mut u64 {
     (hhdm + phys) as *mut u64
+}
+
+/// Upper bound on page-table frames one live hierarchy can hold. The
+/// kernel half (Limine's mappings) plus the guest half of one space is
+/// dozens of frames; the cap keeps the walker bounded without being
+/// clever.
+pub const MAX_TABLE_FRAMES: usize = 512;
+
+/// The page-table frames of one live hierarchy, walker-collected.
+#[derive(Debug, Clone, Copy)]
+pub struct TableFrameList {
+    pub frames: [u64; MAX_TABLE_FRAMES],
+    pub len: usize,
+    /// Set when the hierarchy did not fit the cap — the caller must
+    /// refuse to build an allocator over memory it cannot map out.
+    pub truncated: bool,
+}
+
+impl TableFrameList {
+    /// An empty list.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            frames: [0; MAX_TABLE_FRAMES],
+            len: 0,
+            truncated: false,
+        }
+    }
+
+    fn push(&mut self, frame: u64) {
+        // Shared subtrees (the kernel half of a guest space points at the
+        // kernel's own tables through two top-level entries) would record
+        // the same frame twice; the exclusion is idempotent, but the
+        // duplicate entries waste the cap.
+        for existing in &self.frames[..self.len] {
+            if *existing == frame {
+                return;
+            }
+        }
+        if self.len >= MAX_TABLE_FRAMES {
+            self.truncated = true;
+            return;
+        }
+        self.frames[self.len] = frame;
+        self.len += 1;
+    }
+}
+
+impl Default for TableFrameList {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Walks the live hierarchy rooted at `cr3` and records every
+/// page-table frame (the root and every intermediate table; leaf targets
+/// are data, not tables, and are not recorded).
+///
+/// This is how the boot frame allocator learns which frames belong to
+/// the translation itself: Limine builds the kernel's page tables out of
+/// plain *usable* RAM and never reserves them in the memmap, so an
+/// allocator that trusts the memmap alone will hand out the very frames
+/// the running kernel is translated through.
+///
+/// # Safety
+///
+/// `cr3` must be the currently meaningful root (or one whose frames are
+/// still mapped), read through `hhdm` on the boot CPU before anything
+/// mutates the hierarchy.
+pub unsafe fn collect_table_frames(hhdm: u64, cr3: u64, out: &mut TableFrameList) {
+    // SAFETY: caller contract; every read dereferences an HHDM alias of
+    // a live page-table frame.
+    unsafe {
+        let root = cr3 & 0x000f_ffff_ffff_f000;
+        out.push(root);
+        walk_level(hhdm, root, 0, out);
+    }
+
+    // SAFETY (shared with the outer contract): recursive walk, bounded at
+    // four levels, reading only table frames it recorded.
+    unsafe fn walk_level(hhdm: u64, frame: u64, level: usize, out: &mut TableFrameList) {
+        if level >= 4 || out.truncated {
+            return;
+        }
+        let table = hhdm_ptr(hhdm, frame);
+        for i in 0..512usize {
+            // SAFETY: `table.add(i)` stays within the 512-entry table.
+            let slot = unsafe { table.add(i) };
+            // SAFETY: the table frame was recorded from the live
+            // hierarchy; the read is a plain kernel-memory load.
+            let entry = Pte::from_bits(unsafe { core::ptr::read_volatile(slot) });
+            if !entry.is_present() || entry.is_huge() {
+                // A huge leaf maps data directly: no lower table exists.
+                continue;
+            }
+            let lower = entry.frame_4k();
+            if level == 3 {
+                // A PT slot's target is a DATA page, not a table: it
+                // stays mapped, not excluded.
+                continue;
+            }
+            out.push(lower);
+            // SAFETY: bounded recursion over recorded table frames.
+            unsafe {
+                walk_level(hhdm, lower, level + 1, out);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -383,18 +511,18 @@ mod tests {
 
         // Walk the built path: PML4[0] -> PDPT[0] -> PD[2] (4 MiB window)
         // -> PT; the leaf for 0x400000 carries USER + exec, the one for
-        // 0x500000 USER + RW + NX, and every intermediate entry is
-        // supervisor-only.
+        // 0x500000 USER + RW + NX, and every intermediate entry carries
+        // USER (a ring-3 walk fails unless the whole path does).
         let pml4 = (h.hhdm + space.cr3()) as *const u64;
         let e = Pte::from_bits(rd(slot(pml4, 0)));
         assert!(e.is_present());
-        assert_eq!(e.flags() & Pte::USER, 0, "PML4 is supervisor-only");
+        assert_eq!(e.flags() & Pte::USER, Pte::USER, "PML4 carries USER");
         let pdpt = (h.hhdm + e.frame_4k()) as *const u64;
         let e = Pte::from_bits(rd(slot(pdpt, 0)));
-        assert_eq!(e.flags() & Pte::USER, 0, "PDPT is supervisor-only");
+        assert_eq!(e.flags() & Pte::USER, Pte::USER, "PDPT carries USER");
         let pd = (h.hhdm + e.frame_4k()) as *const u64;
         let e = Pte::from_bits(rd(slot(pd, 2)));
-        assert_eq!(e.flags() & Pte::USER, 0, "PD is supervisor-only");
+        assert_eq!(e.flags() & Pte::USER, Pte::USER, "PD carries USER");
         let pt = (h.hhdm + e.frame_4k()) as *const u64;
         let code = Pte::from_bits(rd(slot(pt, 0)));
         assert!(code.is_present());
@@ -440,6 +568,37 @@ mod tests {
             space.map_user(&mut h.pool, 0x1000, frame, MapPerms::UserRw),
             Err(SpaceError::MisalignedVaddr),
             "a present leaf refuses a second mapping"
+        );
+        space.teardown(&mut h.pool).expect("teardown");
+    }
+
+    #[test]
+    fn table_frame_collector_walks_the_live_hierarchy() {
+        let mut h = Harness::new(64);
+        let kernel_cr3 = h.fake_kernel_pml4();
+        let mut space = AddressSpace::new(h.hhdm, kernel_cr3, &mut h.pool).expect("space");
+        let frame = h.pool.alloc().expect("page frame");
+        space
+            .map_user(&mut h.pool, 0x0040_0000, frame, MapPerms::UserExec)
+            .expect("map");
+
+        let mut list = TableFrameList::new();
+        // SAFETY: the harness owns every frame on this path.
+        unsafe {
+            collect_table_frames(h.hhdm, space.cr3(), &mut list);
+        }
+        assert!(!list.truncated);
+        // The root, the PML4[0] table, the PDPT, the PD, the PT — and NOT
+        // the mapped data frame.
+        // Root + the shared kernel lower table + the space's PML4[0]
+        // table (PDPT) + PD + PT; the shared frame appears once despite
+        // two kernel-half entries naming it.
+        assert_eq!(list.len, 5, "root + shared + pdpt + pd + pt, deduped");
+        let data_recorded = list.frames[..list.len].contains(&frame);
+        assert!(!data_recorded, "leaf targets are not table frames");
+        assert!(
+            list.frames[..list.len].contains(&space.cr3()),
+            "the root frame is recorded"
         );
         space.teardown(&mut h.pool).expect("teardown");
     }

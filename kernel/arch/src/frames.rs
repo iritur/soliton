@@ -14,9 +14,9 @@ use crate::limine::{MEMMAP_USABLE, MemmapSnapshot};
 /// Frame size every pool operation works in (4 KiB, the x86-64 base page).
 pub const FRAME_SIZE: u64 = 0x1000;
 
-/// Upper bound on usable regions tracked (the memmap snapshot bound, kept
-/// local so the pool does not depend on the Limine copy's shape).
-const MAX_REGIONS: usize = crate::limine::MAX_MEMMAP_ENTRIES;
+/// Upper bound on usable regions tracked: the memmap snapshot bound
+/// doubled, because an exclusion splits one region into at most two.
+const MAX_REGIONS: usize = 2 * crate::limine::MAX_MEMMAP_ENTRIES;
 
 /// Upper bound on simultaneously freed-then-unreclaimed frames. The guest
 /// wave tears down eleven address spaces of at most ten frames each; a
@@ -52,33 +52,66 @@ pub enum FramePoolError {
     Misaligned,
 }
 
-/// The boot frame pool: region cursors plus a bounded free stack.
+/// Capacity of the never-hand-out list (the live hierarchy's table
+/// frames — a few dozen; the cap matches the collector's).
+pub const MAX_EXCLUDED: usize = crate::address_space::MAX_TABLE_FRAMES;
+
+/// The boot frame pool: region cursors, a bounded free stack, and an
+/// owned never-hand-out list (sorted ascending frame bases, copied in at
+/// construction — the pool outlives the caller's list by design, and a
+/// 4 KiB inline copy is cheaper than a lifetime argument at every call
+/// site).
 #[derive(Debug)]
 pub struct FramePool {
     regions: [BumpRegion; MAX_REGIONS],
     region_count: usize,
+    excluded: [u64; MAX_EXCLUDED],
+    excluded_len: usize,
     free: [u64; MAX_FREE_STACK],
     free_len: usize,
 }
 
 impl FramePool {
-    /// Builds a pool over the usable regions of a Limine memmap snapshot.
-    ///
-    /// Region bases are rounded up and ends truncated down to the frame
-    /// size, so every handed-out frame is 4 KiB aligned and lies entirely
-    /// inside the region; a region whose usable span is sub-frame is
-    /// dropped.
+    /// Whether `frame` is on the never-hand-out list (binary search; the
+    /// list is small and sorted).
+    fn is_excluded(&self, frame: u64) -> bool {
+        self.excluded[..self.excluded_len]
+            .binary_search(&frame)
+            .is_ok()
+    }
+}
+
+impl FramePool {
+    /// Builds a pool over the usable regions of a Limine memmap snapshot,
+    /// excluding nothing.
     #[must_use]
     pub fn from_snapshot(snapshot: &MemmapSnapshot) -> Self {
+        Self::from_snapshot_excluding(snapshot, &[])
+    }
+
+    /// Builds a pool over the usable regions of a Limine memmap snapshot,
+    /// never handing out the frames named in `excluded` (ascending 4 KiB
+    /// frame bases; truncated at [`MAX_EXCLUDED`] — a truncated list is a
+    /// caller bug the collector's cap already refuses).
+    ///
+    /// The exclusion exists because the memmap alone is a lie at boot:
+    /// Limine builds the kernel's page tables out of plain *usable* RAM
+    /// and never reserves them, so an allocator that trusts the map hands
+    /// out the frames the running kernel is translated through.
+    #[must_use]
+    pub fn from_snapshot_excluding(snapshot: &MemmapSnapshot, excluded: &[u64]) -> Self {
         let mut pool = Self {
             regions: [BumpRegion {
                 cursor_top: 0,
                 base: 0,
             }; MAX_REGIONS],
             region_count: 0,
+            excluded: [0; MAX_EXCLUDED],
+            excluded_len: excluded.len().min(MAX_EXCLUDED),
             free: [0; MAX_FREE_STACK],
             free_len: 0,
         };
+        pool.excluded[..pool.excluded_len].copy_from_slice(&excluded[..pool.excluded_len]);
         for entry in &snapshot.entries[..snapshot.len] {
             if entry.entry_type != MEMMAP_USABLE {
                 continue;
@@ -110,13 +143,16 @@ impl FramePool {
                 base: 0,
             }; MAX_REGIONS],
             region_count: 0,
+            excluded: [0; MAX_EXCLUDED],
+            excluded_len: 0,
             free: [0; MAX_FREE_STACK],
             free_len: 0,
         }
     }
 
     /// Allocates one 4 KiB physical frame: the free stack first (LIFO),
-    /// then the highest-address bump cursor.
+    /// then the highest-address bump cursor. Excluded frames are skipped
+    /// and returned to nobody — the cursor walks straight past them.
     pub fn alloc(&mut self) -> Result<u64, FramePoolError> {
         if self.free_len > 0 {
             self.free_len -= 1;
@@ -137,8 +173,18 @@ impl FramePool {
         let Some(i) = best else {
             return Err(FramePoolError::Exhausted);
         };
-        self.regions[i].cursor_top -= FRAME_SIZE;
-        Ok(self.regions[i].cursor_top)
+        let mut frame;
+        loop {
+            self.regions[i].cursor_top -= FRAME_SIZE;
+            frame = self.regions[i].cursor_top;
+            if !self.is_excluded(frame) {
+                break;
+            }
+            if self.regions[i].remaining() == 0 {
+                return Err(FramePoolError::Exhausted);
+            }
+        }
+        Ok(frame)
     }
 
     /// Returns one frame to the pool.
@@ -161,11 +207,19 @@ impl FramePool {
     }
 
     /// Total frames the pool can still hand out, free stack included.
+    /// Excluded frames inside a region's span are deducted — they are
+    /// skipped at allocation, not held.
     #[must_use]
     pub fn remaining(&self) -> u64 {
         let mut total = u64::from(self.free_len as u32);
         for region in &self.regions[..self.region_count] {
-            total += region.remaining();
+            let mut span = region.remaining();
+            for &frame in &self.excluded[..self.excluded_len] {
+                if frame >= region.base && frame < region.cursor_top {
+                    span -= 1;
+                }
+            }
+            total += span;
         }
         total
     }
@@ -263,6 +317,45 @@ mod tests {
         assert_eq!(pool.alloc(), Ok(0x101_000));
         assert_eq!(pool.alloc(), Ok(0x100_000));
         // Then it drops to the low region's top.
+        assert_eq!(pool.alloc(), Ok(0x3000));
+    }
+
+    #[test]
+    fn exclusion_frames_are_skipped_by_allocation() {
+        // Region 0x1000..0x21000 (32 frames); exclude the kernel-span
+        // frames 0x8000..0x18000 (16 frames) — allocation must walk
+        // straight past them and never hand one out.
+        let mut excluded = std::vec::Vec::new();
+        let mut frame = 0x8000;
+        while frame < 0x18000 {
+            excluded.push(frame);
+            frame += FRAME_SIZE;
+        }
+        excluded.sort_unstable();
+        let mut pool =
+            FramePool::from_snapshot_excluding(&snapshot(&[(0x1000, 0x20000)]), &excluded);
+        assert_eq!(pool.remaining(), 32 - 16, "16 of 32 frames excluded");
+        for _ in 0..16 {
+            let got = pool.alloc().expect("a frame");
+            assert!(
+                !excluded.contains(&got),
+                "allocated an excluded frame: {got:#x}"
+            );
+        }
+        assert_eq!(
+            pool.alloc(),
+            Err(FramePoolError::Exhausted),
+            "only the 16 clean frames remain"
+        );
+    }
+
+    #[test]
+    fn exclusion_outside_the_region_changes_nothing() {
+        let mut pool = FramePool::from_snapshot_excluding(
+            &snapshot(&[(0x1000, 0x3000)]),
+            &[0x900_0000, 0xa00_0000],
+        );
+        assert_eq!(pool.remaining(), 3);
         assert_eq!(pool.alloc(), Ok(0x3000));
     }
 

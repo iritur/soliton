@@ -1,0 +1,1918 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! The guest wave: eleven negative boots (ADR-028) as ring-3 processes.
+//!
+//! This module lives in the kernel *binary* — the composition root —
+//! because it is the only place allowed to know both `sol-arch` mechanisms
+//! and `sol-core` objects (the layering rule keeps each crate blind; the
+//! binary is where they are wired).
+//!
+//! Shape: one generic assembly payload (a straight-line interpreter that
+//! issues the syscalls a program page describes and records their results)
+//! is copied into a fresh user address space per script; the kernel-side
+//! setup pre-arranges handle tables through the public surface (dispatch
+//! with explicit `Caller`s, `transfer_in` for the cross-table seeds) and —
+//! where an escape needs a privileged interlude (`unmap`) — performs it
+//! *before* entry, so every script runs as one straight-line guest process
+//! to `process_exit`. The verdict is kernel-side: the recorded result trace
+//! is compared against the expected refusals, an escape that SUCCEEDS turns
+//! the boot red, and `M1 boots ok` prints only after eleven green verdicts.
+//!
+//! The ten escapes here are the ones the declared surface can express;
+//! `believed-header` (ring adoption, no syscall row yet) stays pinned by
+//! the host suite and the mutation battery until the ring rows land.
+
+// ---------------------------------------------------------------------------
+// Pure wire shapes — compiled on host and guest alike, host-tested.
+// ---------------------------------------------------------------------------
+
+/// Steps one program page can carry.
+pub const MAX_STEPS: usize = 16;
+/// Size of one [`SyscallBlock`].
+pub const BLOCK_SIZE: usize = 208;
+/// Header qwords before the steps.
+pub const HEADER_QWORDS: usize = 2;
+/// Where the payload records each syscall's raw return.
+pub const RESULTS_OFFSET: usize = HEADER_QWORDS * 8 + MAX_STEPS * BLOCK_SIZE;
+/// Interpreter scratch: the produced handles of the last syscall.
+pub const PRODUCED_SCRATCH_OFFSET: usize = RESULTS_OFFSET + MAX_STEPS * 8;
+/// The built-in exit block, used when a script runs past its own steps.
+pub const EXIT_BLOCK_OFFSET: usize = PRODUCED_SCRATCH_OFFSET + 4 * 8;
+/// The whole page must hold all of it.
+const _: () = assert!(
+    EXIT_BLOCK_OFFSET + BLOCK_SIZE <= 4096,
+    "the program page layout overflows a 4 KiB page"
+);
+
+/// Program-page magic (`SGPR`, little-endian).
+pub const PROGRAM_MAGIC: u64 = 0x5347_5052;
+
+/// The in-section of a block the kernel copies for a syscall.
+pub const BLOCK_IN_BYTES: usize = 152;
+/// The `produced` field's offset in a block.
+pub const BLOCK_PRODUCED_OFFSET: usize = 160;
+
+/// What one guest syscall consumes (and what the kernel writes back).
+///
+/// The payload points `rdi` at one of these per step; the layout is the
+/// register-free boundary contract of this wave — bulk payloads travel by
+/// copy later (M1.5), the escape scripts need none.
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+pub struct SyscallBlock {
+    /// The syscall id (also placed in RAX by the payload).
+    pub id: u64,
+    /// Raw handle operands: `(generation << 32) | index`, `0` = absent.
+    /// A produced-slot reference has bit 63 set and the slot in bits 1..0.
+    pub handles: [u64; 4],
+    /// Scalar words.
+    pub words: [u64; 4],
+    /// Requested rights mask.
+    pub rights_request: u64,
+    /// Payload byte count (0 for every escape script).
+    pub payload_len: u64,
+    /// Payload bytes.
+    pub payload: [u8; 64],
+    /// Kernel-written return: 0 = ok, negative = wire-packed `SolError`,
+    /// [`RET_INTERNAL`] = an internal error leaked toward the wire.
+    pub ret: u64,
+    /// Kernel-written produced handles (raw, same encoding).
+    pub produced: [u64; 4],
+    /// Kernel-written out-payload length.
+    pub out_payload_len: u64,
+    /// Reserved, keeps the block 8-byte sized.
+    pub _pad: u64,
+}
+
+impl SyscallBlock {
+    /// An empty block.
+    #[must_use]
+    pub const fn new(id: u64) -> Self {
+        Self {
+            id,
+            handles: [0; 4],
+            words: [0; 4],
+            rights_request: 0,
+            payload_len: 0,
+            payload: [0; 64],
+            ret: 0,
+            produced: [0; 4],
+            out_payload_len: 0,
+            _pad: 0,
+        }
+    }
+
+    /// Encodes a raw handle value into operand slot `slot`.
+    pub const fn with_handle(mut self, slot: usize, raw: u64) -> Self {
+        if slot < 4 {
+            self.handles[slot] = raw;
+        }
+        self
+    }
+
+    /// Encodes a produced-slot reference into operand slot `slot`.
+    pub const fn with_produced(mut self, slot: usize, produced_slot: u64) -> Self {
+        if slot < 4 {
+            self.handles[slot] = (1 << 63) | produced_slot;
+        }
+        self
+    }
+
+    /// Sets word `slot`.
+    pub const fn with_word(mut self, slot: usize, word: u64) -> Self {
+        if slot < 4 {
+            self.words[slot] = word;
+        }
+        self
+    }
+
+    /// Sets the rights request.
+    pub const fn with_rights(self, rights: u64) -> Self {
+        Self {
+            rights_request: rights,
+            ..self
+        }
+    }
+}
+
+/// Raw handle encoding: `(generation << 32) | index`.
+#[must_use]
+pub const fn raw_handle(index: u32, generation: u32) -> u64 {
+    ((generation as u64) << 32) | index as u64
+}
+
+/// The return value encoding for an internal (non-wire) error: the caller
+/// asked for something the ledger instrumented, or the kernel refused to
+/// speak a wire error — the boot treats it as a failure unless a script
+/// named it explicitly.
+pub const RET_INTERNAL: u64 = 1;
+
+/// Encodes a dispatch result into the block's `ret` word.
+#[must_use]
+pub fn encode_ret(result: Result<(), sol_abi::SolError>) -> u64 {
+    match result {
+        Ok(()) => 0,
+        Err(err) => match err.try_pack_wire() {
+            Some(wire) => wire as u64, // i32 -> u64 sign-extends
+            None => RET_INTERNAL,
+        },
+    }
+}
+
+/// The expected outcome of one script step.
+// `Internal` is never a script's expectation today (the escape scripts
+// all demand wire refusals) but it completes the verdict contract the
+// encoder defines; removing it would make an internal-leak expectation
+// inexpressible the day a script needs one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum Expect {
+    /// The syscall must succeed.
+    Ok,
+    /// The syscall must be refused with exactly this wire code.
+    Wire(i32),
+    /// The syscall must be refused with a non-wire (internal) answer.
+    Internal,
+}
+
+/// Verifies a result trace against its expectations.
+///
+/// Returns `Err` with the failing step index and a reason — this is the
+/// verdict check the boot red depends on, so it is pure and host-tested.
+#[must_use]
+pub fn verify_trace(results: &[u64], expects: &[Expect]) -> Result<(), (usize, &'static str)> {
+    for (i, &expect) in expects.iter().enumerate() {
+        let got = results[i];
+        let ok = match expect {
+            Expect::Ok => got == 0,
+            Expect::Wire(wire) => got == wire as u64,
+            Expect::Internal => got == RET_INTERNAL,
+        };
+        if !ok {
+            return Err((i, "unexpected syscall result"));
+        }
+    }
+    // Nothing may record past the script: a NON-zero result past the
+    // script is evidence of a runaway, and evidence is never waved
+    // through. (A zeroed tail means the payload stopped at the script's
+    // own `process_exit`, which is the normal shape.)
+    for (i, &got) in results.iter().enumerate().skip(expects.len()) {
+        if got != 0 {
+            return Err((i, "runaway step"));
+        }
+    }
+    Ok(())
+}
+
+/// Resolves produced-slot markers in a step, the way the payload's
+/// interpreter does in assembly (this function is the tested mirror of
+/// that loop — the assembly transcription is exercised by every boot, so
+/// the mirror compiles on the host alone).
+#[allow(dead_code)]
+pub fn resolve_markers(step: &mut SyscallBlock, produced: &[u64; 4]) {
+    for handle in &mut step.handles {
+        if *handle & (1 << 63) != 0 {
+            *handle = produced[(*handle & 3) as usize];
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scripts — the eleven negative boots.
+// ---------------------------------------------------------------------------
+
+/// A prepared guest run: script, expectations.
+pub struct GuestScript {
+    pub name: &'static str,
+    pub steps: [SyscallBlock; MAX_STEPS],
+    pub expects: [Expect; MAX_STEPS],
+    pub count: usize,
+}
+
+impl GuestScript {
+    /// Builds a script from its literal steps and expectations, padding
+    /// both to [`MAX_STEPS`] with zero blocks / `Ok` tails.
+    fn new(name: &'static str, steps: &[SyscallBlock], expects: &[Expect]) -> Self {
+        assert!(
+            steps.len() == expects.len(),
+            "steps and expectations must pair up"
+        );
+        assert!(steps.len() <= MAX_STEPS, "a script overflows the page");
+        let count = steps.len();
+        let mut padded_steps = [SyscallBlock::new(0); MAX_STEPS];
+        padded_steps[..count].copy_from_slice(steps);
+        let mut padded_expects = [Expect::Ok; MAX_STEPS];
+        padded_expects[..count].copy_from_slice(expects);
+        Self {
+            name,
+            steps: padded_steps,
+            expects: padded_expects,
+            count,
+        }
+    }
+}
+
+/// The eleven negative boots, in run order. Handle values here are the
+/// ones the kernel-side setup guarantees: a fresh child table's first
+/// entry lands in slot 0 at generation 1, the initial process's bootstrap
+/// handles are slots 0..4 at generation 1, and `1<<63|k` names produced
+/// slot `k` of the previous step.
+///
+/// `unmap` runs last on purpose: its setup consumes the root-job handle
+/// (the revoke kills it), so nothing may spawn after it.
+///
+/// Uses the generated row ids — never literals.
+#[must_use]
+pub fn script_table() -> [GuestScript; 11] {
+    use sol_abi::syscall as sc;
+    use sol_abi::{
+        ARGUMENT_INVALID_FIELD, AUTHORITY_MISSING_RIGHT, AUTHORITY_REVOKED, ObjType,
+        RESOURCE_QUOTA_EXHAUSTED, Rights,
+    };
+
+    const fn wire(err: sol_abi::SolError) -> Expect {
+        match err.try_pack_wire() {
+            Some(w) => Expect::Wire(w),
+            // A named refusal that cannot cross the wire must never be an
+            // expectation: it would silently demand the impossible.
+            None => panic!("expected refusal is not wire-packable"),
+        }
+    }
+
+    let event_vocab = ObjType::EVENT.vocabulary().bits();
+    let event_no_transfer = event_vocab & !Rights::TRANSFER.bits();
+    let job_create_right = Rights::JOB_CREATE_JOB.bits();
+
+    let mut scripts = core::array::from_fn(|_| GuestScript {
+        name: "",
+        steps: core::array::from_fn(|_| SyscallBlock::new(0)),
+        expects: [Expect::Ok; MAX_STEPS],
+        count: 0,
+    });
+
+    // 1. forge: a fabricated generation never resolves.
+    scripts[0] = GuestScript::new(
+        "forge",
+        &[
+            SyscallBlock::new(sc::event_signal::ID as u64).with_handle(0, raw_handle(0, 99)),
+            SyscallBlock::new(sc::process_exit::ID as u64),
+        ],
+        &[wire(AUTHORITY_REVOKED), Expect::Ok],
+    );
+
+    // 2. unowned: a value from another table is refused (the setup mints
+    //    the fixture's event and the child uses its raw value at (0,1)).
+    scripts[1] = GuestScript::new(
+        "unowned",
+        &[
+            SyscallBlock::new(sc::event_signal::ID as u64).with_handle(0, raw_handle(0, 1)),
+            SyscallBlock::new(sc::process_exit::ID as u64),
+        ],
+        &[wire(AUTHORITY_REVOKED), Expect::Ok],
+    );
+
+    // 3. stale: close, then reuse — the dead value never answers (the
+    //    setup gives the child its own event at slot 0).
+    scripts[2] = GuestScript::new(
+        "stale",
+        &[
+            SyscallBlock::new(sc::handle_close::ID as u64).with_handle(0, raw_handle(0, 1)),
+            SyscallBlock::new(sc::event_signal::ID as u64).with_handle(0, raw_handle(0, 1)),
+            SyscallBlock::new(sc::process_exit::ID as u64),
+        ],
+        &[Expect::Ok, wire(AUTHORITY_REVOKED), Expect::Ok],
+    );
+
+    // 4. beyond: a slot past the table capacity is bounded by its check.
+    scripts[3] = GuestScript::new(
+        "beyond",
+        &[
+            SyscallBlock::new(sc::handle_close::ID as u64).with_handle(0, raw_handle(16, 1)),
+            SyscallBlock::new(sc::process_exit::ID as u64),
+        ],
+        &[wire(ARGUMENT_INVALID_FIELD), Expect::Ok],
+    );
+
+    // 5. rights, missing bits: a derivation wider than the source names
+    //    the missing bits and never clamps (the setup gives the child an
+    //    event at slot 0 — an EVENT vocabulary never carries a JOB right).
+    scripts[4] = GuestScript::new(
+        "rights_missing",
+        &[
+            SyscallBlock::new(sc::handle_duplicate::ID as u64)
+                .with_handle(0, raw_handle(0, 1))
+                .with_rights(event_vocab | job_create_right),
+            SyscallBlock::new(sc::process_exit::ID as u64),
+        ],
+        &[wire(AUTHORITY_MISSING_RIGHT), Expect::Ok],
+    );
+
+    // 6. type confusion: an operation on a handle of the wrong type fails
+    //    even though the caller made the handle with full rights.
+    scripts[5] = GuestScript::new(
+        "type_confusion",
+        &[
+            SyscallBlock::new(sc::channel_create::ID as u64),
+            SyscallBlock::new(sc::event_signal::ID as u64).with_produced(0, 0),
+            SyscallBlock::new(sc::process_exit::ID as u64),
+        ],
+        &[Expect::Ok, wire(AUTHORITY_MISSING_RIGHT), Expect::Ok],
+    );
+
+    // 7. transfer: a handle narrowed below TRANSFER never leaves the
+    //    table (the setup seeds the no-transfer event at slot 0).
+    // 7. transfer: a handle narrowed below TRANSFER never leaves the
+    //    table. The guest builds everything itself: an event (slot 0),
+    //    a narrowed copy without TRANSFER (slot 1), a channel (slot 2)
+    //    — then sending the narrowed copy is refused. Nothing is
+    //    pre-arranged by the setup.
+    scripts[6] = GuestScript::new(
+        "transfer",
+        &[
+            SyscallBlock::new(sc::event_create::ID as u64),
+            SyscallBlock::new(sc::handle_duplicate::ID as u64)
+                .with_handle(0, raw_handle(0, 1))
+                .with_rights(event_no_transfer),
+            SyscallBlock::new(sc::channel_create::ID as u64),
+            SyscallBlock::new(sc::channel_send::ID as u64)
+                .with_handle(0, raw_handle(2, 1))
+                .with_handle(1, raw_handle(1, 1)),
+            SyscallBlock::new(sc::process_exit::ID as u64),
+        ],
+        &[
+            Expect::Ok,
+            Expect::Ok,
+            Expect::Ok,
+            wire(AUTHORITY_MISSING_RIGHT),
+            Expect::Ok,
+        ],
+    );
+
+    // 8. quota: the setup pre-fills the child's table to the bound; one
+    //    more creation is refused at the bound.
+    scripts[7] = GuestScript::new(
+        "quota",
+        &[
+            SyscallBlock::new(sc::event_create::ID as u64),
+            SyscallBlock::new(sc::process_exit::ID as u64),
+        ],
+        &[wire(RESOURCE_QUOTA_EXHAUSTED), Expect::Ok],
+    );
+
+    // 9. state: a thread already started refuses a second start (the
+    //    setup starts the child's own thread as its creator and seeds the
+    //    child a handle to it at slot 0).
+    scripts[8] = GuestScript::new(
+        "state",
+        &[
+            SyscallBlock::new(sc::thread_start::ID as u64).with_handle(0, raw_handle(0, 1)),
+            SyscallBlock::new(sc::process_exit::ID as u64),
+        ],
+        &[wire(ARGUMENT_INVALID_FIELD), Expect::Ok],
+    );
+
+    // 10. control: every operation with held authority succeeds.
+    scripts[9] = GuestScript::new(
+        "control",
+        &[
+            SyscallBlock::new(sc::event_create::ID as u64),
+            SyscallBlock::new(sc::event_signal::ID as u64)
+                .with_produced(0, 0)
+                .with_word(0, 1),
+            SyscallBlock::new(sc::event_clear::ID as u64)
+                .with_produced(0, 0)
+                .with_word(0, 1),
+            SyscallBlock::new(sc::handle_duplicate::ID as u64)
+                .with_produced(0, 0)
+                .with_rights(event_vocab),
+            SyscallBlock::new(sc::channel_create::ID as u64),
+            SyscallBlock::new(sc::futex_create::ID as u64),
+            SyscallBlock::new(sc::port_create::ID as u64),
+            SyscallBlock::new(sc::port_queue::ID as u64)
+                .with_produced(0, 0)
+                .with_word(0, 1)
+                .with_word(1, 2),
+            SyscallBlock::new(sc::process_exit::ID as u64),
+        ],
+        &[Expect::Ok; 9],
+    );
+
+    // 11. unmap (the flagship, F A20): a derived chain, revoked at the
+    //     root, refuses at every depth — the guest proves the deaths
+    //     through the surface after the setup's revoke.
+    scripts[10] = GuestScript::new(
+        "unmap",
+        &[
+            SyscallBlock::new(sc::handle_duplicate::ID as u64)
+                .with_handle(0, raw_handle(0, 1))
+                .with_rights(job_create_right),
+            SyscallBlock::new(sc::job_create::ID as u64).with_handle(0, raw_handle(2, 1)),
+            SyscallBlock::new(sc::process_exit::ID as u64),
+        ],
+        &[wire(AUTHORITY_REVOKED), wire(AUTHORITY_REVOKED), Expect::Ok],
+    );
+
+    scripts
+}
+
+// ---------------------------------------------------------------------------
+// Boot-only half: statics, kernel-side setup, the router, the driver.
+// ---------------------------------------------------------------------------
+
+/// The kernel stack size for one guest task (the router runs on it).
+const KERNEL_STACK_SIZE: usize = 16 * 1024;
+/// Guest tasks at once: one. The pool holds every script's stack so no
+/// allocation happens while a guest is running.
+const MAX_TASKS: usize = 12;
+
+/// One aligned kernel stack.
+#[derive(Clone, Copy)]
+#[repr(C, align(16))]
+struct KernelStack([u8; KERNEL_STACK_SIZE]);
+
+/// Sixteen KiB per script. SyncCell-wrapped like every other guest
+/// static — a plain zeroed array gets const-promoted into a read-only
+/// section (nothing stores through the symbol directly: the stub writes
+/// GS-relative raw pointers), and the first syscall would fault on its
+/// own kernel stack.
+#[cfg(target_os = "none")]
+static KERNEL_STACKS: SyncCell<[KernelStack; MAX_TASKS]> =
+    SyncCell::new([KernelStack([0; KERNEL_STACK_SIZE]); MAX_TASKS]);
+
+/// The trampoline stack the guest wave boots on. Sized by measurement,
+/// not by guess: `guest_main`'s own frame is ~420 KiB in debug codegen
+/// (the kernel-sized move temporaries, the script table and the Driver
+/// all materialize in one frame), and `Kernel::boot` probes 0x71000
+/// bytes below its entry — a 512 KiB trampoline ran the probe off the
+/// bottom and the boot reset the machine. 1 MiB with slack.
+///
+/// 16-byte alignment is load-bearing: System V requires an aligned RSP
+/// at call entry. A FILE-LEVEL static, like every other guest static —
+/// a function-local one was placed in a read-only section and the first
+/// boot-frame write reset the machine.
+#[derive(Clone, Copy)]
+#[repr(C, align(16))]
+struct TrampolineStack([u8; 1024 * 1024]);
+#[cfg(target_os = "none")]
+// `.guest_trampoline` is placed last in the RW segment (see the linker
+// script): as plain .bss the linker placed this static early and every
+// later static sat inside the stack's downward span.
+#[unsafe(link_section = ".guest_trampoline")]
+static TRAMPOLINE_STACK: SyncCell<TrampolineStack> =
+    SyncCell::new(TrampolineStack([0; 1024 * 1024]));
+
+#[cfg(target_os = "none")]
+use sol_arch::address_space::{AddressSpace, MapPerms, SpaceError};
+#[cfg(target_os = "none")]
+use sol_arch::frames::FramePool;
+#[cfg(target_os = "none")]
+use sol_arch::limine::SyncCell;
+#[cfg(target_os = "none")]
+use sol_arch::syscall_entry::PER_CPU;
+#[cfg(target_os = "none")]
+use sol_arch::syscall_entry::{TrapFrame, USER_CS, USER_RFLAGS, USER_SS, enter_user, set_tss_rsp0};
+
+#[cfg(target_os = "none")]
+static HHDM_OFFSET: SyncCell<u64> = SyncCell::new(0);
+#[cfg(target_os = "none")]
+static FRAME_POOL: SyncCell<Option<FramePool>> = SyncCell::new(None);
+#[cfg(target_os = "none")]
+static GUEST_KERNEL: SyncCell<Option<sol_core::kernel::Kernel>> = SyncCell::new(None);
+
+/// Driver state for the run: which script, the fixed initial caller, the
+/// current script's core-side handles, and whether any verdict failed.
+#[cfg(target_os = "none")]
+struct Driver {
+    scripts: [GuestScript; 11],
+    next: usize,
+    failed: bool,
+    /// The initial process's caller — the parent of every guest.
+    parent: sol_core::kernel::Caller,
+    /// The current script's child handles in the PARENT's table (dropped
+    /// after each verdict to keep the initial table bounded — all three,
+    /// VMAR included: a leaked handle per script exhausts the parent's
+    /// table by script five).
+    child_proc_handle: Option<sol_core::handle::Handle>,
+    child_vmar_handle: Option<sol_core::handle::Handle>,
+    child_thread_handle: Option<sol_core::handle::Handle>,
+    /// The guest's own caller (for setups that act as the child).
+    child: Option<sol_core::kernel::Caller>,
+    /// The unowned-script's fixture: killed and dropped after the script's
+    /// verdict — a fixture left alive would hold its event forever and
+    /// exhaust the 16-slot EVENT pool before the wave finishes.
+    fixture_handles: Option<[sol_core::handle::Handle; 3]>,
+    fixture: Option<sol_core::koid::KoId>,
+    /// The kernel's own CR3, read before the first guest activates its
+    /// space; every teardown switches back here first, so a freed address
+    /// space is never the active one.
+    kernel_cr3: u64,
+    /// Physical frame of the current program page (results are read back
+    /// through HHDM after the guest exits).
+    prog_frame: u64,
+    /// The address space torn down after the verdict.
+    space: Option<AddressSpace>,
+}
+
+#[cfg(target_os = "none")]
+static DRIVER: SyncCell<Option<Driver>> = SyncCell::new(None);
+
+/// Top of the trampoline stack, set at launch. Every task boundary
+/// (process_exit) switches back here: the router, the verdict, the next
+/// script's setup and the next `enter_user` all run on the trampoline,
+/// and the per-guest kernel stack starts fresh — the old pattern chained
+/// router → finish → setup on the 16 KiB guest stack across scripts
+/// until it smashed the statics below it.
+#[cfg(target_os = "none")]
+static TRAMPOLINE_TOP: SyncCell<u64> = SyncCell::new(0);
+
+/// Runs `entry` on the trampoline stack. Never returns.
+///
+/// # Safety
+///
+/// The caller's stack frame is abandoned (the entry never returns to
+/// it); single CPU, interrupts masked; `TRAMPOLINE_TOP` armed.
+#[cfg(target_os = "none")]
+unsafe fn run_on_trampoline(entry: extern "sysv64" fn() -> !) -> ! {
+    let top = unsafe { *TRAMPOLINE_TOP.as_ptr() };
+    // SAFETY: switch and call; see the contract above.
+    unsafe {
+        core::arch::asm!(
+            "mov rsp, {stack}",
+            "call {entry}",
+            stack = in(reg) top,
+            entry = in(reg) entry,
+            options(noreturn)
+        );
+    }
+}
+
+/// Answers one syscall on the trampoline stack and returns.
+///
+/// The 16 KiB guest kernel stacks cannot host `Kernel::dispatch`'s debug
+/// frame — the first scripts answered on the guest stack and its depth
+/// smashed the frame pool below. Every switch starts from the top: the
+/// chains a switch suspends there (the previous answer, the finish path
+/// before `enter_user`) are dead by construction — `enter_user` never
+/// returns, and a finished task never resumes.
+///
+/// # Safety
+///
+/// `TRAMPOLINE_TOP` armed; single CPU, interrupts masked.
+#[cfg(target_os = "none")]
+unsafe fn dispatch_on_trampoline(
+    frame: *mut TrapFrame,
+    answer: extern "sysv64" fn(*mut TrapFrame),
+) {
+    let top = unsafe { *TRAMPOLINE_TOP.as_ptr() };
+    // SAFETY: the round trip restores RSP; `clobber_abi("C")` covers the
+    // SAFETY: the round trip parks RSP in R12 (callee-saved across the
+    // SysV call, so the callee preserves it); `clobber_abi("C")` covers
+    // the call's caller-saved clobbers; the callee reads only
+    // kernel-owned memory.
+    unsafe {
+        core::arch::asm!(
+            "mov r12, rsp",
+            "mov rsp, {top}",
+            "call {answer}",
+            "mov rsp, r12",
+            top = in(reg) top,
+            answer = in(reg) answer,
+            in("rdi") frame,
+            out("r12") _,
+            clobber_abi("C"),
+        );
+    }
+}
+
+/// The syscall answer, trampoline side: build SysArgs, dispatch, write
+/// the results back into the guest's block.
+#[cfg(target_os = "none")]
+extern "sysv64" fn answer_syscall(frame: *mut TrapFrame) {
+    // SAFETY: the caller is the entry stub's dispatch switch; the frame
+    // it built is alive and exclusively ours on the boot CPU.
+    unsafe {
+        answer_syscall_impl(&mut *frame);
+    }
+}
+
+/// Serial line out. Recreates the UART each call: the router runs on
+/// kernel stacks the boot logger does not own, and COM1 init is
+/// idempotent.
+#[cfg(target_os = "none")]
+fn com1_print(line: &str) {
+    use core::fmt::Write as _;
+    use sol_arch::serial::{COM1_PORT, UART_PORT_LEN, Uart16550, X86PortRange};
+    // SAFETY: ring 0, single CPU, interrupts masked — exclusive COM1 use.
+    if let Some(io) = unsafe { X86PortRange::new(COM1_PORT, UART_PORT_LEN) }
+        && let Some(mut serial) = Uart16550::new(COM1_PORT, io)
+    {
+        let _ = writeln!(serial, "{line}");
+    }
+}
+
+/// Renders `value` as decimal into `buf`, returning the used slice.
+#[cfg(target_os = "none")]
+fn decimal(mut value: u64, buf: &mut [u8; 20]) -> &[u8] {
+    if value == 0 {
+        buf[0] = b'0';
+        return &buf[..1];
+    }
+    let mut end = buf.len();
+    while value > 0 {
+        end -= 1;
+        buf[end] = b'0' + (value % 10) as u8;
+        value /= 10;
+    }
+    &buf[end..]
+}
+
+/// `a ++ hex(n) ++ b` on one serial line (diagnostic).
+#[cfg(target_os = "none")]
+fn com1_print_hex(a: &str, n: u64, b: &str) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut digits = [0u8; 16];
+    let mut at = 16usize;
+    let mut v = n;
+    if v == 0 {
+        at -= 1;
+        digits[at] = b'0';
+    }
+    while v > 0 {
+        at -= 1;
+        digits[at] = HEX[(v & 0xf) as usize];
+        v >>= 4;
+    }
+    let mut out = [0u8; 160];
+    let mut pos = 0usize;
+    for part in [a.as_bytes(), &digits[at..], b.as_bytes()] {
+        out[pos..pos + part.len()].copy_from_slice(part);
+        pos += part.len();
+    }
+    let line = core::str::from_utf8(&out[..pos]).unwrap_or("guest: log line lost");
+    com1_print(line);
+}
+
+/// `a ++ decimal(n) ++ b` on one serial line.
+#[cfg(target_os = "none")]
+fn com1_print_num(a: &str, n: u64, b: &str) {
+    let mut digits = [0u8; 20];
+    let number = decimal(n, &mut digits);
+    let mut out = [0u8; 160];
+    let mut at = 0usize;
+    for part in [a.as_bytes(), number, b.as_bytes()] {
+        out[at..at + part.len()].copy_from_slice(part);
+        at += part.len();
+    }
+    let line = core::str::from_utf8(&out[..at]).unwrap_or("guest: log line lost");
+    com1_print(line);
+}
+
+/// Kernel and pool accessors for the router and driver.
+///
+/// # Safety
+///
+/// The statics are initialized before the first guest enters and accessed
+/// only from the boot CPU with interrupts masked.
+#[cfg(target_os = "none")]
+unsafe fn kernel_ref() -> &'static mut sol_core::kernel::Kernel {
+    // SAFETY: initialized in `guest_main`, never moved after.
+    unsafe {
+        (*GUEST_KERNEL.as_mut_ptr())
+            .as_mut()
+            .expect("kernel booted")
+    }
+}
+
+/// # Safety
+///
+/// As [`kernel_ref`].
+#[cfg(target_os = "none")]
+unsafe fn pool_ref() -> &'static mut FramePool {
+    // SAFETY: initialized in `launch`, never moved after.
+    unsafe {
+        (*FRAME_POOL.as_mut_ptr())
+            .as_mut()
+            .expect("frame pool armed")
+    }
+}
+
+/// Driver access.
+///
+/// # Safety
+///
+/// Initialized in `guest_main`; accessed only on the boot CPU.
+#[cfg(target_os = "none")]
+unsafe fn driver_ref() -> &'static mut Driver {
+    // SAFETY: initialized in `guest_main`.
+    unsafe { (*DRIVER.as_mut_ptr()).as_mut().expect("driver armed") }
+}
+
+// The guest payload's entry symbol and end (see the global assembly at
+// the bottom of this file).
+#[cfg(target_os = "none")]
+unsafe extern "C" {
+    static sol_guest_payload: u8;
+    static sol_guest_payload_end: u8;
+    // Linker script span symbols (see linker-x86_64.ld): the virtual
+    // bounds of the loaded image, used with Limine's load base to keep
+    // the frame pool off the kernel's own physical frames.
+    static __image_start: u8;
+    static __image_end: u8;
+}
+
+/// Seeds one handle from the parent's table into the guest child's table
+/// (rights may be narrowed on the way across) — the only way authority
+/// crosses a table boundary.
+#[cfg(target_os = "none")]
+fn seed_child(
+    kernel: &mut sol_core::kernel::Kernel,
+    source: sol_core::handle::Handle,
+    child: sol_core::kernel::Caller,
+    rights: u64,
+) -> Result<(), &'static str> {
+    let parent = {
+        let driver = unsafe { driver_ref() };
+        driver.parent
+    };
+    let mut args = sol_core::dispatch::SysArgs::new()
+        .with_handle(0, source)
+        .with_rights_request(rights);
+    kernel
+        .dispatch(parent, sol_abi::syscall::handle_duplicate::ID, &mut args)
+        .map_err(|_| "the parent's derivation refused")?;
+    let copy = args
+        .produced()
+        .first()
+        .copied()
+        .flatten()
+        .ok_or("the derivation produced nothing")?;
+    let flying = kernel
+        .transfer_out(parent.process, copy)
+        .map_err(|_| "the copy would not transfer")?;
+    kernel
+        .transfer_in(child.process, flying)
+        .map_err(|_| "the child could not receive")?;
+    Ok(())
+}
+
+/// Spawns the guest child (a process with one thread) from the parent,
+/// returning its caller and the two parent-side handles.
+#[cfg(target_os = "none")]
+fn spawn_guest(
+    kernel: &mut sol_core::kernel::Kernel,
+) -> Result<
+    (
+        sol_core::kernel::Caller,
+        sol_core::handle::Handle,
+        sol_core::handle::Handle,
+        sol_core::handle::Handle,
+    ),
+    &'static str,
+> {
+    let parent = {
+        let driver = unsafe { driver_ref() };
+        driver.parent
+    };
+    let root_job = sol_core::handle::Handle::from_raw(0, 1);
+    let mut args = sol_core::dispatch::SysArgs::new().with_handle(0, root_job);
+    if kernel
+        .dispatch(parent, sol_abi::syscall::process_create::ID, &mut args)
+        .is_err()
+    {
+        return Err("process_create refused");
+    }
+    let child_proc = args
+        .produced()
+        .first()
+        .copied()
+        .flatten()
+        .ok_or("no process handle")?;
+    let child_vmar = args
+        .produced()
+        .get(1)
+        .copied()
+        .flatten()
+        .ok_or("no vmar handle")?;
+    let mut args = sol_core::dispatch::SysArgs::new().with_handle(0, child_proc);
+    if kernel
+        .dispatch(parent, sol_abi::syscall::thread_create::ID, &mut args)
+        .is_err()
+    {
+        return Err("thread_create refused");
+    }
+    let child_thread = args
+        .produced()
+        .first()
+        .copied()
+        .flatten()
+        .ok_or("no thread handle")?;
+
+    let child_process = kernel
+        .resolve_handle(parent.process, child_proc)
+        .map_err(|_| "the child process handle does not resolve")?
+        .2
+        .ok_or("the child process is unnamed")?;
+    let child_thread_id = kernel
+        .resolve_handle(parent.process, child_thread)
+        .map_err(|_| "the child thread handle does not resolve")?
+        .2
+        .ok_or("the child thread is unnamed")?;
+    let _ = child_vmar;
+
+    Ok((
+        sol_core::kernel::Caller {
+            process: child_process,
+            thread: child_thread_id,
+        },
+        child_proc,
+        child_vmar,
+        child_thread,
+    ))
+}
+
+/// Kernel-side setup of script `idx`: spawns the guest child and
+/// pre-arranges its table through the public surface. Returns the script
+/// name on success.
+///
+/// Every failure fails the boot: an escape that cannot be staged is not a
+/// green verdict.
+#[cfg(target_os = "none")]
+fn setup_script(idx: usize) -> Result<&'static str, &'static str> {
+    use sol_abi::syscall as sc;
+    use sol_abi::{ObjType, Rights};
+
+    let kernel = unsafe { kernel_ref() };
+    let (name, script) = {
+        let driver = unsafe { driver_ref() };
+        let script = &driver.scripts[idx];
+        (script.name, script.count)
+    };
+    let _ = script;
+
+    let (child_caller, child_proc, child_vmar, child_thread) = spawn_guest(kernel)?;
+    {
+        let driver = unsafe { driver_ref() };
+        driver.child = Some(child_caller);
+        driver.child_proc_handle = Some(child_proc);
+        driver.child_vmar_handle = Some(child_vmar);
+        driver.child_thread_handle = Some(child_thread);
+    }
+
+    let event_vocab = ObjType::EVENT.vocabulary().bits();
+    match name {
+        // forge / beyond / type_confusion / control: nothing pre-arranged;
+        // the child acts on nothing (type_confusion's channel is created
+        // by the guest itself — the confusion is the point).
+        "forge" | "beyond" | "type_confusion" | "control" => {}
+
+        // unowned: a fixture process (also spawned through the surface)
+        // holds an event; the child uses the fixture's raw value.
+        "unowned" => {
+            let parent = unsafe { driver_ref().parent };
+            let (fixture, f_proc, f_vmar, f_thread) =
+                spawn_guest(kernel).map_err(|_| "the fixture spawn refused")?;
+            let mut args = sol_core::dispatch::SysArgs::new();
+            kernel
+                .dispatch(fixture, sc::event_create::ID, &mut args)
+                .map_err(|_| "the fixture's event refused")?;
+            {
+                let driver = unsafe { driver_ref() };
+                driver.fixture_handles = Some([f_proc, f_vmar, f_thread]);
+                driver.fixture = Some(fixture.process);
+            }
+            // The fixture's event is at its slot 0, generation 1 — the
+            // value the child will forge is exactly raw_handle(0, 1), and
+            // the child's OWN table is empty, so the refusal is an
+            // unowned-table refusal.
+            let _ = parent;
+        }
+
+        // stale / rights_missing: the child owns an event at slot 0.
+        "stale" | "rights_missing" => {
+            let child = unsafe {
+                driver_ref()
+                    .child
+                    .expect("the guest child caller was just set")
+            };
+            let mut args = sol_core::dispatch::SysArgs::new();
+            kernel
+                .dispatch(child, sc::event_create::ID, &mut args)
+                .map_err(|_| "the child's event refused")?;
+        }
+
+        // transfer: nothing pre-arranged — the guest builds its own
+        // event, narrows a copy without TRANSFER, and tries to send it.
+        "transfer" => {}
+
+        // quota: the child's table is pre-filled to the bound with its own
+        // events (sixteen mints; the next creation refuses at the bound).
+        "quota" => {
+            let child = unsafe {
+                driver_ref()
+                    .child
+                    .expect("the guest child caller was just set")
+            };
+            for i in 0..16 {
+                let mut args = sol_core::dispatch::SysArgs::new();
+                if let Err(err) = kernel.dispatch(child, sc::event_create::ID, &mut args) {
+                    let _ = (i, err);
+                    return Err("the pre-fill refused early");
+                }
+            }
+        }
+
+        // state: the parent starts the child's thread (the guest's
+        // subsequent start refuses), and the child holds a handle to that
+        // very thread at slot 0.
+        "state" => {
+            let parent = unsafe { driver_ref().parent };
+            let child = unsafe {
+                driver_ref()
+                    .child
+                    .expect("the guest child caller was just set")
+            };
+            let mut args = sol_core::dispatch::SysArgs::new().with_handle(0, child_thread);
+            kernel
+                .dispatch(parent, sc::thread_start::ID, &mut args)
+                .map_err(|_| "the parent's start refused")?;
+            let thread_rights = ObjType::THREAD.vocabulary().bits();
+            seed_child(kernel, child_thread, child, thread_rights)?;
+        }
+
+        // unmap: the derived chain is built in the child's table, then the
+        // root is revoked before the guest ever runs.
+        "unmap" => {
+            let parent = unsafe { driver_ref().parent };
+            let child = unsafe {
+                driver_ref()
+                    .child
+                    .expect("the guest child caller was just set")
+            };
+            let root_job = sol_core::handle::Handle::from_raw(0, 1);
+            let narrowed = ObjType::JOB.vocabulary().bits()
+                & (Rights::DUPLICATE.bits()
+                    | Rights::TRANSFER.bits()
+                    | Rights::JOB_CREATE_JOB.bits());
+            seed_child(kernel, root_job, child, narrowed)?;
+
+            // The child derives the chain: slot 1 and slot 2, both at
+            // generation 1 (a fresh table).
+            let h0 = sol_core::handle::Handle::from_raw(0, 1);
+            let mut args = sol_core::dispatch::SysArgs::new()
+                .with_handle(0, h0)
+                .with_rights_request(narrowed);
+            kernel
+                .dispatch(child, sc::handle_duplicate::ID, &mut args)
+                .map_err(|_| "the first derivation refused")?;
+            let c1 = args
+                .produced()
+                .first()
+                .copied()
+                .flatten()
+                .ok_or("no chain copy")?;
+            let mut args = sol_core::dispatch::SysArgs::new()
+                .with_handle(0, c1)
+                .with_rights_request(Rights::JOB_CREATE_JOB.bits());
+            kernel
+                .dispatch(child, sc::handle_duplicate::ID, &mut args)
+                .map_err(|_| "the second derivation refused")?;
+            let _c2 = args
+                .produced()
+                .first()
+                .copied()
+                .flatten()
+                .ok_or("no chain grandchild")?;
+
+            // Revoke the root: the whole chain dies with it (the guest
+            // proves the deaths through the surface).
+            kernel
+                .revoke(parent.process, root_job)
+                .map_err(|_| "the revoke refused")?;
+        }
+
+        _other => return Err("the setup table has no arm for this script"),
+    }
+    Ok(name)
+}
+
+/// The syscall router: the stub calls this on every guest syscall.
+///
+/// The block pointer RDI names is validated against the program page's
+/// step region, and the block is read through the HHDM alias of the
+/// program frame — never through the guest pointer (SMAP keeps the
+/// direct path illegal; the alias is kernel-owned memory by construction).
+///
+/// # Safety contract (as `extern "sysv64"`)
+///
+/// Called only by the entry stub with a valid frame pointer; the guest
+/// statics are armed; single CPU, interrupts masked.
+#[cfg(target_os = "none")]
+#[unsafe(no_mangle)]
+pub extern "sysv64" fn sol_syscall_router(frame: &mut TrapFrame) {
+    // Thin on purpose: the 16 KiB guest kernel stack hosts only the stub's
+    // frame saves and this validation. `Kernel::dispatch` runs on the
+    // trampoline (see `dispatch_on_trampoline`).
+    let id = frame.rax as u32;
+    let block_va = frame.rdi;
+    let base = 0x0050_0000 + (HEADER_QWORDS * 8) as u64;
+    let region_end = base + (MAX_STEPS * BLOCK_SIZE) as u64;
+    let block_size = BLOCK_SIZE as u64;
+    // The pointer must name a step boundary inside the program page.
+    if block_va < base || block_va >= region_end || (block_va - base) % block_size != 0 {
+        com1_print_hex("guest FAIL: syscall block pointer ", block_va, "");
+        fail_and_advance();
+    }
+
+    // SAFETY: the router was called by the entry stub with the frame it
+    // built; the trampoline answers and returns without unwinding.
+    unsafe {
+        dispatch_on_trampoline(frame, answer_syscall);
+    }
+}
+
+/// The trampoline-side body of [`sol_syscall_router`]: block decode,
+/// dispatch, write-back, and the end-of-task switch.
+#[cfg(target_os = "none")]
+fn answer_syscall_impl(frame: &mut TrapFrame) {
+    let id = frame.rax as u32;
+    let block_va = frame.rdi;
+    let base = 0x0050_0000 + (HEADER_QWORDS * 8) as u64;
+    let block_size = BLOCK_SIZE as u64;
+    let step_index = ((block_va - base) / block_size) as usize;
+
+    let (caller, prog_frame) = {
+        let driver = unsafe { driver_ref() };
+        (driver.child.expect("a guest is running"), driver.prog_frame)
+    };
+    let hhdm = unsafe { *HHDM_OFFSET.as_ptr() };
+    let page = hhdm + prog_frame;
+    let block_addr = page + (HEADER_QWORDS * 8) as u64 + (step_index * BLOCK_SIZE) as u64;
+
+    // The in-section: id, handles, words, rights, payload_len, payload.
+    //
+    // SAFETY: `block_addr` names validated bounds of the program frame the
+    // driver owns; the read is a plain kernel-memory load.
+    let block = unsafe { core::ptr::read_unaligned(block_addr as *const SyscallBlock) };
+    if (block.id as u32) != id {
+        com1_print("guest FAIL: RAX and the block disagree on the syscall id");
+        fail_and_advance();
+    }
+
+    let mut args = sol_core::dispatch::SysArgs::new();
+    for (k, &raw) in block.handles.iter().enumerate() {
+        if raw != 0 {
+            // Produced-slot markers are resolved by the payload before the
+            // syscall; a marker here means the interpreter is broken.
+            if raw & (1 << 63) != 0 {
+                com1_print("guest FAIL: unresolved produced-slot marker");
+                fail_and_advance();
+            }
+            args = args.with_handle(
+                k,
+                sol_core::handle::Handle::from_raw(raw as u32, (raw >> 32) as u32),
+            );
+        }
+    }
+    for (k, &word) in block.words.iter().enumerate() {
+        args = args.with_word(k, word);
+    }
+    args = args.with_rights_request(block.rights_request);
+    if block.payload_len != 0 {
+        // Bulk payloads cross by copy in a later slice; this boundary
+        // refuses them rather than silently truncating.
+        let err = sol_abi::ARGUMENT_INVALID_FIELD.with_detail(u64::from(block.payload_len) as u32);
+        let encoded = encode_ret(Err(err));
+        frame.rax = encoded;
+        write_back(block_addr, encoded, &[0; 4]);
+        return;
+    }
+
+    let result = {
+        let kernel = unsafe { kernel_ref() };
+        kernel.dispatch(caller, id, &mut args)
+    };
+    let encoded = encode_ret(result);
+    let produced_raw: [u64; 4] = core::array::from_fn(|k| {
+        args.produced()
+            .get(k)
+            .copied()
+            .flatten()
+            .map(|h| ((u64::from(h.generation())) << 32) | u64::from(h.index()))
+            .unwrap_or(0)
+    });
+    frame.rax = encoded;
+    write_back(block_addr, encoded, &produced_raw);
+
+    if id == sol_abi::syscall::process_exit::ID {
+        // The guest ended its life. Everything from the verdict through
+        // the next entry runs on the trampoline; the guest kernel stack
+        // this router sat on is abandoned and re-armed fresh by the next
+        // script's setup.
+        //
+        // SAFETY: trampoline top armed at launch.
+        unsafe {
+            run_on_trampoline(finish_script);
+        }
+    }
+    // Otherwise: return normally — the stub sysretqs back to the guest.
+}
+
+/// Writes the return and produced handles back into the guest's block.
+#[cfg(target_os = "none")]
+fn write_back(block_addr: u64, ret: u64, produced: &[u64; 4]) {
+    // SAFETY: `block_addr` names validated bounds of the program frame the
+    // driver owns; the fields sit inside the block the payload points at.
+    unsafe {
+        core::ptr::write_unaligned((block_addr + BLOCK_IN_BYTES as u64) as *mut u64, ret);
+        for (k, &raw) in produced.iter().enumerate() {
+            core::ptr::write_unaligned(
+                (block_addr + (BLOCK_PRODUCED_OFFSET + k * 8) as u64) as *mut u64,
+                raw,
+            );
+        }
+    }
+}
+
+/// Verifies the finished script's trace, prints its verdict, tears the
+/// task down, and advances — ON THE TRAMPOLINE (see the router).
+#[cfg(target_os = "none")]
+extern "sysv64" fn finish_script() -> ! {
+    let idx = {
+        let driver = unsafe { driver_ref() };
+        driver.next
+    };
+    let (name, count, expects) = {
+        let driver = unsafe { driver_ref() };
+        let script = &driver.scripts[idx];
+        (script.name, script.count, script.expects)
+    };
+    // Back to the kernel's own translation before anything the guest
+    // owned is freed: tearing down the ACTIVE address space would be a
+    // use-after-free on every following instruction fetch.
+    let kernel_cr3 = unsafe { driver_ref() }.kernel_cr3;
+    if AddressSpace::current_cr3() != kernel_cr3 {
+        // Back to the kernel's own translation FIRST — activating the
+        // guest's space here (as a first draft did) would leave the CPU
+        // translating through tables the teardown is about to free, and
+        // the next setup would fault reading through the half-zeroed
+        // root. No references into the guest's user pages are held
+        // across this point.
+        //
+        // SAFETY: `kernel_cr3` is the running kernel's original root,
+        // captured before the first guest ever activated.
+        unsafe {
+            AddressSpace::activate_cr3(kernel_cr3);
+        }
+        let space = unsafe { driver_ref() }.space.take();
+        if let Some(space) = space {
+            let pool = unsafe { pool_ref() };
+            if let Err(_err) = space.teardown(pool) {
+                com1_print("guest FAIL: address-space teardown leaked");
+                let driver = unsafe { driver_ref() };
+                driver.failed = true;
+            }
+        }
+    }
+    let hhdm = unsafe { *HHDM_OFFSET.as_ptr() };
+    let prog_frame = unsafe { driver_ref().prog_frame };
+    let page = hhdm + prog_frame;
+
+    // Read the recorded trace.
+    let mut results = [0u64; MAX_STEPS];
+    for (i, result) in results.iter_mut().enumerate() {
+        // SAFETY: the results array is within the program frame.
+        *result = unsafe {
+            core::ptr::read_unaligned((page + (RESULTS_OFFSET + i * 8) as u64) as *const u64)
+        };
+    }
+
+    let verdict = verify_trace(&results[..MAX_STEPS], &expects[..count]);
+    match verdict {
+        Ok(()) => print_verdict(idx, name),
+        Err((step, reason)) => {
+            com1_print_num("guest FAIL: script ", idx as u64, " step verdict");
+            com1_print_num("  step ", step as u64, "");
+            com1_print(reason);
+            for (i, &got) in results.iter().enumerate() {
+                if got != 0 {
+                    com1_print_num("  results[", i as u64, "] =");
+                    com1_print_hex("    ", got, "");
+                    let wire = got as i64 as i32;
+                    if wire < 0 {
+                        let packed = (-wire) as u32;
+                        com1_print_num("    domain ", u64::from(packed >> 16), "");
+                        com1_print_num("    code ", u64::from(packed & 0xffff), "");
+                    }
+                }
+            }
+            let driver = unsafe { driver_ref() };
+            driver.failed = true;
+        }
+    }
+
+    // Tear down: the core's child is tombstoned by its own process_exit;
+    // the parent-side handles are closed so the initial table stays
+    // bounded across scripts. (The address space was already deactivated
+    // and freed above, before the trace was read.)
+    let (proc_handle, vmar_handle, thread_handle) = {
+        let driver = unsafe { driver_ref() };
+        (
+            driver.child_proc_handle.take(),
+            driver.child_vmar_handle.take(),
+            driver.child_thread_handle.take(),
+        )
+    };
+    // The unowned script's fixture dies with its purpose: kill it and
+    // drop the parent's handles, so its EVENT object leaves the 16-slot
+    // pool and its table slots return to the parent.
+    let (fixture_handles, fixture) = {
+        let driver = unsafe { driver_ref() };
+        (driver.fixture_handles.take(), driver.fixture.take())
+    };
+    let parent = unsafe { driver_ref().parent };
+    let kernel = unsafe { kernel_ref() };
+    if let Some(fixture) = fixture {
+        let _ = kernel.kill_process(fixture);
+    }
+    let (f0, f1, f2) = match fixture_handles {
+        Some([a, b, c]) => (Some(a), Some(b), Some(c)),
+        _ => (None, None, None),
+    };
+    let named = [
+        ("proc", proc_handle),
+        ("vmar", vmar_handle),
+        ("thread", thread_handle),
+        ("fproc", f0),
+        ("fvmar", f1),
+        ("fthread", f2),
+    ];
+    for (name, handle) in named {
+        let Some(handle) = handle else {
+            continue;
+        };
+        // A close that fails here means the parent table drifted — a
+        // verdict-relevant bug, not noise. drop_handle is pub(crate),
+        // so the close goes through the surface like everything else.
+        let mut args = sol_core::dispatch::SysArgs::new().with_handle(0, handle);
+        if kernel
+            .dispatch(parent, sol_abi::syscall::handle_close::ID, &mut args)
+            .is_err()
+        {
+            com1_print("guest FAIL: the parent's child handle would not close");
+            com1_print(name);
+            let driver = unsafe { driver_ref() };
+            driver.failed = true;
+        }
+    }
+
+    let driver = unsafe { driver_ref() };
+    driver.next += 1;
+    // SAFETY: the chain continues into the next guest.
+    unsafe { run_next() }
+}
+
+/// Prints the verdict line on one serial line, no allocator:
+/// `escape <idx> <name>: refused ok` (the boot harness asserts these).
+#[cfg(target_os = "none")]
+fn print_verdict(idx: usize, name: &str) {
+    let mut digits = [0u8; 20];
+    let number = decimal(idx as u64, &mut digits);
+    let mut out = [0u8; 160];
+    let mut at = 0usize;
+    let push = |part: &[u8], out: &mut [u8; 160], at: &mut usize| {
+        out[*at..*at + part.len()].copy_from_slice(part);
+        *at += part.len();
+    };
+    for part in [
+        b"escape ".as_slice(),
+        number,
+        b" ".as_slice(),
+        name.as_bytes(),
+        b": refused ok".as_slice(),
+    ] {
+        push(part, &mut out, &mut at);
+    }
+    let line = core::str::from_utf8(&out[..at]).unwrap_or("guest: log line lost");
+    com1_print(line);
+}
+
+/// Marks the current script failed, tears nothing down (the boot is over
+/// anyway), and exits red. For router-level failures before a verdict.
+#[cfg(target_os = "none")]
+fn fail_and_advance() -> ! {
+    let driver = unsafe { driver_ref() };
+    driver.failed = true;
+    com1_print("M1 boots FAIL");
+    crate::guest_exit(sol_arch::QEMU_DEBUG_EXIT_FAILURE);
+}
+
+// ---------------------------------------------------------------------------
+// The payload assembly.
+// ---------------------------------------------------------------------------
+
+// The generic payload: a straight-line interpreter over the program page.
+//
+// Entry contract: RDI = program-page virtual address. Callee-saved
+// registers (RBX, RBP, R12–R15) survive every syscall — the kernel stub
+// preserves them — so the loop state lives in registers only.
+#[cfg(target_os = "none")]
+core::arch::global_asm!(
+    ".section .guest.payload,\"ax\"",
+    ".globl sol_guest_payload",
+    "sol_guest_payload:",
+    "mov rbp, rdi",                             // program page base
+    "mov rbx, [rbp + 8]",                       // step count
+    "xor r12, r12",                             // i
+    "1:",
+    "cmp r12, rbx",
+    "jae 4f",
+    // r13 = step base = rbp + 16 + i * 208
+    "mov rax, r12",
+    "imul rax, rax, {block_size}",
+    "lea r13, [rbp + {steps_off}]",
+    "add r13, rax",
+    // Resolve produced-slot markers in handles[0..4].
+    "xor r14, r14",
+    "2:",
+    "mov rax, [r13 + 8 + r14*8]",
+    "test rax, rax",
+    "jns 3f",
+    "and rax, 3",
+    "mov rax, [rbp + {prod_off} + rax*8]",
+    "mov [r13 + 8 + r14*8], rax",
+    "3:",
+    "inc r14",
+    "cmp r14, 4",
+    "jb 2b",
+    // The syscall itself: RDI = block, RAX = id.
+    "mov rdi, r13",
+    "mov rax, [rdi]",
+    "syscall",
+    // Record the raw return, then stash the produced handles. A slot the
+    // kernel left zero keeps the previous value: handles produced two
+    // steps ago stay referenceable (a handle raw value is never zero —
+    // the generation high word guarantees it).
+    "mov [rbp + {results_off} + r12*8], rax",
+    "mov rax, [r13 + {produced_off}]",
+    "test rax, rax",
+    "jz 5f",
+    "mov [rbp + {prod_off}], rax",
+    "5:",
+    "mov rax, [r13 + {produced_off} + 8]",
+    "test rax, rax",
+    "jz 6f",
+    "mov [rbp + {prod_off} + 8], rax",
+    "6:",
+    "mov rax, [r13 + {produced_off} + 16]",
+    "test rax, rax",
+    "jz 7f",
+    "mov [rbp + {prod_off} + 16], rax",
+    "7:",
+    "mov rax, [r13 + {produced_off} + 24]",
+    "test rax, rax",
+    "jz 8f",
+    "mov [rbp + {prod_off} + 24], rax",
+    "8:",
+    "inc r12",
+    "jmp 1b",
+    "4:",
+    // The script ran past its steps: exit through the built-in block so a
+    // runaway script still terminates instead of executing garbage.
+    "lea rdi, [rbp + {exit_off}]",
+    "mov rax, {exit_id}",
+    "mov [rdi], rax",
+    "syscall",
+    ".globl sol_guest_payload_end",
+    "sol_guest_payload_end:",
+    block_size = const BLOCK_SIZE,
+    steps_off = const HEADER_QWORDS * 8,
+    results_off = const RESULTS_OFFSET,
+    prod_off = const PRODUCED_SCRATCH_OFFSET,
+    produced_off = const BLOCK_PRODUCED_OFFSET,
+    exit_off = const EXIT_BLOCK_OFFSET,
+    exit_id = const sol_abi::syscall::process_exit::ID as u64,
+);
+
+// ---------------------------------------------------------------------------
+// Host tests of the pure shapes.
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    extern crate std;
+
+    #[test]
+    fn program_page_layout_fits_and_offsets_line_up() {
+        assert_eq!(RESULTS_OFFSET, 16 + MAX_STEPS * BLOCK_SIZE);
+        assert_eq!(PRODUCED_SCRATCH_OFFSET, RESULTS_OFFSET + 128);
+        assert_eq!(EXIT_BLOCK_OFFSET, PRODUCED_SCRATCH_OFFSET + 32);
+        assert!(EXIT_BLOCK_OFFSET + BLOCK_SIZE <= 4096);
+        // Steps sit at 8-aligned addresses: base 16 plus i * 208.
+        for i in 0..MAX_STEPS {
+            assert_eq!((HEADER_QWORDS * 8 + i * BLOCK_SIZE) % 8, 0);
+        }
+    }
+
+    #[test]
+    fn block_size_covers_all_fields_with_no_padding_surprises() {
+        assert_eq!(
+            core::mem::size_of::<SyscallBlock>(),
+            BLOCK_SIZE,
+            "8*1 + 8*4 + 8*4 + 8 + 8 + 64 + 8 + 8*4 + 8 + 8 = 208"
+        );
+        assert_eq!(BLOCK_IN_BYTES, 152);
+        assert_eq!(BLOCK_PRODUCED_OFFSET, 160);
+    }
+
+    #[test]
+    fn wire_encoding_sign_extends_and_names_internal_leaks() {
+        use sol_abi::{AUTHORITY_REVOKED, SolError};
+        let err = AUTHORITY_REVOKED;
+        let packed = err.try_pack_wire().expect("wire domain");
+        assert_eq!(encode_ret(Err(err)), packed as u64);
+        assert!(
+            encode_ret(Err(err)) & (1 << 63) != 0,
+            "negative on the wire"
+        );
+        // An INTERNAL-domain error cannot cross the wire: the encoding
+        // must name it, never silently pass it as ok.
+        let internal = SolError::new(sol_abi::INTERNAL, 1, 0);
+        assert_eq!(encode_ret(Err(internal)), RET_INTERNAL);
+        assert_eq!(encode_ret(Ok(())), 0);
+    }
+
+    #[test]
+    fn verify_trace_demands_exact_refusals_and_flags_runaways() {
+        let mut results = [0u64; MAX_STEPS];
+        let wire = sol_abi::AUTHORITY_REVOKED.try_pack_wire().expect("wire");
+        let expects = [Expect::Ok, Expect::Wire(wire), Expect::Ok];
+        assert!(
+            verify_trace(&results, &expects[..2]).is_err(),
+            "step 1 was not yet refused"
+        );
+        results[1] = wire as u64;
+        assert!(verify_trace(&results, &expects[..2]).is_ok());
+        // A result past the script is a runaway.
+        results[7] = wire as u64;
+        assert_eq!(
+            verify_trace(&results, &expects[..2]),
+            Err((7, "runaway step"))
+        );
+    }
+
+    #[test]
+    fn markers_resolve_to_the_previous_step_productions() {
+        let mut step = SyscallBlock::new(1).with_produced(0, 0);
+        let produced = [0xAB_CDEF, 0, 0, 0];
+        resolve_markers(&mut step, &produced);
+        assert_eq!(step.handles[0], 0xAB_CDEF);
+        // Plain values pass through untouched.
+        let mut plain = SyscallBlock::new(1).with_handle(0, raw_handle(3, 7));
+        resolve_markers(&mut plain, &produced);
+        assert_eq!(plain.handles[0], raw_handle(3, 7));
+    }
+
+    #[test]
+    fn raw_handles_encode_generation_high_index_low() {
+        assert_eq!(raw_handle(5, 9), (9u64 << 32) | 5);
+        assert_eq!(raw_handle(u32::MAX, 1), (1u64 << 32) | 0xFFFF_FFFF);
+    }
+
+    #[test]
+    fn script_table_has_eleven_named_scripts_with_exit_endings() {
+        let table = script_table();
+        let names: std::vec::Vec<&str> = table.iter().map(|s| s.name).collect();
+        assert_eq!(
+            names,
+            std::vec![
+                "forge",
+                "unowned",
+                "stale",
+                "beyond",
+                "rights_missing",
+                "type_confusion",
+                "transfer",
+                "quota",
+                "state",
+                "control",
+                "unmap",
+            ]
+        );
+        for script in &table {
+            assert!(
+                script.count >= 2,
+                "{} needs at least one syscall + exit",
+                script.name
+            );
+            assert!(script.count <= MAX_STEPS);
+            // Every script ends in process_exit (the payload relies on it
+            // for the built-in exit; the verdict relies on the Ok).
+            let last = script.steps[script.count - 1];
+            assert_eq!(
+                last.id,
+                sol_abi::syscall::process_exit::ID as u64,
+                "{} ends in process_exit",
+                script.name
+            );
+            assert_eq!(
+                script.expects[script.count - 1],
+                Expect::Ok,
+                "{} exits cleanly",
+                script.name
+            );
+            // The suite stays negative: every script's LAST meaningful
+            // step (before its own exit) is a refusal, and at least one
+            // step per script is a refusal. Scripts like `transfer` and
+            // `control` perform legitimate setup steps in-guest — the
+            // guest earns its own authority — so middles may be Ok; what
+            // may never happen is a script without a refusal.
+            if script.name != "control" {
+                assert!(
+                    script.expects[..script.count - 1]
+                        .iter()
+                        .any(|expect| !matches!(expect, Expect::Ok)),
+                    "{} carries a refusal",
+                    script.name
+                );
+            }
+        }
+        // Every escape's refusal steps carry a wire expectation that
+        // round-trips through the real packing.
+        for script in &table {
+            for (i, expect) in script.expects[..script.count].iter().enumerate() {
+                if let Expect::Wire(wire) = expect {
+                    assert!(
+                        *wire < 0,
+                        "{} step {i} is a negative wire code",
+                        script.name
+                    );
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The driver loop (guest-only; appended last, order is irrelevant).
+// ---------------------------------------------------------------------------
+
+/// Failure text for a [`SpaceError`].
+#[cfg(target_os = "none")]
+const fn space_err_text(err: SpaceError) -> &'static str {
+    match err {
+        SpaceError::Frames(_) => "frame pool",
+        SpaceError::MisalignedVaddr => "misaligned vaddr",
+        SpaceError::NotUserHalf => "not user half",
+        SpaceError::MisalignedFrame => "misaligned frame",
+        SpaceError::OwnedOverflow => "owned overflow",
+    }
+}
+
+/// Launches the guest wave from the boot path. Never returns.
+///
+/// # Safety
+///
+/// Ring 0 boot context, single CPU, interrupts masked, GDT/IDT/LAPIC
+/// per-CPU already armed by the M1 arch bring-up; called exactly once.
+#[cfg(target_os = "none")]
+pub unsafe fn launch() -> ! {
+    let Some(hhdm) = sol_arch::limine::LIMINE_HHDM_REQUEST.offset() else {
+        com1_print("guest FAIL: HHDM missing");
+        crate::guest_exit(sol_arch::QEMU_DEBUG_EXIT_FAILURE);
+    };
+    let Some(phys_base) = sol_arch::limine::LIMINE_EXECUTABLE_FILE_REQUEST.kernel_physical_base()
+    else {
+        com1_print("guest FAIL: kernel load base missing");
+        crate::guest_exit(sol_arch::QEMU_DEBUG_EXIT_FAILURE);
+    };
+    // Limine hands the file's load address as it maps it — for the kernel
+    // that is an HHDM alias; the physical base is the alias minus the
+    // offset.
+    let phys_base = phys_base.checked_sub(hhdm).unwrap_or(phys_base);
+    let span_start = phys_base;
+    let span_end = phys_base
+        + (core::ptr::addr_of!(__image_end) as u64 - core::ptr::addr_of!(__image_start) as u64);
+    let snapshot = match sol_arch::limine::usable_memmap(&sol_arch::limine::LIMINE_MEMMAP_REQUEST) {
+        Ok(snapshot) => snapshot,
+        Err(err) => {
+            let reason = match err {
+                sol_arch::limine::MemmapError::NoResponse => "no response",
+                sol_arch::limine::MemmapError::TooManyEntries => "too many entries",
+                sol_arch::limine::MemmapError::NullEntries => "null entries",
+            };
+            com1_print("guest FAIL: memory map missing");
+            com1_print(reason);
+            crate::guest_exit(sol_arch::QEMU_DEBUG_EXIT_FAILURE);
+        }
+    };
+    // The translation's own frames: Limine builds the kernel's page
+    // tables out of plain usable RAM and never reserves them, so the
+    // pool must be told — otherwise its first allocations land inside
+    // the hierarchy the running kernel is translated through.
+    let mut table_frames = sol_arch::address_space::TableFrameList::new();
+    // SAFETY: the current CR3 is the kernel's original root, read before
+    // anything mutates the hierarchy.
+    let kernel_cr3_now = AddressSpace::current_cr3();
+    unsafe {
+        sol_arch::address_space::collect_table_frames(hhdm, kernel_cr3_now, &mut table_frames);
+    }
+    if table_frames.truncated {
+        com1_print("guest FAIL: page-table frames exceeded the exclusion cap");
+        crate::guest_exit(sol_arch::QEMU_DEBUG_EXIT_FAILURE);
+    }
+    let mut excluded = [0u64; sol_arch::address_space::MAX_TABLE_FRAMES + 2];
+    // The kernel image's own span, as frame bases: span_start..span_end.
+    let mut excluded_len = 0usize;
+    let mut span_frame = span_start / 0x1000 * 0x1000;
+    while span_frame < span_end && excluded_len < excluded.len() {
+        excluded[excluded_len] = span_frame;
+        excluded_len += 1;
+        span_frame += 0x1000;
+    }
+    for &frame in &table_frames.frames[..table_frames.len] {
+        if excluded_len < excluded.len() {
+            excluded[excluded_len] = frame;
+            excluded_len += 1;
+        }
+    }
+    excluded[..excluded_len].sort_unstable();
+
+    // SAFETY: exclusive boot write before any guest exists.
+    unsafe {
+        *HHDM_OFFSET.as_mut_ptr() = hhdm;
+        *FRAME_POOL.as_mut_ptr() = Some(FramePool::from_snapshot_excluding(&snapshot, &excluded));
+    }
+
+    let top = (core::ptr::addr_of!(TRAMPOLINE_STACK) as usize + 1024 * 1024) as u64;
+    // Arm the task-boundary switch target (run_on_trampoline reads it):
+    // without this the first process_exit would switch to RSP = 0.
+    //
+    // SAFETY: exclusive boot write before any guest exists.
+    unsafe {
+        *TRAMPOLINE_TOP.as_mut_ptr() = top;
+    }
+
+    let entry: extern "sysv64" fn() -> ! = guest_main;
+    // SAFETY: switch to the trampoline stack and call the driver; the
+    // boot stack's frame is abandoned because `guest_main` never returns
+    // (the wave ends at the QEMU exit port). Interrupts stay masked, no
+    // other CPU exists, and nothing above the switch touches the old
+    // stack again.
+    unsafe {
+        core::arch::asm!(
+            "mov rsp, {stack}",
+            "call {entry}",
+            stack = in(reg) top,
+            entry = in(reg) entry,
+            options(noreturn)
+        );
+    }
+}
+
+/// The driver: boots the kernel, runs every script, prints the verdicts.
+#[cfg(target_os = "none")]
+extern "sysv64" fn guest_main() -> ! {
+    // Trampoline-stack context; exclusive boot access. Kernel::boot is a
+    // safe function: the safety lives in the statics it writes through.
+    let (kernel, initial) = sol_core::kernel::Kernel::boot(sol_core::process::ProcessLimits {
+        max_handles: sol_core::process::PROCESS_HANDLES as u32,
+        max_objects: 128,
+    })
+    .expect("a bootable kernel");
+    // SAFETY: exclusive write; read through the static afterwards only.
+    unsafe {
+        *GUEST_KERNEL.as_mut_ptr() = Some(kernel);
+        *DRIVER.as_mut_ptr() = Some(Driver {
+            scripts: script_table(),
+            next: 0,
+            failed: false,
+            parent: initial,
+            child_proc_handle: None,
+            child_vmar_handle: None,
+            child_thread_handle: None,
+            child: None,
+            fixture_handles: None,
+            fixture: None,
+            kernel_cr3: AddressSpace::current_cr3(),
+            prog_frame: 0,
+            space: None,
+        });
+    }
+    com1_print("guest: eleven negative boots begin");
+    // SAFETY: driver armed; `run_next` enters the first guest and the
+    // wave never comes back here.
+    unsafe { run_next() }
+}
+
+/// Advances to script `driver.next` (or the final verdict), prepares it,
+/// and enters it. Never returns.
+///
+/// # Safety
+///
+/// Driver armed, GS bases set, syscall interface enabled, no guest
+/// running. The per-script hops re-read the driver from its static; the
+/// chain ends at the QEMU exit port.
+#[cfg(target_os = "none")]
+unsafe fn run_next() -> ! {
+    let idx = {
+        let driver = unsafe { driver_ref() };
+        if driver.next >= driver.scripts.len() {
+            if driver.failed {
+                com1_print("M1 boots FAIL");
+                crate::guest_exit(sol_arch::QEMU_DEBUG_EXIT_FAILURE);
+            }
+            com1_print("M1 boots ok");
+            crate::guest_exit(sol_arch::QEMU_DEBUG_EXIT_SUCCESS);
+        }
+        driver.next
+    };
+
+    // Kernel-side setup. Every failure here fails the boot: an escape
+    // that cannot even be staged is not a green verdict.
+    match setup_script(idx) {
+        Ok(_name) => {}
+        Err(reason) => {
+            com1_print_num("guest FAIL: setup of script ", idx as u64, " failed");
+            com1_print(reason);
+            let driver = unsafe { driver_ref() };
+            driver.failed = true;
+            driver.next += 1;
+            unsafe { run_next() };
+        }
+    }
+
+    let pool = unsafe { pool_ref() };
+    let hhdm = unsafe { *HHDM_OFFSET.as_ptr() };
+    let cr3 = unsafe { driver_ref() }.kernel_cr3;
+
+    // Address space: code page (the payload, copied out of kernel text),
+    // program page (header, steps, zeroed results), stack page.
+    let mut space = match AddressSpace::new(hhdm, cr3, pool) {
+        Ok(space) => space,
+        Err(err) => {
+            com1_print_num("guest FAIL: space for script ", idx as u64, ":");
+            com1_print(space_err_text(err));
+            let driver = unsafe { driver_ref() };
+            driver.failed = true;
+            driver.next += 1;
+            unsafe { run_next() };
+        }
+    };
+    let mut frames = [0u64; 3];
+    for frame in frames.iter_mut() {
+        match pool.alloc() {
+            Ok(f) => *frame = f,
+            Err(err) => {
+                com1_print_num("guest FAIL: frame for script ", idx as u64, ":");
+                com1_print(match err {
+                    sol_arch::frames::FramePoolError::Exhausted => "pool exhausted",
+                    sol_arch::frames::FramePoolError::FreeListFull => "free list full",
+                    sol_arch::frames::FramePoolError::Misaligned => "misaligned",
+                });
+                let driver = unsafe { driver_ref() };
+                driver.failed = true;
+                driver.next += 1;
+                unsafe { run_next() };
+            }
+        }
+    }
+    let [code_frame, prog_frame, stack_frame] = frames;
+
+    // Copy the payload bytes into the code frame.
+    //
+    // SAFETY: the payload bytes live in kernel text (read-only under the
+    // current CR3) and the code frame is a fresh pool frame accessed
+    // through HHDM; both slices are exclusive.
+    unsafe {
+        let start = core::ptr::addr_of!(sol_guest_payload) as usize;
+        let end = core::ptr::addr_of!(sol_guest_payload_end) as usize;
+        let bytes = core::slice::from_raw_parts(start as *const u8, end - start);
+        let dst = space.frame_slice_mut(code_frame);
+        assert!(bytes.len() <= dst.len(), "guest payload overflows its page");
+        dst[..bytes.len()].copy_from_slice(bytes);
+    }
+
+    // Build the program page: header, steps, zeroed results.
+    //
+    // SAFETY: the program frame is a fresh pool frame through HHDM.
+    unsafe {
+        let page = space.frame_slice_mut(prog_frame);
+        page.fill(0);
+        page[0..8].copy_from_slice(&PROGRAM_MAGIC.to_ne_bytes());
+        let count = driver_ref().scripts[idx].count;
+        page[8..16].copy_from_slice(&(count as u64).to_ne_bytes());
+        let steps = driver_ref().scripts[idx].steps;
+        for (i, block) in steps.iter().enumerate().take(count) {
+            let base = HEADER_QWORDS * 8 + i * BLOCK_SIZE;
+            let bytes =
+                core::slice::from_raw_parts(core::ptr::addr_of!(*block) as *const u8, BLOCK_SIZE);
+            page[base..base + BLOCK_SIZE].copy_from_slice(bytes);
+        }
+    }
+
+    // Map: code RX, program + stack RW/NX.
+    let maps = [
+        (0x0040_0000u64, code_frame, MapPerms::UserExec),
+        (0x0050_0000, prog_frame, MapPerms::UserRw),
+        (0x007f_f000, stack_frame, MapPerms::UserRw),
+    ];
+    for (vaddr, frame, perms) in maps {
+        if let Err(err) = space.map_user(pool, vaddr, frame, perms) {
+            com1_print_num("guest FAIL: map for script ", idx as u64, ":");
+            com1_print(space_err_text(err));
+            let driver = unsafe { driver_ref() };
+            driver.failed = true;
+            driver.next += 1;
+            unsafe { run_next() };
+        }
+    }
+
+    {
+        let driver = unsafe { driver_ref() };
+        driver.space = Some(space);
+        driver.prog_frame = prog_frame;
+    }
+
+    // Kernel stack: this script's pool slot; the stub switches to its top
+    // on every syscall and ring-3 faults land on it via RSP0.
+    let kstack_top = (core::ptr::addr_of!(KERNEL_STACKS) as usize
+        + (idx % MAX_TASKS) * KERNEL_STACK_SIZE
+        + KERNEL_STACK_SIZE) as u64;
+    // SAFETY: exclusive boot write; the guest is not running yet.
+    unsafe {
+        (*PER_CPU.as_mut_ptr()).kernel_stack_top = kstack_top;
+        set_tss_rsp0(kstack_top);
+    }
+
+    // Enter: activate the space, then build the entry frame. RDI carries
+    // the program-page address (the payload's entry contract).
+    //
+    // SAFETY: mappings built, GS bases and TSS RSP0 armed, the syscall
+    // interface enabled at boot; `enter_user` never returns and the only
+    // way back is the stub.
+    unsafe {
+        let space_ref = driver_ref().space.as_ref().expect("space just set");
+        space_ref.activate();
+        let frame = TrapFrame {
+            rax: 0,
+            rdi: 0x0050_0000,
+            rsi: 0,
+            rdx: 0,
+            r10: 0,
+            r8: 0,
+            r9: 0,
+            rbx: 0,
+            rbp: 0,
+            r12: 0,
+            r13: 0,
+            r14: 0,
+            r15: 0,
+            user_rip: 0x0040_0000,
+            user_cs: u64::from(USER_CS),
+            user_rflags: USER_RFLAGS,
+            user_rsp: 0x0080_0000 - 8, // leave the last qword alone
+            user_ss: u64::from(USER_SS),
+        };
+        enter_user(&frame);
+    }
+}

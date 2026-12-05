@@ -79,20 +79,21 @@ pub const USER_IF: u64 = 1 << 9;
 #[derive(Debug, Clone, Copy)]
 #[repr(C)]
 pub struct TrapFrame {
-    // -- explicit stub pushes, lowest address first (RAX is pushed last) --
+    // -- memory order, which is the stub's push order REVERSED: the stub
+    //    pushes rdi..r15 then rax last, so RAX sits lowest. --
     pub rax: u64,
-    pub rdi: u64,
-    pub rsi: u64,
-    pub rdx: u64,
-    pub r10: u64,
-    pub r8: u64,
-    pub r9: u64,
-    pub rbx: u64,
-    pub rbp: u64,
-    pub r12: u64,
-    pub r13: u64,
-    pub r14: u64,
     pub r15: u64,
+    pub r14: u64,
+    pub r13: u64,
+    pub r12: u64,
+    pub rbp: u64,
+    pub rbx: u64,
+    pub r9: u64,
+    pub r8: u64,
+    pub r10: u64,
+    pub rdx: u64,
+    pub rsi: u64,
+    pub rdi: u64,
     // -- the CPU-shaped tail (also pushed by the stub) --
     /// RIP at entry (RAX held the syscall id on the way in).
     pub user_rip: u64,
@@ -141,16 +142,25 @@ impl KernelPerCpu {
 
 const _: () = assert!(PERCPU_KSTK_OFFSET == 0 && PERCPU_USRRSP_OFFSET == 8);
 
-/// The `syscall` entry stub.
+/// The boot CPU's per-CPU area (the guest wave's stub reads its first two
+/// fields GS-relative on every syscall).
 ///
-/// Written once, read carefully: swapgs, stash user RSP, switch to the
-/// per-CPU kernel stack, build the trap frame (five-word tail first, then
-/// the thirteen GPR pushes), call the router with the frame pointer, and
-/// mirror everything back. The router returns normally for every syscall
-/// it answers; a task that ended (`process_exit`) never returns — the
-/// router's end-of-task path enters the next guest itself via
-/// [`enter_user`], so the stub's return path only ever serves a task that
-/// is still alive.
+/// `SyncCell` keeps the static immutable in Rust while the boot path
+/// fills the stack top; single-CPU with interrupts masked is the
+/// exclusion discipline, exactly like the GDT/TSS statics.
+pub static PER_CPU: crate::limine::SyncCell<KernelPerCpu> =
+    crate::limine::SyncCell::new(KernelPerCpu::empty());
+
+// The `syscall` entry stub.
+//
+// Written once, read carefully: swapgs, stash user RSP, switch to the
+// per-CPU kernel stack, build the trap frame (five-word tail first, then
+// the thirteen GPR pushes), call the router with the frame pointer, and
+// mirror everything back. The router returns normally for every syscall
+// it answers; a task that ended (`process_exit`) never returns — the
+// router's end-of-task path enters the next guest itself via
+// `enter_user`, so the stub's return path only ever serves a task that
+// is still alive.
 #[cfg(target_os = "none")]
 core::arch::global_asm!(
     ".globl sol_syscall_entry",
@@ -228,15 +238,18 @@ core::arch::global_asm!(
     user_if = const USER_IF,
 );
 
-/// The router the stub calls — linked from the kernel binary.
-///
-/// Declared here so the stub's `call` resolves within this crate's symbol
-/// contract; the binary provides the body (an `#[unsafe(no_mangle)]`
-/// function). The router answers the syscall by writing the frame's `rax`
-/// slot and returns normally; ending a task (`process_exit`) never
-/// returns — the router enters the next guest itself via [`enter_user`].
+// The router the stub calls — linked from the kernel binary.
+//
+// Declared here so the stub's `call` resolves within this crate's symbol
+// contract; the binary provides the body (an `#[unsafe(no_mangle)]`
+// function). The router answers the syscall by writing the frame's `rax`
+// slot and returns normally; ending a task (`process_exit`) never
+// returns — the router enters the next guest itself via `enter_user`.
 #[cfg(target_os = "none")]
-extern "sysv64" {
+// The stub's `call` lives in the global assembly above, which rustc does
+// not see — the declaration is deliberately "unused" to the compiler.
+#[allow(dead_code)]
+unsafe extern "sysv64" {
     fn sol_syscall_router(frame: &mut TrapFrame);
 }
 
@@ -261,57 +274,75 @@ pub unsafe fn enter_user(frame: &TrapFrame) -> ! {
     // `options(noreturn)` tells LLVM control does not come back.
     unsafe {
         core::arch::asm!(
+            // RBX, RBP and RSP cannot be operand-bound (LLVM reserves
+            // them), so they are loaded with explicit movs off the RDI
+            // base, which arrives holding the frame address.
+            "mov rbx, [rdi + 48]",
+            "mov rbp, [rdi + 40]",
+            "mov rsp, [rdi + 128]",
+            "mov rdi, [rdi + 96]",
             "swapgs",
             "sysretq",
             in("rax") frame.rax,
-            in("rbx") frame.rbx,
             in("rcx") frame.user_rip,
             in("rdx") frame.rdx,
             in("rsi") frame.rsi,
-            in("rdi") frame.rdi,
+            // RDI doubles as the frame base; its guest value is loaded by
+            // the mov above (reads before writing, single instruction).
+            in("rdi") frame,
             in("r8") frame.r8,
             in("r9") frame.r9,
             in("r10") frame.r10,
+            // SFMASK cleared IF on the way in and ring 3 can never clear
+            // it itself; the restored guest always runs interruptible.
             in("r11") frame.user_rflags | USER_IF,
             in("r12") frame.r12,
             in("r13") frame.r13,
             in("r14") frame.r14,
             in("r15") frame.r15,
-            // RBP carries the guest's frame pointer through the boundary;
-            // the interpreter payload uses it as its program base.
-            in("rbp") frame.rbp,
-            in("rsp") frame.user_rsp,
             options(noreturn)
         );
     }
 }
 
 /// Enable the syscall interface: EFER.SCE + NXE, STAR, LSTAR, SFMASK, and
-/// CR4 SMEP/SMAP.
+/// CR4 SMEP/SMAP — the mitigation bits only where CPUID admits them, since
+/// a CR4 write naming an unsupported control is #GP (the qemu64 TCG model
+/// carries neither).
 ///
 /// # Safety
 ///
 /// Ring 0 boot context; must run exactly once per CPU before the first
 /// guest enters, and after the GDT (user segments) exists.
+///
+/// # Safety
+///
+/// `smep`/`smap` must come from `CpuFeatures` of the running CPU.
 #[cfg(target_os = "none")]
-pub unsafe fn enable_syscall_interface() {
+pub unsafe fn enable_syscall_interface(smep: bool, smap: bool) {
     // SAFETY: MSR writes are ring-0-only; each is a documented boot-time
     // configuration write with no memory operands.
     unsafe {
         let efer = rdmsr(IA32_EFER) | EFER_SCE | EFER_NXE;
         wrmsr(IA32_EFER, efer);
         wrmsr(IA32_STAR, STAR_VALUE);
-        let entry: extern "C" fn() = sol_syscall_entry;
+        let entry: unsafe extern "C" fn() = sol_syscall_entry;
         wrmsr(IA32_LSTAR, entry as usize as u64);
         wrmsr(IA32_FMASK, SFMASK_VALUE);
-        let cr4 = read_cr4() | CR4_SMEP | CR4_SMAP;
+        let mut cr4 = read_cr4();
+        if smep {
+            cr4 |= CR4_SMEP;
+        }
+        if smap {
+            cr4 |= CR4_SMAP;
+        }
         write_cr4(cr4);
     }
 }
 
-/// The entry stub symbol (linked from this module's global assembly).
+// The entry stub symbol (linked from this module's global assembly).
 #[cfg(target_os = "none")]
-extern "C" {
+unsafe extern "C" {
     fn sol_syscall_entry();
 }
 
@@ -449,19 +480,21 @@ mod tests {
     fn trap_frame_matches_the_stub_push_order() {
         // Thirteen GPR pushes + five tail words.
         assert_eq!(size_of::<TrapFrame>(), 18 * 8);
+        // The memory order is the stub's push order reversed: rdi..r15
+        // pushed, then rax last (lowest).
         assert_eq!(offset_of!(TrapFrame, rax), 0);
-        assert_eq!(offset_of!(TrapFrame, rdi), 8);
-        assert_eq!(offset_of!(TrapFrame, rsi), 16);
-        assert_eq!(offset_of!(TrapFrame, rdx), 24);
-        assert_eq!(offset_of!(TrapFrame, r10), 32);
-        assert_eq!(offset_of!(TrapFrame, r8), 40);
-        assert_eq!(offset_of!(TrapFrame, r9), 48);
-        assert_eq!(offset_of!(TrapFrame, rbx), 56);
-        assert_eq!(offset_of!(TrapFrame, rbp), 64);
-        assert_eq!(offset_of!(TrapFrame, r12), 72);
-        assert_eq!(offset_of!(TrapFrame, r13), 80);
-        assert_eq!(offset_of!(TrapFrame, r14), 88);
-        assert_eq!(offset_of!(TrapFrame, r15), 96);
+        assert_eq!(offset_of!(TrapFrame, r15), 8);
+        assert_eq!(offset_of!(TrapFrame, r14), 16);
+        assert_eq!(offset_of!(TrapFrame, r13), 24);
+        assert_eq!(offset_of!(TrapFrame, r12), 32);
+        assert_eq!(offset_of!(TrapFrame, rbp), 40);
+        assert_eq!(offset_of!(TrapFrame, rbx), 48);
+        assert_eq!(offset_of!(TrapFrame, r9), 56);
+        assert_eq!(offset_of!(TrapFrame, r8), 64);
+        assert_eq!(offset_of!(TrapFrame, r10), 72);
+        assert_eq!(offset_of!(TrapFrame, rdx), 80);
+        assert_eq!(offset_of!(TrapFrame, rsi), 88);
+        assert_eq!(offset_of!(TrapFrame, rdi), 96);
         assert_eq!(offset_of!(TrapFrame, user_rip), 104);
         assert_eq!(offset_of!(TrapFrame, user_cs), 112);
         assert_eq!(offset_of!(TrapFrame, user_rflags), 120);

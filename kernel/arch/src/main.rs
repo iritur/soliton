@@ -10,6 +10,21 @@
 #[cfg(not(target_os = "none"))]
 fn main() {}
 
+/// The QEMU exit path for the guest wave (the guest module runs outside
+/// `kernel_entry`, which owns the port).
+///
+/// # Safety
+///
+/// Ring 0; re-initializes COM1-free exit I/O exactly like the boot path.
+#[cfg(target_os = "none")]
+pub(crate) fn guest_exit(code: u8) -> ! {
+    kernel_entry::exit_or_halt(code)
+}
+
+// Un-gated: the wire shapes and the script table host-test on the Linux
+// host; every guest-only item inside is cfg-gated.
+mod guest;
+
 #[cfg(target_os = "none")]
 mod kernel_entry {
     use core::fmt::Write as _;
@@ -30,9 +45,11 @@ mod kernel_entry {
     #[cfg(feature = "qemu-exit")]
     use sol_arch::serial::PortIo as _;
     use sol_arch::serial::{COM1_PORT, UART_PORT_LEN, Uart16550, X86PortRange};
+    use sol_arch::syscall_entry;
+    use sol_arch::syscall_entry::PER_CPU;
     use sol_arch::tsc;
     use sol_arch::tsc::{NativeTscSource, TscSource};
-    use sol_arch::{QEMU_DEBUG_EXIT_FAILURE, QEMU_DEBUG_EXIT_SUCCESS, write_boot_banner};
+    use sol_arch::{QEMU_DEBUG_EXIT_FAILURE, write_boot_banner};
 
     /// Higher-half kernel entry point invoked directly by Limine 12.11.1
     /// (`ENTRY(_start)` in `kernel/arch/linker-x86_64.ld`, explicit `"sysv64"` ABI,
@@ -145,18 +162,26 @@ mod kernel_entry {
                         exit_or_halt(QEMU_DEBUG_EXIT_FAILURE);
                     }
                 }
+
+                // M1.3 exit: the eleven negative boots (ADR-028) run as
+                // ring-3 processes through the real syscall entry. This
+                // never returns — the wave ends at the QEMU exit port
+                // with `M1 boots ok` or the failure reason on serial.
+                //
+                // SAFETY: boot context, single CPU, interrupts masked;
+                // called exactly once.
+                unsafe {
+                    crate::guest::launch();
+                }
             }
             Err(reason) => {
                 let _ = writeln!(serial, "Soliton M1 arch failure: {reason}");
                 exit_or_halt(QEMU_DEBUG_EXIT_FAILURE);
             }
         }
-
-        exit_or_halt(QEMU_DEBUG_EXIT_SUCCESS);
+        // Both arms diverge: `launch` ends at the QEMU exit port, and
+        // the arch failure path exits before it. There is no way here.
     }
-
-    /// BSP per-CPU area, registered and GS-installed during arch bring-up.
-    static BSP_PERCPU_AREA: u64 = 0;
 
     /// Performs the M1.2 architecture bring-up, returning the LAPIC id.
     ///
@@ -218,15 +243,27 @@ mod kernel_entry {
         // 5. Per-CPU: register the BSP area and verify the GS-base round trip.
         let mut gs = percpu::NativeGsBase;
         let mut registry = percpu::PerCpuRegistry::new();
-        // SAFETY: the static BSP area lives for the kernel's lifetime and no
-        // second CPU exists yet.
-        let area =
-            unsafe { registry.register(0, core::ptr::NonNull::from(&BSP_PERCPU_AREA), &mut gs) }
-                .map_err(|_| "BSP per-CPU registration failed")?;
+        // The syscall-entry per-CPU area (its first two fields are read
+        // GS-relative by the entry stub). It lives for the kernel's
+        // lifetime and no second CPU exists yet.
+        let area = unsafe { registry.register(0, core::ptr::NonNull::from(&PER_CPU), &mut gs) }
+            .map_err(|_| "BSP per-CPU registration failed")?;
         if gs.read_gs_base() != area.base() {
             return Err("GS-base MSR round trip mismatch");
         }
-        let _ = writeln!(serial, "arch: percpu gs ok");
+        // Arm the swapgs pair. The register contract: while the kernel
+        // runs, IA32_GS_BASE holds the kernel per-CPU base (installed by
+        // register above) and IA32_KERNEL_GS_BASE parks the *user's*
+        // base — 0 until a guest exists. `swapgs` exchanges the two, so
+        // a first entry swaps the user base out and the kernel base in;
+        // writing the kernel base into both (the natural mistake) makes
+        // every exchange a no-op and hands the guest the kernel base.
+        //
+        // SAFETY: ring 0 boot, before the syscall interface is enabled.
+        unsafe {
+            percpu::write_kernel_gs_base(0);
+        }
+        let _ = writeln!(serial, "arch: percpu gs ok (swapgs armed)");
 
         // 6. TSC: prove the counter runs (a frozen TSC would break every
         // TSC-deadline plan); derive the frequency when CPUID enumerates it.
@@ -237,6 +274,18 @@ mod kernel_entry {
             return Err("TSC not monotonic");
         }
         let _ = tsc::tsc_freq_from_features(&features);
+
+        // 7. Syscall interface: SCE + STAR/LSTAR/FMASK; SMEP/SMAP only
+        // where this CPU admits them. NXE rides the same EFER write —
+        // user mappings carry NX leaves, which are reserved-bit faults
+        // without it.
+        //
+        // SAFETY: ring 0, GDT with user segments already loaded, GS bases
+        // armed in step 5; runs exactly once, before any guest enters.
+        unsafe {
+            syscall_entry::enable_syscall_interface(features.has_smep(), features.has_smap());
+        }
+        let _ = writeln!(serial, "arch: syscall interface ok");
 
         Ok(lapic_id)
     }
