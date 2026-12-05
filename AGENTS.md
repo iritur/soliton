@@ -13,6 +13,10 @@ Read, in this order: `README.md`, `docs/README.md`, `docs/plan/17-architecture.m
 ```
 cargo metadata --no-deps                              # the workspace parses
 python3 -I tools/scripts/verify.py --tier 2           # authoritative T2 gate (lint, hooks, fmt, clippy, xtask, tests, no_skip)
+python3 -I tools/scripts/build.py                     # build kernel/images (presets, TUI or flags)
+python3 -I tools/scripts/run.py                       # boot an image in QEMU/KVM (or --smoke boot check)
+python3 -I tools/scripts/test.py                      # test what a change touches (blast radius)
+python3 -I tools/scripts/bench.py --suite footprint   # suites + regression report vs baselines
 python3 -I tools/scripts/setup.py                     # interactive env setup (--profile build|dev|m0|m1|full / --check / --kvm / --tune-sysctl)
 cargo xtask doctor                                    # host readiness audit against ADR-024 (tools/toolchain-pins.toml)
 cargo xtask lint --selftest                           # unsafe allow-list, zero-#![feature], layer graph, per-CPU, ADRs
