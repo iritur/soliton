@@ -1003,7 +1003,12 @@ process can yet be booted to *try* an escape [CODE].
    `mutate-no-doorbell-fence` is declared and not run until the `herd7`/`loom` litmus harness
    of 1.7 exists: removing a fence is not observable from a single-threaded host test.
 6. **The suite grows with the surface.** A new object kind or syscall that opens a new
-   authority path adds its case to the existing escapes in the same change.
+   authority path adds its case to the existing escapes in the same change. Every escape
+   is pinned by at least one named source mutation — except `unowned`, which is pinned
+   by construction (one handle table per process; no mutation can delete table
+   isolation without deleting the kernel) — and `mutate-no-doorbell-fence` is declared
+   but run only when the 1.7 litmus harness exists. `tools/scripts/mutate.py` is the
+   machine-checked list.
 
 **Consequences.** The M1.3 exit criterion becomes testable before any process can run; F's
 verified taxonomy transfers at no runtime cost. The price is the mutation tooling and a suite

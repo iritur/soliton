@@ -99,6 +99,12 @@ struct InFlight {
     ty: ObjType,
     rights: Rights,
     lineage: Link,
+    /// The absolute location of the slot the handle vacated when it was
+    /// taken. Descendants derived from the handle BEFORE the transfer keep
+    /// pointing at this slot; a revoke must know it died here (else they
+    /// escape — the F A20 failure), and a landing or an unread death must
+    /// re-link them.
+    vacated: Link,
 }
 
 /// The kernel.
@@ -682,6 +688,11 @@ impl Kernel {
             ty,
             rights,
             lineage: record.lineage,
+            vacated: Link {
+                owner: Some(owner),
+                slot: record.slot,
+                generation: record.slot_generation,
+            },
         });
         Ok(slot)
     }
@@ -697,6 +708,18 @@ impl Kernel {
             .ok_or(ARGUMENT_INVALID_FIELD.with_detail(slot as u32))?;
         let minted =
             self.mint_handle(owner, record.obj, record.ty, record.rights, record.lineage)?;
+        // The handle landed: its source-table children re-parent to the
+        // landed handle's new location, so a revoke of the landed handle
+        // reaches them and a revoke of the original ancestor still reaches
+        // them through it.
+        self.relink_lineage_children(
+            record.vacated,
+            Link {
+                owner: Some(owner),
+                slot: minted.index(),
+                generation: minted.generation(),
+            },
+        )?;
         self.in_flight[slot] = None;
         // The record's reference is handed over, not duplicated: the new
         // handle adds one and the record's own is released, so exactly one
@@ -709,11 +732,14 @@ impl Kernel {
     /// Release an in-flight record — the message died unread, and the
     /// handle it carried is released through the same choke point.
     pub fn discard_in_flight(&mut self, slot: usize) -> Result<(), SolError> {
-        let record = self
+        let record = *self
             .in_flight
             .get(slot)
             .and_then(|held| held.as_ref())
             .ok_or(ARGUMENT_INVALID_FIELD.with_detail(slot as u32))?;
+        // The handle died unread: its source-table children re-parent to
+        // the record's lineage, mirroring close's splice across tables.
+        self.relink_lineage_children(record.vacated, record.lineage)?;
         let obj = record.obj;
         self.in_flight[slot] = None;
         self.release(obj)?;
@@ -722,6 +748,24 @@ impl Kernel {
     }
 
     // ---- revocation across tables ----
+
+    /// Re-parent every handle whose lineage names `from` (absolute) onto
+    /// `to` (absolute), across every process's table: the cross-table
+    /// splice that a transfer's landing or unread death performs. A child
+    /// whose parent link lives in another table (`owner: None` meaning
+    /// this table) is resolved the same way the revoke waves resolve
+    /// links. Returns the number of children re-linked.
+    fn relink_lineage_children(&mut self, from: Link, to: Link) -> Result<u32, SolError> {
+        let mut count = 0u32;
+        for pool in self.processes.iter_mut() {
+            let Some(table) = pool.as_mut() else {
+                continue;
+            };
+            let table_owner = table.id();
+            count += table.table_mut().relink_children(table_owner, from, to);
+        }
+        Ok(count)
+    }
 
     /// Revoke a handle and every derivation descendant of it — across
     /// every process's table and every in-flight record (§3.2, F A20: a
@@ -782,9 +826,9 @@ impl Kernel {
             }
 
             // In-flight records: a handle travelling in a message dies with
-            // its lineage too. (Its own death orphans nothing: a record has
-            // no descendants — children are minted against the *lineage*,
-            // never against the record.)
+            // its lineage too — and takes the slot it vacated with it into
+            // the dead set, because descendants derived before the transfer
+            // still point at that slot.
             for slot_index in 0..IN_FLIGHT {
                 let Some(record) = self.in_flight[slot_index] else {
                     continue;
@@ -799,6 +843,18 @@ impl Kernel {
                     })
                 {
                     self.in_flight[slot_index] = None;
+                    // The record dies with its lineage — and so does the
+                    // slot it vacated: descendants derived from the
+                    // transferred handle BEFORE the transfer still point
+                    // there, and they die with the ancestor (F A20).
+                    if dead_count < REVOKE_DEAD {
+                        dead[dead_count] = (
+                            record.vacated.owner,
+                            record.vacated.slot,
+                            record.vacated.generation,
+                        );
+                        dead_count += 1;
+                    }
                     self.release(record.obj)?;
                     died_this_wave += 1;
                 }
@@ -882,9 +938,12 @@ impl Kernel {
                 ObjType::VMAR => {
                     self.vmars[pending.cell as usize] = None;
                 }
-                // IPC kinds join with the integration slice; nothing queues
-                // them yet.
-                _ => {}
+                // IPC kinds join with the integration slice; nothing
+                // queues them yet. A new kind MUST add its arm: reaching
+                // this wildcard means an object is about to be marked dead
+                // while its pool record leaks forever — fail loudly, never
+                // silently.
+                _ => return Err(INTERNAL_CORRUPT_STATE.with_detail(pending.index as u32)),
             }
             self.objects.finish_destroy(pending.index);
             // Refund the payer — its record may itself be a tombstone (or
@@ -1502,6 +1561,127 @@ mod tests {
             kernel.process_record(peer).expect("peer").state(),
             ProcessState::Alive
         );
+    }
+
+    #[test]
+    fn descendants_derived_before_a_transfer_die_with_the_ancestor() {
+        // The security review's HIGH, pinned: a grandchild derived from a
+        // handle BEFORE that handle was transferred out still points at the
+        // vacated slot — the revoke must take it with the ancestor (F A20),
+        // the in-flight record's death feeds the vacated slot into the
+        // dead set.
+        let (mut kernel, caller) = booted();
+        let root = Handle::from_raw(0, 1);
+        let job_obj = root_job_obj(&mut kernel, &caller);
+        let (peer, _) = spawn_process(&mut kernel, caller.process, job_obj);
+
+        let send_only = Rights::from_bits_retain(
+            Rights::DUPLICATE.bits() | Rights::TRANSFER.bits() | Rights::JOB_CREATE_JOB.bits(),
+        );
+        let child = duplicate_like_dispatch(&mut kernel, caller.process, root, send_only);
+        // The grandchild is derived in the PARENT's table BEFORE the
+        // transfer: its lineage names the slot that is about to be vacated.
+        let grandchild =
+            duplicate_like_dispatch(&mut kernel, caller.process, child, Rights::JOB_CREATE_JOB);
+
+        let in_flight = kernel
+            .transfer_out(caller.process, child)
+            .expect("transferable");
+
+        // Revoke the root: root, the transferred handle, the grandchild
+        // derived before the transfer — all of it.
+        let revoked = kernel.revoke(caller.process, root).expect("live root");
+        assert_eq!(
+            revoked, 3,
+            "root, transferred child, pre-transfer grandchild"
+        );
+
+        let err = kernel
+            .resolve_handle(caller.process, grandchild)
+            .expect_err("the pre-transfer grandchild is dead");
+        assert_eq!(err.code, AUTHORITY_REVOKED.code);
+
+        // And the record died with the lineage: nothing lands afterwards.
+        let err = kernel
+            .transfer_in(peer, in_flight)
+            .expect_err("the record died");
+        assert_eq!(err, ARGUMENT_INVALID_FIELD.with_detail(in_flight as u32));
+        let _ = job_obj;
+    }
+
+    #[test]
+    fn a_landing_re_parents_the_source_table_descendants() {
+        // transfer_in re-links the children of the vacated slot onto the
+        // landed handle: a revoke of the LANDED handle now reaches them,
+        // and a revoke of the original ancestor still does (through the
+        // landing's lineage).
+        let (mut kernel, caller) = booted();
+        let root = Handle::from_raw(0, 1);
+        let job_obj = root_job_obj(&mut kernel, &caller);
+        let (peer, _) = spawn_process(&mut kernel, caller.process, job_obj);
+
+        let send_only = Rights::from_bits_retain(
+            Rights::DUPLICATE.bits() | Rights::TRANSFER.bits() | Rights::JOB_CREATE_JOB.bits(),
+        );
+        let child = duplicate_like_dispatch(&mut kernel, caller.process, root, send_only);
+        let grandchild =
+            duplicate_like_dispatch(&mut kernel, caller.process, child, Rights::DUPLICATE);
+
+        let in_flight = kernel
+            .transfer_out(caller.process, child)
+            .expect("transferable");
+        let received = kernel.transfer_in(peer, in_flight).expect("received");
+
+        // The landing: revoking the LANDED handle takes the source-table
+        // grandchild with it.
+        let revoked = kernel.revoke(peer, received).expect("live landing");
+        assert_eq!(
+            revoked, 2,
+            "the landed handle and its re-parented grandchild"
+        );
+        let err = kernel
+            .resolve_handle(caller.process, grandchild)
+            .expect_err("the re-parented grandchild died with the landing");
+        assert_eq!(err.code, AUTHORITY_REVOKED.code);
+        let _ = job_obj;
+    }
+
+    #[test]
+    fn an_unread_death_re_parents_the_source_table_descendants_to_the_lineage() {
+        // The message died unread: the children splice onto the record's
+        // lineage (their grandparent), mirroring close's splice — a revoke
+        // of the original ancestor still reaches them.
+        let (mut kernel, caller) = booted();
+        let root = Handle::from_raw(0, 1);
+        let job_obj = root_job_obj(&mut kernel, &caller);
+        spawn_process(&mut kernel, caller.process, job_obj);
+
+        let send_only = Rights::from_bits_retain(
+            Rights::DUPLICATE.bits() | Rights::TRANSFER.bits() | Rights::JOB_CREATE_JOB.bits(),
+        );
+        let child = duplicate_like_dispatch(&mut kernel, caller.process, root, send_only);
+        let grandchild =
+            duplicate_like_dispatch(&mut kernel, caller.process, child, Rights::DUPLICATE);
+
+        let in_flight = kernel
+            .transfer_out(caller.process, child)
+            .expect("transferable");
+        kernel
+            .discard_in_flight(in_flight)
+            .expect("the message died unread");
+
+        // The grandchild survives the unread death (close does not
+        // cascade)…
+        assert!(kernel.resolve_handle(caller.process, grandchild).is_ok());
+        // …but the ancestor's revoke reaches it through the spliced
+        // lineage.
+        let revoked = kernel.revoke(caller.process, root).expect("live root");
+        assert_eq!(revoked, 2, "root and the spliced grandchild");
+        let err = kernel
+            .resolve_handle(caller.process, grandchild)
+            .expect_err("the spliced grandchild died with the root");
+        assert_eq!(err.code, AUTHORITY_REVOKED.code);
+        let _ = job_obj;
     }
 
     #[test]

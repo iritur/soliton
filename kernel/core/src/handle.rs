@@ -534,6 +534,29 @@ impl<const CAPACITY: usize> HandleTable<CAPACITY> {
         (n as u32, records)
     }
 
+    /// Re-parent every live handle whose lineage names `from` (absolute,
+    /// with `Link.owner == None` resolved against `table_owner`) onto `to`.
+    /// The cross-table splice behind a transfer's landing and unread
+    /// death; bounded like every walk here.
+    pub(crate) fn relink_children(&mut self, table_owner: KoId, from: Link, to: Link) -> u32 {
+        let mut count = 0u32;
+        let mut i = 0;
+        while i < CAPACITY {
+            let slot = self.slots[i];
+            if slot.occupied
+                && slot.parent.is_linked()
+                && slot.parent.owner.or(Some(table_owner)) == from.owner
+                && slot.parent.slot == from.slot
+                && slot.parent.generation == from.generation
+            {
+                self.slots[i].parent = to;
+                count += 1;
+            }
+            i += 1;
+        }
+        count
+    }
+
     /// One wave of a kernel-wide revoke: free every live handle whose
     /// lineage names a dead slot, returning the records via `freed`.
     ///
@@ -577,6 +600,12 @@ impl<const CAPACITY: usize> HandleTable<CAPACITY> {
     }
 
     /// Revoke a handle and every derivation descendant of it (§3.2, F A20).
+    ///
+    /// Standalone-table logic: the unit tests exercise lineage semantics
+    /// here, but the NORMATIVE kernel revoke is
+    /// [`crate::kernel::Kernel::revoke`], which walks every table and every
+    /// in-flight record with absolute dead-set matching (this occupancy
+    /// matching would wrongly reach across a close's splice boundaries).
     ///
     /// Iterative by construction: the root is taken (no splice — the lineage
     /// must stay reachable), then full-table waves free any live handle whose

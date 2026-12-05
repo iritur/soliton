@@ -62,7 +62,7 @@ MUTATIONS: Final[tuple[dict[str, str], ...]] = (
     _mutation(
         "mutate-rights-check",
         "kernel/core/src/dispatch.rs",
-        "if !rights.contains(needed) {",
+        "if !requirement.satisfied_by(ty, rights) {",
         "if false {",
         "rights, type: the declaration's requirements are demanded at dispatch",
     ),
@@ -80,6 +80,37 @@ MUTATIONS: Final[tuple[dict[str, str], ...]] = (
         "            if died_this_wave == 0 {\n                break;\n            }\n            if revoked > 1 {\n                break;\n            }",
         "unmap: the revoke waves run until no descendant is left",
     ),
+    _mutation(
+        "mutate-transferred-lineage",
+        "kernel/core/src/kernel.rs",
+        "                    if dead_count < REVOKE_DEAD {\n                        dead[dead_count] = (record.vacated.owner, record.vacated.slot, record.vacated.generation);\n                        dead_count += 1;\n                    }",
+        "                    let _ = (record.vacated.owner, record.vacated.slot, record.vacated.generation);",
+        "unmap: descendants derived BEFORE a transfer die with the ancestor",
+    ),
+    _mutation(
+        "mutate-handle-quota",
+        "kernel/core/src/kernel.rs",
+        "            if process.table().live_handles() >= bound {",
+        "            if false {",
+        "flood, quota: the handle bound is enforced at the one mint choke point",
+    ),
+    _mutation(
+        "mutate-state-guard",
+        "kernel/core/src/kernel.rs",
+        "        if target.state() != ProcessState::Alive {",
+        "        if false {",
+        "state: an exited process takes no new threads",
+    ),
+    # Declared and NOT run (ADR-028 decision 5): the NEED_WAKEUP fence is
+    # unobservable from single-threaded host tests; it goes red only when
+    # the roadmap 1.7 litmus harness (herd7/loom) exists.
+    # _mutation(
+    #     "mutate-no-doorbell-fence",
+    #     "kernel/abi/src/wire.rs",
+    #     "        fence(Ordering::SeqCst);  (arm_need_wakeup)",
+    #     "",
+    #     "state/ring: the lost-wake-up guard's fence",
+    # ),
 )
 
 

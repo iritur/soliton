@@ -13,8 +13,10 @@
 //! means a check is gone rather than a broken path.
 //!
 //! Every escape here is pinned by a named source mutation
-//! (`tools/scripts/mutate.py`); T3 runs the mutations whenever
-//! `kernel/core` or `kernel/abi` changes.
+//! (`tools/scripts/mutate.py`) — except `unowned`, which is pinned by
+//! construction (one handle table per process); the machine-checked list
+//! is the tool. T3 runs the mutations whenever `kernel/core` or
+//! `kernel/abi` changes.
 
 use sol_core::dispatch::SysArgs;
 use sol_core::handle::Handle;
@@ -76,7 +78,7 @@ fn spawn_child(
     kernel: &mut Kernel,
     parent: Caller,
     job: Handle,
-) -> (Caller, Handle, Handle, Handle, Handle) {
+) -> (Caller, Handle, Handle, Handle) {
     let mut args = SysArgs::new().with_handle(0, job);
     kernel
         .dispatch(parent, 3, &mut args)
@@ -109,7 +111,6 @@ fn spawn_child(
         child,
         child_vmar,
         thread,
-        child_vmar,
     )
 }
 
@@ -135,7 +136,7 @@ fn escape_unowned_a_value_from_another_table_never_resolves() {
         (kernel, caller, handles)
     };
 
-    let (child_caller, _, _, _, _) = spawn_child(&mut kernel, parent, handles[0]);
+    let (child_caller, _, _, _) = spawn_child(&mut kernel, parent, handles[0]);
 
     // The parent's root-Vmar handle value, used by the child.
     let stolen = handles[2];
@@ -314,7 +315,7 @@ fn escape_unmap_a_revoke_reaches_every_descendant_wherever_it_lives() {
     let root = handles[0];
 
     // A narrowed child, transferred to a peer process.
-    let (peer_caller, _, _, _, _) = spawn_child(&mut kernel, parent, handles[0]);
+    let (peer_caller, _, _, _) = spawn_child(&mut kernel, parent, handles[0]);
     let narrowed = ObjType::JOB.vocabulary().bits()
         & (Rights::DUPLICATE.bits() | Rights::TRANSFER.bits() | Rights::JOB_CREATE_JOB.bits());
     let mut args = SysArgs::new()
@@ -384,7 +385,7 @@ fn escape_unmap_a_revoke_reaches_every_descendant_wherever_it_lives() {
         (kernel, caller, bootstrap_handles())
     };
     let root = handles[0];
-    let (peer_caller, _, _, _, _) = spawn_child(&mut kernel, parent, handles[0]);
+    let (peer_caller, _, _, _) = spawn_child(&mut kernel, parent, handles[0]);
     let mut args = SysArgs::new()
         .with_handle(0, root)
         .with_rights_request(narrowed);
@@ -412,7 +413,7 @@ fn escape_flood_the_bound_is_local_and_the_kernel_stays_consistent() {
         let (kernel, caller) = booted();
         (kernel, caller, bootstrap_handles())
     };
-    let (child_caller, child_handle, _, _, _) = spawn_child(&mut kernel, parent, handles[0]);
+    let (child_caller, child_handle, _, _) = spawn_child(&mut kernel, parent, handles[0]);
 
     // The child gets a root to derive from the only way authority crosses a
     // table boundary: a narrowed copy transferred in — the child's first
@@ -485,7 +486,7 @@ fn escape_quota_the_account_is_local_and_refunds_restore() {
     };
 
     // A sibling creator first: its account is its own.
-    let (sibling, _, _, _, _) = spawn_child(&mut kernel, parent, handles[0]);
+    let (sibling, _, _, _) = spawn_child(&mut kernel, parent, handles[0]);
 
     // The parent floods its own account: boot 4, the child spawn (process,
     // Vmar, and its thread — the payer pays for all three), then two flood
@@ -606,7 +607,7 @@ fn escape_state_dead_and_wrong_state_objects_fail_closed() {
         (kernel, caller, bootstrap_handles())
     };
 
-    let (child_caller, child, _, child_thread, _) = spawn_child(&mut kernel, parent, handles[0]);
+    let (child_caller, child, _, child_thread) = spawn_child(&mut kernel, parent, handles[0]);
 
     // Start the child's thread twice.
     call1(&mut kernel, parent, 15, child_thread).expect("the first start");
@@ -647,7 +648,7 @@ fn control_the_same_operations_with_held_authority_succeed() {
 
     // Create, derive, transfer, receive, create-under, start, exit — the
     // legitimate chain.
-    let (peer_caller, peer_handle, _, _, _) = spawn_child(&mut kernel, parent, handles[0]);
+    let (peer_caller, peer_handle, _, _) = spawn_child(&mut kernel, parent, handles[0]);
 
     let mut args = SysArgs::new().with_handle(0, handles[0]);
     kernel.dispatch(parent, 13, &mut args).expect("a child job");

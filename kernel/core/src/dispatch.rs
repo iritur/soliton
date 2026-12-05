@@ -40,8 +40,8 @@ use sol_abi::syscall::{
     process_exit, syscall_at, thread_create, thread_exit, thread_start,
 };
 use sol_abi::{
-    ARGUMENT_UNKNOWN_OPCODE, AUTHORITY_MISSING_RIGHT, INTERNAL_UNIMPLEMENTED, ObjType, Rights,
-    SolError,
+    ARGUMENT_INVALID_FIELD, ARGUMENT_UNKNOWN_OPCODE, AUTHORITY_MISSING_RIGHT,
+    INTERNAL_UNIMPLEMENTED, ObjType, Rights, SolError,
 };
 
 use crate::handle::Handle;
@@ -224,27 +224,31 @@ pub const fn is_unimplemented(id: u32) -> bool {
     false
 }
 
-/// Demand every rights requirement of `requirements` from a handle carrying
-/// `rights` — the dispatcher's one rights check, driven entirely by the
-/// declaration's rows.
+/// Demand every rights requirement of `requirements` from a handle of type
+/// `ty` carrying `rights` — the dispatcher's one rights check, driven
+/// entirely by the declaration's rows through the ABI's own tested
+/// predicate ([`RightsRequirement::satisfied_by`]): the type dimension (an
+/// `On` requirement for another type never matches), the handle's
+/// vocabulary (a mask carrying foreign bits is corrupt input and fails
+/// closed even when the required bit happens to be set), and the mask.
 ///
-/// A requirement whose mask the rights do not contain is refused with
-/// `AUTHORITY_MISSING_RIGHT` and the missing bits in `detail` — never
-/// clamped (§3.2). A requirement bound to another object type fails the
-/// same way (its mask is out of this handle's vocabulary by construction),
-/// which is exactly the `type` escape (ADR-028 #5): a full-rights handle of
-/// the wrong type satisfies nothing.
-fn require(requirements: &[RightsRequirement], rights: Rights) -> Result<(), SolError> {
+/// A failed requirement is refused with `AUTHORITY_MISSING_RIGHT` and the
+/// missing bits in `detail` — never clamped (§3.2). A full-rights handle
+/// of the wrong type satisfies nothing: the `type` escape (ADR-028 #5).
+fn require(
+    requirements: &[RightsRequirement],
+    ty: ObjType,
+    rights: Rights,
+) -> Result<(), SolError> {
     for requirement in requirements {
-        let needed = match *requirement {
-            RightsRequirement::Any(needed) => needed,
-            RightsRequirement::On(_, needed) => needed,
-            // #[non_exhaustive] reserve: a future requirement kind must
-            // decide its own answer here — refusing (fail closed) keeps a
-            // forgotten arm from granting authority by accident.
-            _ => Rights::from_bits_retain(u64::MAX),
-        };
-        if !rights.contains(needed) {
+        if !requirement.satisfied_by(ty, rights) {
+            let needed = match *requirement {
+                RightsRequirement::Any(needed) => needed,
+                RightsRequirement::On(_, needed) => needed,
+                // #[non_exhaustive] reserve: fail closed on a forgotten
+                // kind — demand everything, match nothing.
+                _ => Rights::from_bits_retain(u64::MAX),
+            };
             let missing = needed.bits() & !rights.bits();
             return Err(AUTHORITY_MISSING_RIGHT.with_detail(missing as u32));
         }
@@ -275,18 +279,18 @@ impl Kernel {
                 // Consumed on success only: resolution happens inside
                 // drop_handle, and a refused close consumes nothing.
                 let Some(handle) = args.handle(0) else {
-                    return Err(ARGUMENT_UNKNOWN_OPCODE.with_detail(0));
+                    return Err(ARGUMENT_INVALID_FIELD.with_detail(0));
                 };
                 self.drop_handle(caller.process, handle)?;
                 Ok(())
             }
             handle_duplicate::ID => {
                 let Some(src) = args.handle(0) else {
-                    return Err(ARGUMENT_UNKNOWN_OPCODE.with_detail(0));
+                    return Err(ARGUMENT_INVALID_FIELD.with_detail(0));
                 };
                 let (ty, rights, obj) = self.resolve_handle(caller.process, src)?;
                 // The declaration's row: `Any(DUPLICATE)`.
-                require(info.requirements, rights)?;
+                require(info.requirements, ty, rights)?;
                 let Some(obj) = obj else {
                     return Err(INTERNAL_UNIMPLEMENTED.with_detail(id));
                 };
@@ -316,11 +320,11 @@ impl Kernel {
             }
             process_create::ID => {
                 let Some(job) = args.handle(0) else {
-                    return Err(ARGUMENT_UNKNOWN_OPCODE.with_detail(0));
+                    return Err(ARGUMENT_INVALID_FIELD.with_detail(0));
                 };
-                let (_, rights, job_obj) = self.resolve_handle(caller.process, job)?;
+                let (ty, rights, job_obj) = self.resolve_handle(caller.process, job)?;
                 // The declaration's row: `On(JOB, JOB_CREATE_PROCESS)`.
-                require(info.requirements, rights)?;
+                require(info.requirements, ty, rights)?;
                 let Some(job_obj) = job_obj else {
                     return Err(INTERNAL_UNIMPLEMENTED.with_detail(id));
                 };
@@ -353,11 +357,11 @@ impl Kernel {
             }
             thread_create::ID => {
                 let Some(process) = args.handle(0) else {
-                    return Err(ARGUMENT_UNKNOWN_OPCODE.with_detail(0));
+                    return Err(ARGUMENT_INVALID_FIELD.with_detail(0));
                 };
-                let (_, rights, process_obj) = self.resolve_handle(caller.process, process)?;
+                let (ty, rights, process_obj) = self.resolve_handle(caller.process, process)?;
                 // The declaration's row: `On(PROCESS, PROCESS_CREATE_THREAD)`.
-                require(info.requirements, rights)?;
+                require(info.requirements, ty, rights)?;
                 let Some(process_obj) = process_obj else {
                     return Err(INTERNAL_UNIMPLEMENTED.with_detail(id));
                 };
@@ -385,11 +389,11 @@ impl Kernel {
             }
             job_create::ID => {
                 let Some(parent) = args.handle(0) else {
-                    return Err(ARGUMENT_UNKNOWN_OPCODE.with_detail(0));
+                    return Err(ARGUMENT_INVALID_FIELD.with_detail(0));
                 };
-                let (_, rights, parent_obj) = self.resolve_handle(caller.process, parent)?;
+                let (ty, rights, parent_obj) = self.resolve_handle(caller.process, parent)?;
                 // The declaration's row: `On(JOB, JOB_CREATE_JOB)`.
-                require(info.requirements, rights)?;
+                require(info.requirements, ty, rights)?;
                 let Some(parent_obj) = parent_obj else {
                     return Err(INTERNAL_UNIMPLEMENTED.with_detail(id));
                 };
@@ -417,11 +421,11 @@ impl Kernel {
             }
             thread_start::ID => {
                 let Some(thread) = args.handle(0) else {
-                    return Err(ARGUMENT_UNKNOWN_OPCODE.with_detail(0));
+                    return Err(ARGUMENT_INVALID_FIELD.with_detail(0));
                 };
-                let (_, rights, thread_obj) = self.resolve_handle(caller.process, thread)?;
+                let (ty, rights, thread_obj) = self.resolve_handle(caller.process, thread)?;
                 // The declaration's row: `On(THREAD, THREAD_START)`.
-                require(info.requirements, rights)?;
+                require(info.requirements, ty, rights)?;
                 let Some(thread_obj) = thread_obj else {
                     return Err(INTERNAL_UNIMPLEMENTED.with_detail(id));
                 };
