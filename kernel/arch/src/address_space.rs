@@ -27,7 +27,8 @@ const OWNED_FRAMES_MAX: usize = 16;
 pub enum SpaceError {
     /// The frame pool refused an allocation or a return.
     Frames(FramePoolError),
-    /// The virtual address is not 4 KiB aligned.
+    /// The virtual address is not 4 KiB aligned, or names an already
+    /// mapped page (a double map).
     MisalignedVaddr,
     /// The virtual address is not in the user half (below `2^63`).
     NotUserHalf,
@@ -36,10 +37,6 @@ pub enum SpaceError {
     /// The space owns more frames than [`OWNED_FRAMES_MAX`] — a build
     /// bug, not a runtime condition.
     OwnedOverflow,
-    /// A kernel-half PML4 entry copied from the running kernel carried the
-    /// USER bit — that mapping would be guest-readable, so the space
-    /// refuses to exist.
-    KernelHalfUserBit,
 }
 
 /// Leaf mapping permission for a user page.
@@ -91,13 +88,12 @@ impl AddressSpace {
             core::ptr::write_bytes(pml4, 0, 512);
         }
         // The kernel half is a copy of the kernel's own top level, so every
-        // guest translates kernel addresses identically. Entries 256..512
-        // are copied by value; the kernel's lower levels are shared through
-        // the copied pointers, never mutated here. EVERY copied entry is
-        // checked for the USER bit: one set bit anywhere in the kernel half
-        // would silently expose that mapping to every guest (a firmware or
-        // bootloader change could set it) — the space refuses to build
-        // instead.
+        // guest translates kernel addresses identically — SANITIZED: the
+        // USER bit is cleared on every copied entry. The guests only ever
+        // run on their own CR3, so a sanitized copy closes the boundary
+        // even when the bootloader's kernel half exposes mappings to user
+        // mode (release+KVM Limine maps the HHDM region USER-accessible —
+        // observed, not hypothetical). The kernel's own CR3 is untouched.
         //
         // SAFETY: both pointers alias frames the pool owns (the fresh PML4
         // and the running kernel's CR3), and the copy ranges do not overlap.
@@ -116,7 +112,11 @@ impl AddressSpace {
             // SAFETY: the destination table is pool-owned, initialized above.
             let entry = Pte::from_bits(unsafe { core::ptr::read_volatile(slot) });
             if entry.flags() & Pte::USER != 0 {
-                return Err(SpaceError::KernelHalfUserBit);
+                let sanitized = Pte::from_bits(entry.bits() & !Pte::USER);
+                // SAFETY: same owned slot the read came from.
+                unsafe {
+                    core::ptr::write_volatile(slot, sanitized.bits());
+                }
             }
         }
         let mut space = Self {
@@ -565,22 +565,38 @@ mod tests {
     }
 
     #[test]
-    fn a_user_bit_in_the_kernel_half_refuses_the_space() {
+    fn a_user_bit_in_the_kernel_half_is_sanitized_in_the_guest_copy() {
         let mut h = Harness::new(32);
         let kernel_cr3 = h.fake_kernel_pml4();
-        // Poison one kernel-half entry with USER before the space copies it.
+        // Poison one kernel-half entry with USER before the space copies
+        // it: the guest's copy must arrive sanitized (the release+KVM
+        // bootloader maps HHDM USER-accessible — observed, not
+        // hypothetical), while the kernel's own root stays untouched.
         let kernel_table = (h.hhdm + kernel_cr3) as *mut u64;
         let poisoned = Pte::table(h.pool.alloc().expect("frame"), Pte::WRITABLE | Pte::USER)
             .expect("aligned")
             .bits();
         wr(kernel_table.wrapping_add(300), poisoned);
 
-        let res = AddressSpace::new(h.hhdm, kernel_cr3, &mut h.pool);
+        let space = AddressSpace::new(h.hhdm, kernel_cr3, &mut h.pool)
+            .expect("the space builds with a sanitized kernel half");
+        let guest_pml4 = (h.hhdm + space.cr3()) as *const u64;
+        let copied = Pte::from_bits(rd(slot(guest_pml4, 300)));
         assert_eq!(
-            res.err(),
-            Some(SpaceError::KernelHalfUserBit),
-            "a guest-readable kernel mapping refuses the space"
+            copied.flags() & Pte::USER,
+            0,
+            "the guest copy of a USER-poisoned kernel entry is sanitized"
         );
+        assert!(copied.is_present(), "the mapping itself survives");
+        // The KERNEL's own root keeps its (poisoned) bits: sanitizing is
+        // per-guest-copy, never a mutation of the kernel tables.
+        let kernel_entry = Pte::from_bits(rd(slot(kernel_table, 300)));
+        assert_eq!(
+            kernel_entry.flags() & Pte::USER,
+            Pte::USER,
+            "the kernel's own CR3 is untouched"
+        );
+        space.teardown(&mut h.pool).expect("teardown");
     }
 
     #[test]

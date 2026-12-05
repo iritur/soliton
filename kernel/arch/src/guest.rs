@@ -1625,7 +1625,7 @@ const fn space_err_text(err: SpaceError) -> &'static str {
         SpaceError::NotUserHalf => "not user half",
         SpaceError::MisalignedFrame => "misaligned frame",
         SpaceError::OwnedOverflow => "owned overflow",
-        SpaceError::KernelHalfUserBit => "kernel-half USER bit",
+        SpaceError::OwnedOverflow => "owned overflow",
     }
 }
 
@@ -1681,7 +1681,10 @@ pub unsafe fn launch() -> ! {
         com1_print("guest FAIL: page-table frames exceeded the exclusion cap");
         crate::guest_exit(sol_arch::QEMU_DEBUG_EXIT_FAILURE);
     }
-    let mut excluded = [0u64; sol_arch::address_space::MAX_TABLE_FRAMES + 2];
+    // Exactly the pool's cap: a longer list would be silently truncated
+    // by the copy (the exact failure the loud checks below exist to
+    // prevent).
+    let mut excluded = [0u64; sol_arch::frames::MAX_EXCLUDED];
     // The kernel image's own span, as frame bases: span_start..span_end.
     // SILENT TRUNCATION IS A BOUNDARY FAILURE: a dropped entry lets the
     // pool hand kernel translation frames (or the trampoline) to a guest,
@@ -1900,6 +1903,7 @@ unsafe fn run_next() -> ! {
 
     {
         let driver = unsafe { driver_ref() };
+        driver.trace = [0; MAX_STEPS];
         driver.space = Some(space);
         driver.prog_frame = prog_frame;
     }

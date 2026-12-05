@@ -216,14 +216,19 @@ core::arch::global_asm!(
     "pop rsi",
     "pop rdi",
     // RSP now points at the tail: [rsp] = user RIP, [rsp + 16] = user
-    // RFLAGS. Reload the sysret register contract, drop the five tail
-    // words, flip GS back, and return to the same guest.
+    // RFLAGS, [rsp + 24] = user RSP. SYSRET restores RIP/RFLAGS from
+    // RCX/R11 but never touches RSP — the guest's stack pointer must be
+    // reloaded from the frame explicitly (a first draft left the kernel
+    // stack pointer in RSP; register-only payloads hid it).
     "mov rcx, [rsp]",
     "mov r11, [rsp + {rflags_off} * 8]",
     // SFMASK cleared IF on the way in; ring 3 can never clear it itself,
     // so the resumed guest always runs interruptible (see USER_IF).
     "or r11, {user_if}",
-    "add rsp, {tail_qwords} * 8",
+    // RSP loads the guest's stack pointer from the tail slot LAST: the
+    // read-then-write single instruction reads [rsp + 32] before
+    // overwriting RSP with it.
+    "mov rsp, [rsp + {usrsp_off} * 8]",
     "swapgs",
     "sysretq",
     ".size sol_syscall_entry, . - sol_syscall_entry",
@@ -233,8 +238,7 @@ core::arch::global_asm!(
     user_cs = const USER_CS,
     // Tail qword offsets from the post-pop RSP.
     rflags_off = const 2,
-    // 5 tail words (RIP, CS, RFLAGS, RSP, SS).
-    tail_qwords = const 5,
+    usrsp_off = const 4,
     user_if = const USER_IF,
 );
 
