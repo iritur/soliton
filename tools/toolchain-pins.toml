@@ -120,7 +120,7 @@ actions = ["uv_labgrid"]
 title = "Workspace Cargo config & xtask doctor verification"
 milestone = "M0"
 tiers = "T0-T3"
-description = "Configures `.cargo/config.toml` fast linker when installed, runs `cargo xtask profile check`, `lint_no_shell.py --selftest`, and `cargo xtask doctor`."
+description = "Configures `.cargo/config.toml` sccache wrapper and fast linker when installed, runs `cargo xtask profile check`, `lint_no_shell.py --selftest`, and `cargo xtask doctor`."
 actions = ["xtask_setup_cargo", "xtask_verify_env"]
 
 [optional_manual]
