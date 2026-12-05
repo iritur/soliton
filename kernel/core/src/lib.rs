@@ -35,6 +35,7 @@ pub mod vmar;
 
 pub use dispatch::ledger_self_check;
 pub use handle::{Handle, HandleTable};
+pub use ipc::futex::EXPECTED_FIELD as ipc_expected_field;
 // The wire vocabulary travels with the kernel API: every public signature
 // here names these types, and the negative suite (an external test crate)
 // needs them to pin exact refusals.

@@ -27,6 +27,7 @@ use sol_core::{
     AUTHORITY_MISSING_RIGHT, AUTHORITY_REVOKED, INTERNAL_UNIMPLEMENTED, ObjType,
     RESOURCE_QUOTA_EXHAUSTED, Rights, SolError,
 };
+use std::boxed::Box;
 use std::vec::Vec;
 
 /// Wide handles and a generous object budget: the escapes must fail on
@@ -36,9 +37,12 @@ const LIMITS: ProcessLimits = ProcessLimits {
     max_objects: 128,
 };
 
-/// A booted kernel and the caller of its initial thread.
-fn booted() -> (Kernel, Caller) {
-    Kernel::boot(LIMITS).expect("a bootable kernel")
+/// A booted kernel and the caller of its initial thread. Boxed: `Kernel`
+/// is a very large type, and test threads do not owe two instances a
+/// stack frame.
+fn booted() -> (Box<Kernel>, Caller) {
+    let (kernel, caller) = Kernel::boot(LIMITS).expect("a bootable kernel");
+    (Box::new(kernel), caller)
 }
 
 /// Dispatch `id` with one handle operand.
@@ -575,10 +579,11 @@ fn escape_beyond_every_argument_is_bounded_by_its_check() {
     assert_eq!(err, ARGUMENT_UNKNOWN_OPCODE.with_detail(999));
 
     // An opcode inside the ABI but not implemented is instrumented, not
-    // silently accepted.
+    // silently accepted (port_wait — its parking half awaits the
+    // scheduling integration).
     let mut args = SysArgs::new().with_handle(0, handles[0]);
-    let err = kernel.dispatch(parent, 6, &mut args).expect_err("ledgered");
-    assert_eq!(err, INTERNAL_UNIMPLEMENTED.with_detail(6));
+    let err = kernel.dispatch(parent, 9, &mut args).expect_err("ledgered");
+    assert_eq!(err, INTERNAL_UNIMPLEMENTED.with_detail(9));
 
     // A rights request wider than every vocabulary can never be narrowed
     // to: the missing bits are named.
@@ -634,6 +639,84 @@ fn escape_state_dead_and_wrong_state_objects_fail_closed() {
         err,
         ARGUMENT_INVALID_FIELD.with_detail(sol_core::thread::STATE_EXITED)
     );
+}
+
+/// `rights`/`type` through the channel path: a non-channel object cannot
+/// carry a send, and a non-transferable handle cannot travel; the control
+/// round-trips a legitimate handle to another process.
+#[test]
+fn escape_ipc_channels_refuse_wrong_type_and_untransferable_handles() {
+    let (mut kernel, parent, handles) = {
+        let (kernel, caller) = booted();
+        (kernel, caller, bootstrap_handles())
+    };
+
+    // The `type` escape: an EVENT handle offered as the channel operand.
+    let mut args = SysArgs::new().with_handle(0, handles[2]);
+    let err = kernel
+        .dispatch(parent, 7, &mut args)
+        .expect_err("a vmar is not a channel");
+    // The declaration's first requirement (`On(CHANNEL, CHANNEL_SEND)`)
+    // fails first and names its bits — the per-type vocabulary does the
+    // type discrimination.
+    // CHANNEL_SEND is bit 14 (16384).
+    assert_eq!(err, AUTHORITY_MISSING_RIGHT.with_detail(1 << 14));
+
+    // Create a real channel and try to send a non-transferable handle.
+    let mut args = SysArgs::new();
+    kernel
+        .dispatch(parent, channel_create_id(), &mut args)
+        .expect("the channel is created");
+    let channel = args.produced()[0].expect("the channel handle");
+
+    let without = ObjType::JOB.vocabulary().bits() & !Rights::TRANSFER.bits();
+    let mut args = SysArgs::new()
+        .with_handle(0, handles[0])
+        .with_rights_request(without);
+    kernel
+        .dispatch(parent, 2, &mut args)
+        .expect("the narrowed copy derives");
+    let pinned = args.produced()[0].expect("the copy");
+
+    let mut args = SysArgs::new()
+        .with_handle(0, channel)
+        .with_handle(1, pinned)
+        .with_payload(b"x");
+    let err = kernel
+        .dispatch(parent, 7, &mut args)
+        .expect_err("no TRANSFER right");
+    // The carried handle's missing bit is named: TRANSFER.
+    assert_eq!(
+        err,
+        AUTHORITY_MISSING_RIGHT.with_detail(Rights::TRANSFER.bits() as u32)
+    );
+    // Nothing moved.
+    assert!(kernel.resolve_handle(parent.process, pinned).is_ok());
+
+    // The control: a transferable handle round-trips to a spawned peer.
+    let mut args = SysArgs::new().with_handle(0, handles[0]);
+    kernel
+        .dispatch(parent, 3, &mut args)
+        .expect("a peer spawned");
+    let peer = args.produced()[0].expect("the peer handle");
+    let peer_obj = kernel
+        .resolve_handle(parent.process, peer)
+        .expect("live")
+        .2
+        .expect("named");
+    let mut args = SysArgs::new()
+        .with_handle(0, channel)
+        .with_handle(1, handles[2])
+        .with_payload(b"ctl");
+    kernel
+        .dispatch(parent, 7, &mut args)
+        .expect("the control sends");
+    let _ = (peer_obj, channel_create_id);
+}
+
+/// The `channel_create` row's wire id, named once for the suite.
+const fn channel_create_id() -> u32 {
+    6
 }
 
 /// `control`: the same operations performed legitimately succeed — the

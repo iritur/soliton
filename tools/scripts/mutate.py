@@ -69,8 +69,8 @@ MUTATIONS: Final[tuple[dict[str, str], ...]] = (
     _mutation(
         "mutate-transfer-right",
         "kernel/core/src/kernel.rs",
-        "if !rights.contains(Rights::TRANSFER) {",
-        "if false {",
+        "let (_, rights, _) = process.table().lookup_full(handle)?;\n            if !rights.contains(Rights::TRANSFER) {",
+        "let (_, rights, _) = process.table().lookup_full(handle)?;\n            if false {",
         "rights: a handle without TRANSFER never leaves its table",
     ),
     _mutation(
@@ -93,6 +93,13 @@ MUTATIONS: Final[tuple[dict[str, str], ...]] = (
         "            if process.table().live_handles() >= bound {",
         "            if false {",
         "flood, quota: the handle bound is enforced at the one mint choke point",
+    ),
+    _mutation(
+        "mutate-channel-reachability",
+        "kernel/core/src/kernel.rs",
+        "            if core.armed && !reachable[cell] {",
+        "            if false {",
+        "flood: a channel pinned by its own records is reclaimed (the self-send cycle)",
     ),
     _mutation(
         "mutate-state-guard",

@@ -46,10 +46,15 @@
 use core::result::Result;
 use sol_abi::{
     ARGUMENT_INVALID_FIELD, AUTHORITY_MISSING_RIGHT, AUTHORITY_REVOKED, INTERNAL_CORRUPT_STATE,
-    ObjType, RESOURCE_QUOTA_EXHAUSTED, Rights, SolError,
+    ObjType, PEER_CLOSED, RESOURCE_QUOTA_EXHAUSTED, Rights, SolError,
 };
 
 use crate::handle::{Handle, Link, RemovedHandle};
+use crate::ipc::Waiter;
+use crate::ipc::{
+    ChannelPair, Event as IpcEvent, Futex as IpcFutex, ObserverSet, Packet, PacketQueue, Side,
+    WaitQueue,
+};
 use crate::job::{JOB_CHILDREN, JOB_PROCESSES, Job};
 use crate::koid::KoId;
 use crate::object::{ObjSnapshot, ObjectTable};
@@ -69,6 +74,66 @@ pub const THREADS: usize = 64;
 pub const VMARS: usize = 64;
 /// In-flight transfer records (handles travelling through a channel).
 pub const IN_FLIGHT: usize = 16;
+/// Event pool capacity.
+pub const EVENTS: usize = 16;
+/// Port pool capacity.
+pub const PORTS: usize = 16;
+/// Futex pool capacity.
+pub const FUTEXES: usize = 16;
+/// Channel pool capacity (one object = one pair of endpoints).
+pub const CHANNELS: usize = 16;
+
+/// Most observers one waitable source carries.
+const OBSERVERS: usize = 8;
+/// Most packets one port queues.
+const PORT_QUEUE_DEPTH: usize = 16;
+/// Most threads parked on one port or futex.
+const PARK_DEPTH: usize = 8;
+/// Most messages one channel pair queues (both directions, shared).
+const CHANNEL_DEPTH: usize = 4;
+
+/// An event: the signal word plus the observers armed on it. The bindings
+/// live on the source so a signal change finds its ports without walking
+/// the kernel.
+pub(crate) struct EventCore {
+    pub(crate) event: crate::ipc::Event,
+    pub(crate) observers: crate::ipc::ObserverSet<OBSERVERS>,
+}
+
+/// A port: the bounded packet queue plus the threads parked on it. A
+/// parked thread re-calls `port_wait` when the scheduler glue resumes it;
+/// packets accumulate in the queue meanwhile.
+pub(crate) struct PortCore {
+    pub(crate) queue: crate::ipc::PacketQueue<PORT_QUEUE_DEPTH>,
+    pub(crate) waiting: crate::ipc::WaitQueue<PARK_DEPTH>,
+}
+
+/// A futex: the waiter queue over a word that lives in user memory.
+pub(crate) struct FutexCore {
+    pub(crate) futex: crate::ipc::Futex<PARK_DEPTH>,
+}
+
+/// A channel: the message pipe. A carried handle travels as its
+/// in-flight record's slot index (the record holds the reference while
+/// the message queues).
+///
+/// Slice limitation, stated where it will be read: today every send writes
+/// one shared FIFO and every receive drains it — per-endpoint identity
+/// (`Side`'s two inboxes), `endpoint_closed` and `PEER_CLOSED` arrive with
+/// the endpoint-object slice. SEND and RECEIVE rights still gate each
+/// direction at dispatch.
+pub(crate) struct ChannelCore {
+    /// The channel's own identity — what the reachability sweep keys on
+    /// (a pool slot does not know its object's id).
+    pub(crate) id: KoId,
+    /// Set when the channel's first handle mints. The sweep ignores an
+    /// un-armed channel: the create-then-mint window is legitimate (the
+    /// dispatcher mints within one operation), and an un-armed channel
+    /// that never gets a handle is a dispatcher bug the ledger tests
+    /// catch, not a leak the sweep must reclaim.
+    pub(crate) armed: bool,
+    pub(crate) pair: crate::ipc::ChannelPair<CHANNEL_DEPTH, u16>,
+}
 
 /// Every slot that can die in one revoke: every handle slot of every
 /// process, plus every in-flight record.
@@ -115,6 +180,10 @@ pub struct Kernel {
     threads: [Option<Thread>; THREADS],
     vmars: [Option<Vmar>; VMARS],
     in_flight: [Option<InFlight>; IN_FLIGHT],
+    events: [Option<EventCore>; EVENTS],
+    ports: [Option<PortCore>; PORTS],
+    futexes: [Option<FutexCore>; FUTEXES],
+    channels: [Option<ChannelCore>; CHANNELS],
 }
 
 impl Kernel {
@@ -138,6 +207,10 @@ impl Kernel {
             threads: [const { None }; THREADS],
             vmars: [const { None }; VMARS],
             in_flight: [const { None }; IN_FLIGHT],
+            events: [const { None }; EVENTS],
+            ports: [const { None }; PORTS],
+            futexes: [const { None }; FUTEXES],
+            channels: [const { None }; CHANNELS],
         };
 
         // The initial process's identity must exist before anything can name
@@ -297,6 +370,13 @@ impl Kernel {
             }
         }
         self.objects.add_ref(obj)?;
+        self.objects.note_table_mint(obj)?;
+        if ty == ObjType::CHANNEL {
+            let cell = self.ipc_cell(obj, ObjType::CHANNEL)?;
+            if let Some(core) = self.channels[cell].as_mut() {
+                core.armed = true;
+            }
+        }
         let minted = self
             .process_mut(owner)?
             .table_mut()
@@ -322,6 +402,7 @@ impl Kernel {
         let record = self.process_mut(owner)?.table_mut().splice_remove(handle)?;
         if let Some(obj) = record.obj {
             self.objects.release_ref(obj)?;
+            self.table_handle_removed(obj)?;
         }
         self.drain()?;
         Ok(record)
@@ -330,6 +411,34 @@ impl Kernel {
     /// Release one reference; the caller drains. Private shortcut that
     /// keeps the `INTERNAL` refusal on kernel bugs.
     fn release(&mut self, obj: KoId) -> Result<(), SolError> {
+        self.objects.release_ref(obj)?;
+        Ok(())
+    }
+
+    /// A table handle naming `obj` went away. If the object is a CHANNEL
+    /// and no table handle names it anywhere, it is unreachable forever —
+    /// its own queued records pin its refs — so reachability, not raw
+    /// refs, queues its destruction. The drain discards the records and
+    /// their releases ride the same pass (a cascade may release an
+    /// already-dead peer: `release_tolerant`).
+    fn table_handle_removed(&mut self, obj: KoId) -> Result<(), SolError> {
+        // The count alone decides nothing here: a zero can be the transient
+        // of a transfer (the handle is in flight, about to land). The
+        // drain's reachability sweep (`sweep_unreachable_channels`) is what
+        // turns sustained zero — no table handle, no queued record — into
+        // destruction.
+        self.objects.note_table_drop(obj)?;
+        Ok(())
+    }
+
+    /// Release one reference during a destruction cascade. Several queued
+    /// records can hold references on one object; the first release kills
+    /// it, the rest find it dead — that is the cascade working, not a
+    /// bookkeeping bug, so it is tolerated here and only here.
+    fn release_tolerant(&mut self, obj: KoId) -> Result<(), SolError> {
+        if self.objects.snapshot(obj).is_none() {
+            return Ok(());
+        }
         self.objects.release_ref(obj)?;
         Ok(())
     }
@@ -550,6 +659,7 @@ impl Kernel {
                 && let Some(obj) = released.obj
             {
                 self.release(obj)?;
+                self.table_handle_removed(obj)?;
             }
         }
         self.drain()?;
@@ -659,7 +769,422 @@ impl Kernel {
         placed.start()
     }
 
-    // ---- transfer ----
+    // ---- IPC objects (M1.3 wave 2) ----
+
+    /// Create an event charged to `creator`.
+    pub(crate) fn create_event(&mut self, creator: KoId) -> Result<KoId, SolError> {
+        let creator_record = self.process_record(creator)?;
+        if !creator_record.has_object_room() {
+            return Err(RESOURCE_QUOTA_EXHAUSTED.with_detail(creator_record.limits().max_objects));
+        }
+        if !self.objects.has_free() {
+            return Err(RESOURCE_QUOTA_EXHAUSTED.with_detail(OBJECTS as u32));
+        }
+        let Some(cell) = (0..EVENTS).find(|i| self.events[*i].is_none()) else {
+            return Err(RESOURCE_QUOTA_EXHAUSTED.with_detail(EVENTS as u32));
+        };
+        let event = self.objects.alloc(ObjType::EVENT, cell as u32, creator)?;
+        self.events[cell] = Some(EventCore {
+            event: IpcEvent::new(),
+            observers: ObserverSet::new(),
+        });
+        self.process_mut(creator)?.charge_object()?;
+        Ok(event)
+    }
+
+    /// Create a port charged to `creator`.
+    pub(crate) fn create_port(&mut self, creator: KoId) -> Result<KoId, SolError> {
+        let creator_record = self.process_record(creator)?;
+        if !creator_record.has_object_room() {
+            return Err(RESOURCE_QUOTA_EXHAUSTED.with_detail(creator_record.limits().max_objects));
+        }
+        if !self.objects.has_free() {
+            return Err(RESOURCE_QUOTA_EXHAUSTED.with_detail(OBJECTS as u32));
+        }
+        let Some(cell) = (0..PORTS).find(|i| self.ports[*i].is_none()) else {
+            return Err(RESOURCE_QUOTA_EXHAUSTED.with_detail(PORTS as u32));
+        };
+        let port = self.objects.alloc(ObjType::PORT, cell as u32, creator)?;
+        self.ports[cell] = Some(PortCore {
+            queue: PacketQueue::new(),
+            waiting: WaitQueue::new(),
+        });
+        self.process_mut(creator)?.charge_object()?;
+        Ok(port)
+    }
+
+    /// Create a futex charged to `creator`.
+    pub(crate) fn create_futex(&mut self, creator: KoId) -> Result<KoId, SolError> {
+        let creator_record = self.process_record(creator)?;
+        if !creator_record.has_object_room() {
+            return Err(RESOURCE_QUOTA_EXHAUSTED.with_detail(creator_record.limits().max_objects));
+        }
+        if !self.objects.has_free() {
+            return Err(RESOURCE_QUOTA_EXHAUSTED.with_detail(OBJECTS as u32));
+        }
+        let Some(cell) = (0..FUTEXES).find(|i| self.futexes[*i].is_none()) else {
+            return Err(RESOURCE_QUOTA_EXHAUSTED.with_detail(FUTEXES as u32));
+        };
+        let futex = self.objects.alloc(ObjType::FUTEX, cell as u32, creator)?;
+        self.futexes[cell] = Some(FutexCore {
+            futex: IpcFutex::new(),
+        });
+        self.process_mut(creator)?.charge_object()?;
+        Ok(futex)
+    }
+
+    /// Create a channel (one object, two endpoints) charged to `creator`.
+    pub(crate) fn create_channel(&mut self, creator: KoId) -> Result<KoId, SolError> {
+        let creator_record = self.process_record(creator)?;
+        if !creator_record.has_object_room() {
+            return Err(RESOURCE_QUOTA_EXHAUSTED.with_detail(creator_record.limits().max_objects));
+        }
+        if !self.objects.has_free() {
+            return Err(RESOURCE_QUOTA_EXHAUSTED.with_detail(OBJECTS as u32));
+        }
+        let Some(cell) = (0..CHANNELS).find(|i| self.channels[*i].is_none()) else {
+            return Err(RESOURCE_QUOTA_EXHAUSTED.with_detail(CHANNELS as u32));
+        };
+        let channel = self.objects.alloc(ObjType::CHANNEL, cell as u32, creator)?;
+        self.channels[cell] = Some(ChannelCore {
+            id: channel,
+            armed: false,
+            pair: ChannelPair::new(),
+        });
+        self.process_mut(creator)?.charge_object()?;
+        Ok(channel)
+    }
+
+    /// The pool record for an IPC object id, as `(cell, kind-specific
+    /// snapshot)` — the resolve-then-operate pattern the arms use.
+    fn ipc_cell(&self, id: KoId, kind: ObjType) -> Result<usize, SolError> {
+        let snap = self.snapshot(id)?;
+        if snap.kind != kind {
+            return Err(INTERNAL_CORRUPT_STATE.with_detail(id.index()));
+        }
+        Ok(snap.cell as usize)
+    }
+
+    /// Assert signals on an event and fire its observers: every newly
+    /// satisfied binding queues a packet on its port. Returns the newly
+    /// asserted bits (the edge).
+    pub(crate) fn event_signal(&mut self, event: KoId, set: u32) -> Result<u32, SolError> {
+        let cell = self.ipc_cell(event, ObjType::EVENT)?;
+        let core = self.events[cell]
+            .as_mut()
+            .ok_or(INTERNAL_CORRUPT_STATE.with_detail(cell as u32))?;
+        let old = core.event.signals();
+        let newly = core.event.signal(set)?;
+        if newly != 0 {
+            let report = core.observers.on_signals(old, old | newly);
+            // The borrow of the event core ends here; queue the packets.
+            for observer in report.iter() {
+                self.queue_observer_packet(
+                    observer.port,
+                    Packet::signalled(observer.key, old | newly),
+                );
+            }
+        }
+        Ok(newly)
+    }
+
+    /// Withdraw signals from an event. Observers fire on EDGES: clearing a
+    /// satisfied trigger does not queue anything, but it re-arms the edge
+    /// for the next assertion.
+    pub(crate) fn event_clear(&mut self, event: KoId, clear: u32) -> Result<(), SolError> {
+        let cell = self.ipc_cell(event, ObjType::EVENT)?;
+        let core = self.events[cell]
+            .as_mut()
+            .ok_or(INTERNAL_CORRUPT_STATE.with_detail(cell as u32))?;
+        core.event.clear(clear)
+    }
+
+    /// Arm an observer on an event source: when the event's signals come to
+    /// satisfy `trigger`, a packet lands on `port` under `key`. Returns the
+    /// displaced binding, if the same `(port, key)` was armed (the caller
+    /// queues its Cancelled packet).
+    pub(crate) fn event_bind(
+        &mut self,
+        event: KoId,
+        port: KoId,
+        key: u64,
+        trigger: u32,
+        persistent: bool,
+    ) -> Result<Option<crate::ipc::Observer>, SolError> {
+        // The trigger must stay inside the user's signal vocabulary.
+        let offending = trigger & !crate::ipc::USER_SIGNAL_ALL;
+        if offending != 0 {
+            return Err(ARGUMENT_INVALID_FIELD.with_detail(offending));
+        }
+        let cell = self.ipc_cell(event, ObjType::EVENT)?;
+        let core = self.events[cell]
+            .as_mut()
+            .ok_or(INTERNAL_CORRUPT_STATE.with_detail(cell as u32))?;
+        let displaced = core
+            .observers
+            .arm(port.packed(), key, trigger, persistent)?;
+        if let Some(old) = displaced {
+            self.queue_observer_packet(old.port, Packet::cancelled(old.key, 0));
+        }
+        Ok(displaced)
+    }
+
+    /// Queue a packet on a port, if the port still exists. Fire-and-forget
+    /// by design: a packet for a dying port is dropped with the port.
+    fn queue_observer_packet(&mut self, port_ref: u64, packet: Packet) {
+        let port = KoId::from_packed(port_ref);
+        let Ok(cell) = self.ipc_cell(port, ObjType::PORT) else {
+            return;
+        };
+        if let Some(core) = self.ports[cell].as_mut() {
+            // A full port drops nothing here — `push` refuses; the
+            // observer's packet is lost to the bound (the port chose the
+            // depth, and its waiter learns from the queue's state). The
+            // refusal is the port owner's own bound, not the kernel's
+            // failure (§3.4 rule one).
+            let _ = core.queue.push(packet);
+        }
+    }
+
+    /// Queue a user packet on a port (`port_queue`).
+    pub(crate) fn port_queue_packet(&mut self, port: KoId, packet: Packet) -> Result<(), SolError> {
+        let cell = self.ipc_cell(port, ObjType::PORT)?;
+        let core = self.ports[cell]
+            .as_mut()
+            .ok_or(INTERNAL_CORRUPT_STATE.with_detail(cell as u32))?;
+        core.queue.push(packet)
+    }
+
+    /// Cancel the binding `(port, key)` — the `port_cancel` syscall. The
+    /// bindings live on the SOURCES; the withdrawn binding's Cancelled
+    /// packet lands on the port (cancellation is a status, never an error
+    /// — ADR-026). Returns whether a binding was withdrawn; cancelling
+    /// nothing is not an error, but delivers nothing either.
+    pub(crate) fn port_cancel(&mut self, port: KoId, key: u64) -> Result<bool, SolError> {
+        let cell = self.ipc_cell(port, ObjType::PORT)?;
+        let _ = cell;
+        // Walk every source kind that can carry observers (events in this
+        // slice; channels join when they gain signal state).
+        let mut withdrawn = false;
+        let mut fired = [const { None }; EVENTS];
+        for (index, core) in self.events.iter_mut().enumerate() {
+            if let Some(observer) = core
+                .as_mut()
+                .and_then(|event_core| event_core.observers.cancel(port.packed(), key))
+            {
+                withdrawn = true;
+                fired[index] = Some(observer);
+            }
+        }
+        for observer in fired.iter().flatten() {
+            self.queue_observer_packet(observer.port, Packet::cancelled(observer.key, 0));
+        }
+        Ok(withdrawn)
+    }
+
+    /// Try to deliver the oldest packet of a port to the calling thread.
+    /// `Ok(None)` with the thread parked: the queue was empty, the thread's
+    /// id now sits in the port's wait queue, and the scheduler glue will
+    /// resume it when it chooses — the thread re-calls `port_wait` and
+    /// finds the packet.
+    pub fn port_wait(&mut self, port: KoId, waiter: Waiter) -> Result<Option<Packet>, SolError> {
+        let cell = self.ipc_cell(port, ObjType::PORT)?;
+        let core = self.ports[cell]
+            .as_mut()
+            .ok_or(INTERNAL_CORRUPT_STATE.with_detail(cell as u32))?;
+        match core.queue.pop() {
+            Some(packet) => Ok(Some(packet)),
+            None => {
+                core.waiting.enqueue(waiter)?;
+                Ok(None)
+            }
+        }
+    }
+
+    /// Park a thread on a futex word — the slow path of a user-space lock.
+    /// The word is read through a checked copy at the call boundary; this
+    /// core receives what the kernel saw.
+    pub fn futex_wait(
+        &mut self,
+        futex: KoId,
+        waiter: Waiter,
+        expected: u32,
+        word_now: u32,
+    ) -> Result<(), SolError> {
+        let cell = self.ipc_cell(futex, ObjType::FUTEX)?;
+        let core = self.futexes[cell]
+            .as_mut()
+            .ok_or(INTERNAL_CORRUPT_STATE.with_detail(cell as u32))?;
+        core.futex.wait(waiter, expected, word_now)
+    }
+
+    /// Wake up to `count` parked threads of a futex, oldest first.
+    pub(crate) fn futex_wake(
+        &mut self,
+        futex: KoId,
+        count: u32,
+        woken: &mut [Waiter],
+    ) -> Result<usize, SolError> {
+        let cell = self.ipc_cell(futex, ObjType::FUTEX)?;
+        let core = self.futexes[cell]
+            .as_mut()
+            .ok_or(INTERNAL_CORRUPT_STATE.with_detail(cell as u32))?;
+        Ok(core.futex.wake(count, woken))
+    }
+
+    /// Send on a channel: copies the payload and moves the caller's
+    /// handles into in-flight records carried by the message. All-or-
+    /// nothing: a refused send leaves every handle in the caller's table
+    /// and nothing queued. The carried-handle capacity of one call is
+    /// [`crate::ipc::MAX_MSG_HANDLES`] — the SysArgs operand slots bound
+    /// it further in this slice.
+    pub(crate) fn channel_send(
+        &mut self,
+        caller: KoId,
+        channel: KoId,
+        bytes: &[u8],
+        handles: &[Handle],
+    ) -> Result<(), SolError> {
+        if handles.len() > crate::ipc::MAX_MSG_HANDLES {
+            return Err(ARGUMENT_INVALID_FIELD.with_detail(crate::ipc::MAX_MSG_HANDLES as u32));
+        }
+        // Every carried handle must be transferable BEFORE anything moves:
+        // the rights check rides `transfer_out`, so probe it first — in
+        // the CALLER's table, which is where those handles live.
+        for handle in handles {
+            let (_, rights, _) = self.resolve_handle(caller, *handle)?;
+            if !rights.contains(Rights::TRANSFER) {
+                return Err(AUTHORITY_MISSING_RIGHT.with_detail(Rights::TRANSFER.bits() as u32));
+            }
+        }
+        #[cfg(test)]
+        std::eprintln!(
+            "PROBE send entry channel={channel:?} snap={:?}",
+            self.objects.snapshot(channel)
+        );
+        let cell = self.ipc_cell(channel, ObjType::CHANNEL)?;
+        // Free in-flight records and pair depth, checked before any handle
+        // leaves its table.
+        let free_records = self.in_flight.iter().filter(|held| held.is_none()).count();
+        if free_records < handles.len() {
+            return Err(RESOURCE_QUOTA_EXHAUSTED.with_detail(IN_FLIGHT as u32));
+        }
+        {
+            let core = self.channels[cell]
+                .as_mut()
+                .ok_or(INTERNAL_CORRUPT_STATE.with_detail(cell as u32))?;
+            if !core.pair.is_open(crate::ipc::Side::A) {
+                return Err(PEER_CLOSED);
+            }
+        }
+        // Move the handles into records.
+        let mut record_slots: [u16; crate::ipc::MAX_MSG_HANDLES] = [0; crate::ipc::MAX_MSG_HANDLES];
+        for (index, handle) in handles.iter().enumerate() {
+            match self.transfer_out(caller, *handle) {
+                Ok(record_slot) => record_slots[index] = record_slot as u16,
+                Err(err) => {
+                    #[cfg(test)]
+                    std::eprintln!(
+                        "PROBE send transfer_out err={err:?} handle_slot={}",
+                        handle.index()
+                    );
+                    // Roll the already-taken records back into the
+                    // caller's table: the refused send changed nothing.
+                    for slot in record_slots.iter().take(index) {
+                        let _ = self.transfer_in(caller, *slot as usize);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        // Queue the message; on a full pair the records return home.
+        let result = {
+            let core = self.channels[cell]
+                .as_mut()
+                .ok_or(INTERNAL_CORRUPT_STATE.with_detail(cell as u32))?;
+            core.pair
+                .write(crate::ipc::Side::A, bytes, &record_slots[..handles.len()])
+        };
+        if result.is_err() {
+            #[cfg(test)]
+            std::eprintln!("PROBE send pair.write err={result:?}");
+            for slot in record_slots.iter().take(handles.len()) {
+                let _ = self.transfer_in(caller, *slot as usize);
+            }
+            self.drain()?;
+            return result;
+        }
+        #[cfg(test)]
+        std::eprintln!("PROBE send pre-drain");
+        let drained = self.drain();
+        #[cfg(test)]
+        std::eprintln!("PROBE send drain={drained:?}");
+        drained?;
+        Ok(())
+    }
+
+    /// Receive from a channel: the oldest message's payload is copied out
+    /// and every carried record lands in the caller's table as a new
+    /// handle. Try-shaped in this slice — an empty queue delivers nothing
+    /// (`Ok((0, 0))`); the blocking form arrives with the scheduling
+    /// integration. All-or-nothing: the message's shape is peeked and the
+    /// caller's payload/handle room checked before anything leaves the
+    /// queue.
+    pub(crate) fn channel_recv(
+        &mut self,
+        caller: KoId,
+        channel: KoId,
+        payload_out: &mut [u8],
+        handle_out: &mut [Option<Handle>],
+    ) -> Result<(usize, usize), SolError> {
+        let cell = self.ipc_cell(channel, ObjType::CHANNEL)?;
+        let (byte_len, handle_len) = {
+            let core = self.channels[cell]
+                .as_mut()
+                .ok_or(INTERNAL_CORRUPT_STATE.with_detail(cell as u32))?;
+            match core.pair.front(crate::ipc::Side::B) {
+                Some(message) => (message.byte_len(), message.handle_len()),
+                None => return Ok((0, 0)),
+            }
+        };
+        // The receiver's room: payload buffer, handle out-slots, table
+        // quota. Checked before the message moves.
+        if payload_out.len() < byte_len {
+            return Err(ARGUMENT_INVALID_FIELD.with_detail(byte_len as u32));
+        }
+        if handle_out.len() < handle_len {
+            return Err(ARGUMENT_INVALID_FIELD.with_detail(handle_len as u32));
+        }
+        {
+            let record = self.process_record(caller)?;
+            let bound = record.limits().effective_handles();
+            if record.table().live_handles() + handle_len as u32 > bound {
+                return Err(RESOURCE_QUOTA_EXHAUSTED.with_detail(bound));
+            }
+        }
+
+        // Deliver: pop the message, transfer each record in, copy the
+        // payload.
+        let message = {
+            let core = self.channels[cell]
+                .as_mut()
+                .ok_or(INTERNAL_CORRUPT_STATE.with_detail(cell as u32))?;
+            core.pair
+                .read(crate::ipc::Side::B)?
+                .ok_or(INTERNAL_CORRUPT_STATE.with_detail(cell as u32))?
+        };
+        let mut delivered = 0usize;
+        for record_slot in message.carried() {
+            let handle = self.transfer_in(caller, usize::from(record_slot))?;
+            handle_out[delivered] = Some(handle);
+            delivered += 1;
+        }
+        payload_out[..byte_len].copy_from_slice(message.bytes());
+        self.drain()?;
+        Ok((byte_len, delivered))
+    }
+
+    // ---- transfer ----    // ---- transfer ----
 
     /// Take a handle out of its table and hold it in flight — the kernel
     /// side of putting a handle into a channel message. Requires
@@ -682,6 +1207,15 @@ impl Kernel {
         let mut record = self.process_mut(owner)?.table_mut().take(handle)?;
         if record.lineage.is_linked() && record.lineage.owner.is_none() {
             record.lineage.owner = Some(owner);
+        }
+        if let Some(obj) = record.obj {
+            #[cfg(test)]
+            std::eprintln!(
+                "PROBE xfer_out handle_slot={} obj={obj:?} lineage_owner={:?}",
+                record.slot,
+                record.lineage.owner
+            );
+            self.table_handle_removed(obj)?;
         }
         self.in_flight[slot] = Some(InFlight {
             obj,
@@ -727,6 +1261,24 @@ impl Kernel {
         self.release(record.obj)?;
         self.drain()?;
         Ok(minted)
+    }
+
+    /// [`Self::discard_in_flight`], tolerant of the carried object already
+    /// being destroyed: a destruction cascade (a self-pinning channel
+    /// cycle unwinding) can release the same object through several
+    /// records; the first release kills it, the rest find it dead.
+    fn discard_in_flight_cascade(&mut self, slot: usize) -> Result<(), SolError> {
+        let record = *self
+            .in_flight
+            .get(slot)
+            .and_then(|held| held.as_ref())
+            .ok_or(ARGUMENT_INVALID_FIELD.with_detail(slot as u32))?;
+        self.relink_lineage_children(record.vacated, record.lineage)?;
+        let obj = record.obj;
+        self.in_flight[slot] = None;
+        self.release_tolerant(obj)?;
+        self.drain()?;
+        Ok(())
     }
 
     /// Release an in-flight record — the message died unread, and the
@@ -816,10 +1368,13 @@ impl Kernel {
                     let Some(record) = slot.take() else {
                         continue;
                     };
-                    dead[dead_count] = (Some(table_owner), record.slot, record.slot_generation);
-                    dead_count += 1;
+                    if dead_count < REVOKE_DEAD {
+                        dead[dead_count] = (Some(table_owner), record.slot, record.slot_generation);
+                        dead_count += 1;
+                    }
                     if let Some(obj) = record.obj {
                         self.release(obj)?;
+                        self.table_handle_removed(obj)?;
                     }
                     died_this_wave += 1;
                 }
@@ -871,10 +1426,102 @@ impl Kernel {
 
     // ---- destruction ----
 
+    /// Destroy every channel no table handle and no queued record can
+    /// still reach — the reachability sweep that keeps a channel from
+    /// pinning itself (or a peer) through its own queued records (the
+    /// F A20 shape at pool scale: 16 self-sends would wedge `channel_create`
+    /// and every handle-carrying send kernel-wide).
+    ///
+    /// Reachability: a channel is reachable when a table handle names it
+    /// (the counter), or when a record QUEUED IN a reachable channel names
+    /// it — the carrier lends its reachability to everything it carries.
+    /// A bare record (taken from a table, queued nowhere) grants nothing:
+    /// within a single kernel operation no drain can observe it, and at
+    /// drain time an unqueued record is exactly one whose message never
+    /// left. Unreachable channels are queued for destruction; the destroy
+    /// arm discards their records and the cascade releases the peers.
+    fn sweep_unreachable_channels(&mut self) -> Result<(), SolError> {
+        // Seed: channels table handles name.
+        let mut reachable = [false; CHANNELS];
+        let mut worklist: [Option<KoId>; CHANNELS] = [const { None }; CHANNELS];
+        let mut work_count = 0usize;
+        for (cell, core) in self.channels.iter_mut().enumerate() {
+            let Some(core) = core else {
+                continue;
+            };
+            if !core.armed {
+                continue;
+            }
+            if self.objects.handles_of(core.id) > 0 {
+                reachable[cell] = true;
+                worklist[work_count] = Some(core.id);
+                work_count += 1;
+            }
+        }
+
+        // Walk: a reachable channel's queued records lend reachability to
+        // the objects they carry — including other channels.
+        let mut head = 0usize;
+        while head < work_count {
+            let current = worklist[head].expect("in range by construction");
+            head += 1;
+            let cell = self.ipc_cell(current, ObjType::CHANNEL)?;
+            let carried: [Option<u16>; CHANNEL_DEPTH * 2] = {
+                let core = self
+                    .channels
+                    .get_mut(cell)
+                    .and_then(Option::as_mut)
+                    .ok_or(INTERNAL_CORRUPT_STATE.with_detail(cell as u32))?;
+                let mut slots = [const { None }; CHANNEL_DEPTH * 2];
+                let mut n = 0usize;
+                for side in [Side::A, Side::B] {
+                    for record_slot in core.pair.carried_unread(side) {
+                        slots[n] = Some(record_slot);
+                        n += 1;
+                    }
+                }
+                slots
+            };
+            for slot in carried.iter().flatten() {
+                let Some(record) = self
+                    .in_flight
+                    .get(usize::from(*slot))
+                    .and_then(|held| held.as_ref())
+                else {
+                    continue;
+                };
+                let obj = record.obj;
+                if self.objects.kind_of(obj) != Some(ObjType::CHANNEL) {
+                    continue;
+                }
+                let obj_cell = self.ipc_cell(obj, ObjType::CHANNEL)?;
+                if !reachable[obj_cell] {
+                    reachable[obj_cell] = true;
+                    if work_count < CHANNELS {
+                        worklist[work_count] = Some(obj);
+                        work_count += 1;
+                    }
+                }
+            }
+        }
+
+        // Everything live, unseeded, and unvisited is unreachable.
+        for (cell, core) in self.channels.iter_mut().enumerate() {
+            let Some(core) = core else {
+                continue;
+            };
+            if core.armed && !reachable[cell] {
+                self.objects.mark_pending(core.id)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Destroy everything queued for destruction, lowest index first,
     /// until quiet. A destructor that releases references queues more
     /// objects for this same loop — kill cascades cost no call stack.
     fn drain(&mut self) -> Result<(), SolError> {
+        self.sweep_unreachable_channels()?;
         while let Some(pending) = self.objects.take_pending() {
             match pending.kind {
                 ObjType::JOB => {
@@ -938,12 +1585,67 @@ impl Kernel {
                 ObjType::VMAR => {
                     self.vmars[pending.cell as usize] = None;
                 }
-                // IPC kinds join with the integration slice; nothing
-                // queues them yet. A new kind MUST add its arm: reaching
-                // this wildcard means an object is about to be marked dead
-                // while its pool record leaks forever — fail loudly, never
-                // silently.
-                _ => return Err(INTERNAL_CORRUPT_STATE.with_detail(pending.index as u32)),
+                ObjType::EVENT => {
+                    let Some(mut core) = self.events[pending.cell as usize].take() else {
+                        continue;
+                    };
+                    // The source is dying: every still-armed binding gets
+                    // its Cancelled packet (cancellation is a status, never
+                    // an error — ADR-026), delivered while the ports can
+                    // still receive.
+                    for observer in core.observers.take_all().iter() {
+                        self.queue_observer_packet(
+                            observer.port,
+                            Packet::cancelled(observer.key, 0),
+                        );
+                    }
+                }
+                ObjType::PORT => {
+                    let Some(core) = self.ports[pending.cell as usize].take() else {
+                        continue;
+                    };
+                    // The queue dies with the port; its packets are user
+                    // data (no carried handles in this slice). The parkers
+                    // are cancelled by the object's death — their next
+                    // wait resolves nothing, which is the honest answer.
+                    let _ = core.waiting;
+                    // Every source holding bindings to this port detaches
+                    // them: a dying port owes no packets.
+                    let dead = pending.id.packed();
+                    for core in self.events.iter_mut().flatten() {
+                        let _ = core.observers.remove_port(dead);
+                    }
+                }
+                ObjType::FUTEX => {
+                    let core = self.futexes[pending.cell as usize].take();
+                    // The waiters are cancelled by the object's death; a
+                    // parked thread's next futex op resolves nothing. The
+                    // scheduler glue reports the cancellation when it
+                    // lands.
+                    let _ = core;
+                }
+                ObjType::CHANNEL => {
+                    let Some(mut core) = self.channels[pending.cell as usize].take() else {
+                        continue;
+                    };
+                    // Every unread message's carried handles are released
+                    // through the same path a close would take (the
+                    // records re-link their source-table children onto the
+                    // lineage, then release the reference).
+                    for side in [crate::ipc::Side::A, crate::ipc::Side::B] {
+                        while let Some(message) = core.pair.pop_unread(side) {
+                            for record_slot in message.carried() {
+                                self.discard_in_flight_cascade(usize::from(record_slot))?;
+                            }
+                        }
+                    }
+                }
+                // A new kind MUST add its arm: reaching this wildcard
+                // means an object is about to be marked dead while its
+                // pool record leaks forever — fail loudly, never silently.
+                _ => {
+                    return Err(INTERNAL_CORRUPT_STATE.with_detail(pending.index as u32));
+                }
             }
             self.objects.finish_destroy(pending.index);
             // Refund the payer — its record may itself be a tombstone (or
@@ -978,6 +1680,7 @@ impl Kernel {
 mod tests {
     use super::*;
     use crate::process::PROCESS_HANDLES;
+    use std::boxed::Box;
     use std::vec::Vec;
 
     /// Limits that leave a test tree room: eight handles (the bootstrap
@@ -987,9 +1690,12 @@ mod tests {
         max_objects: 40,
     };
 
-    /// A booted kernel and its initial caller.
-    fn booted() -> (Kernel, Caller) {
-        Kernel::boot(LIMITS).expect("a bootable kernel")
+    /// A booted kernel and its initial caller. Boxed: `Kernel` is a very
+    /// large type (it will be embedded in a static on the kernel target),
+    /// and test threads do not owe two instances a stack frame.
+    fn booted() -> (Box<Kernel>, Caller) {
+        let (kernel, caller) = Kernel::boot(LIMITS).expect("a bootable kernel");
+        (Box::new(kernel), caller)
     }
 
     /// The kernel OBJECT the initial process's bootstrap job handle names.
@@ -1474,6 +2180,447 @@ mod tests {
         // drain: the kernel ends empty, and the unwinding cost no call
         // stack anywhere.
         assert_eq!(kernel.live_objects(), 0, "nothing survives a root job kill");
+    }
+
+    /// Mint a root handle for `obj` into `owner`'s table with the type's
+    /// full default rights (what every dispatcher create-arm does).
+    fn mint_default(kernel: &mut Kernel, owner: KoId, obj: KoId, ty: ObjType) -> Handle {
+        kernel
+            .mint_handle(owner, obj, ty, ty.vocabulary(), Link::NONE)
+            .expect("the default handle mints")
+    }
+
+    #[test]
+    fn ipc_objects_are_created_charged_and_destroyed_with_refunds() {
+        let (mut kernel, caller) = booted();
+        let before = kernel
+            .charged_objects(caller.process)
+            .expect("the boot payer");
+
+        let event = kernel.create_event(caller.process).expect("event");
+        let port = kernel.create_port(caller.process).expect("port");
+        let futex = kernel.create_futex(caller.process).expect("futex");
+        let channel = kernel.create_channel(caller.process).expect("channel");
+        assert_eq!(
+            kernel.charged_objects(caller.process).expect("payer"),
+            before + 4,
+            "four objects charged"
+        );
+        assert_eq!(kernel.count_kind(ObjType::EVENT), 1);
+        assert_eq!(kernel.count_kind(ObjType::PORT), 1);
+        assert_eq!(kernel.count_kind(ObjType::FUTEX), 1);
+        assert_eq!(kernel.count_kind(ObjType::CHANNEL), 1);
+
+        // Each object becomes reachable through a handle, then dies when
+        // the handle closes: create-then-mint, the invariant the
+        // dispatcher arms run.
+        for (obj, ty) in [
+            (event, ObjType::EVENT),
+            (port, ObjType::PORT),
+            (futex, ObjType::FUTEX),
+            (channel, ObjType::CHANNEL),
+        ] {
+            let handle = mint_default(&mut kernel, caller.process, obj, ty);
+            kernel.drop_handle(caller.process, handle).expect("close");
+        }
+        assert_eq!(
+            kernel.charged_objects(caller.process).expect("payer"),
+            before,
+            "every charge refunded"
+        );
+        assert_eq!(
+            kernel.live_objects(),
+            4,
+            "only the bootstrap objects remain"
+        );
+    }
+
+    #[test]
+    fn event_signals_fire_armed_observers_onto_their_ports() {
+        let (mut kernel, caller) = booted();
+        let event = kernel.create_event(caller.process).expect("event");
+        let port = kernel.create_port(caller.process).expect("port");
+
+        // Persistent: the fixture exercises the clear/re-arm edge twice.
+        kernel
+            .event_bind(event, port, 0xA11CE, 0b0100, true)
+            .expect("the binding arms");
+
+        // No edge, no packet.
+        kernel.event_signal(event, 0b0100).expect("signalled");
+        let port_cell = kernel.ipc_cell(port, ObjType::PORT).expect("port");
+        assert_eq!(
+            kernel.ports[port_cell].as_ref().expect("port").queue.len(),
+            1,
+            "the edge fired"
+        );
+
+        // Re-asserting is not an edge: no second packet.
+        kernel.event_signal(event, 0b0100).expect("signalled");
+        assert_eq!(
+            kernel.ports[port_cell].as_ref().expect("port").queue.len(),
+            1
+        );
+
+        // Clearing re-arms the edge; the next assertion fires once more.
+        kernel.event_clear(event, 0b0100).expect("cleared");
+        kernel.event_signal(event, 0b0100).expect("signalled");
+        assert_eq!(
+            kernel.ports[port_cell].as_ref().expect("port").queue.len(),
+            2
+        );
+
+        // The packets name the key they were bound under.
+        let packet = kernel.ports[port_cell]
+            .as_ref()
+            .expect("port")
+            .queue
+            .iter()
+            .next()
+            .expect("queued");
+        assert_eq!(packet.key, 0xA11CE);
+        assert_eq!(packet.status, crate::ipc::PacketStatus::Signalled);
+        let _ = caller;
+    }
+
+    #[test]
+    fn port_cancel_withdraws_the_binding_and_delivers_a_cancelled_packet() {
+        let (mut kernel, caller) = booted();
+        let event = kernel.create_event(caller.process).expect("event");
+        let port = kernel.create_port(caller.process).expect("port");
+        kernel
+            .event_bind(event, port, 7, 0b0001, false)
+            .expect("armed");
+
+        assert!(
+            kernel.port_cancel(port, 7).expect("cancel"),
+            "the binding was withdrawn"
+        );
+        assert!(
+            !kernel.port_cancel(port, 7).expect("second cancel"),
+            "nothing left to withdraw"
+        );
+
+        // The Cancelled packet is on the port; a later signal fires
+        // nothing (the binding is gone).
+        let port_cell = kernel.ipc_cell(port, ObjType::PORT).expect("port");
+        assert_eq!(
+            kernel.ports[port_cell].as_ref().expect("port").queue.len(),
+            1
+        );
+        kernel.event_signal(event, 0b0001).expect("signalled");
+        assert_eq!(
+            kernel.ports[port_cell].as_ref().expect("port").queue.len(),
+            1,
+            "no packet for a cancelled binding"
+        );
+        let packet = kernel.ports[port_cell]
+            .as_ref()
+            .expect("port")
+            .queue
+            .iter()
+            .next()
+            .expect("queued");
+        assert_eq!(packet.status, crate::ipc::PacketStatus::Cancelled);
+        let _ = caller;
+    }
+
+    #[test]
+    fn port_wait_delivers_or_parks_the_calling_thread() {
+        let (mut kernel, caller) = booted();
+        let port = kernel.create_port(caller.process).expect("port");
+        let waiter = caller.thread.packed();
+
+        // Empty: the thread parks.
+        let delivered = kernel.port_wait(port, waiter).expect("parked");
+        assert!(delivered.is_none(), "nothing to deliver");
+        let port_cell = kernel.ipc_cell(port, ObjType::PORT).expect("port");
+        assert_eq!(
+            kernel.ports[port_cell]
+                .as_ref()
+                .expect("port")
+                .waiting
+                .len(),
+            1,
+            "the thread is parked"
+        );
+
+        // A user packet arrives; the next wait delivers it FIFO.
+        kernel
+            .port_queue_packet(port, Packet::user(0xFEED, 0b1))
+            .expect("queued");
+        let delivered = kernel
+            .port_wait(port, waiter)
+            .expect("delivered")
+            .expect("a packet");
+        assert_eq!(delivered.key, 0xFEED);
+        assert_eq!(delivered.status, crate::ipc::PacketStatus::User);
+        assert_eq!(
+            kernel.ports[port_cell]
+                .as_ref()
+                .expect("port")
+                .waiting
+                .len(),
+            1,
+            "the park record stays until the scheduler glue withdraws it"
+        );
+    }
+
+    #[test]
+    fn futex_park_and_wake_run_fifo_across_the_kernel_object() {
+        let (mut kernel, caller) = booted();
+        let futex = kernel.create_futex(caller.process).expect("futex");
+        let first = caller.thread.packed();
+        let second = first + 1;
+
+        kernel.futex_wait(futex, first, 1, 1).expect("parked");
+        kernel.futex_wait(futex, second, 1, 1).expect("parked");
+
+        // The word moved: a fresh wait on the old expectation refuses.
+        let err = kernel
+            .futex_wait(futex, first, 1, 0)
+            .expect_err("the word no longer says locked");
+        assert_eq!(
+            err,
+            ARGUMENT_INVALID_FIELD.with_detail(crate::ipc::futex::EXPECTED_FIELD)
+        );
+
+        let mut woken = [0 as Waiter; 2];
+        assert_eq!(kernel.futex_wake(futex, 2, &mut woken).expect("wake"), 2);
+        assert_eq!(woken, [first, second], "oldest parked, first woken");
+    }
+
+    #[test]
+    fn channel_round_trip_moves_handles_between_processes() {
+        let (mut kernel, caller) = booted();
+        let job_obj = root_job_obj(&mut kernel, &caller);
+        let (peer, _) = spawn_process(&mut kernel, caller.process, job_obj);
+
+        let channel = kernel.create_channel(caller.process).expect("channel");
+        let channel_handle = mint_default(&mut kernel, caller.process, channel, ObjType::CHANNEL);
+        // The peer receives its endpoint handle through a transfer.
+        let flying = kernel
+            .transfer_out(caller.process, channel_handle)
+            .expect("transferable");
+        let peer_channel = kernel.transfer_in(peer, flying).expect("received");
+
+        // The caller sends the peer a handle to its root Vmar THROUGH the
+        // channel: the handle leaves the caller's table while the message
+        // queues.
+        let vmar_handle = Handle::from_raw(2, 1); // the bootstrap Vmar handle
+        let vmar_obj = kernel
+            .resolve_handle(caller.process, vmar_handle)
+            .expect("live")
+            .2
+            .expect("named");
+        kernel
+            .channel_send(caller.process, channel, b"here", &[vmar_handle])
+            .expect("sent");
+        assert!(
+            kernel.resolve_handle(caller.process, vmar_handle).is_err(),
+            "the sent handle left the caller's table"
+        );
+        assert_eq!(
+            kernel
+                .objects
+                .snapshot(vmar_obj)
+                .expect("the vmar lives")
+                .refs,
+            2,
+            "the in-flight record holds the moved handle reference; the process's structural reference rides along"
+        );
+
+        // The peer receives: the handle lands in the PEER's table.
+        let mut payload = [0u8; 64];
+        let mut handles = [const { None }; crate::ipc::MAX_MSG_HANDLES];
+        let (bytes, delivered) = kernel
+            .channel_recv(peer, channel, &mut payload, &mut handles)
+            .expect("received");
+        assert_eq!(bytes, 4);
+        assert_eq!(delivered, 1);
+        let landed = handles[0].expect("the carried handle landed");
+        let (ty, _, obj) = kernel.resolve_handle(peer, landed).expect("live");
+        assert_eq!(ty, ObjType::VMAR);
+        assert_eq!(obj, Some(vmar_obj), "the same object, now the peer's");
+        assert_eq!(
+            kernel.objects.snapshot(vmar_obj).expect("live").refs,
+            2,
+            "the ref was handed over, not duplicated: record plus the peer's structural reference"
+        );
+
+        // An empty channel delivers nothing (the try shape).
+        let (bytes, delivered) = kernel
+            .channel_recv(peer, channel, &mut payload, &mut handles)
+            .expect("empty");
+        assert_eq!((bytes, delivered), (0, 0));
+        let _ = peer_channel;
+    }
+
+    #[test]
+    fn a_dying_channel_releases_every_unread_carried_handle() {
+        let (mut kernel, caller) = booted();
+        let vmar_handle = Handle::from_raw(2, 1);
+        let vmar_obj = kernel
+            .resolve_handle(caller.process, vmar_handle)
+            .expect("live")
+            .2
+            .expect("named");
+
+        let channel = kernel.create_channel(caller.process).expect("channel");
+        // The create-then-mint invariant: the dispatcher mints the handle
+        // right after the object exists; here the kernel-level test does
+        // the same before anything can drain.
+        let channel_handle = mint_default(&mut kernel, caller.process, channel, ObjType::CHANNEL);
+        kernel
+            .channel_send(caller.process, channel, b"unread", &[vmar_handle])
+            .expect("sent");
+
+        // The channel object dies: its only handle closes, and the unread
+        // message's carried record dies with it.
+        kernel
+            .drop_handle(caller.process, channel_handle)
+            .expect("the channel closes");
+        assert_eq!(
+            kernel.count_kind(ObjType::CHANNEL),
+            0,
+            "the channel is gone"
+        );
+
+        // The unread message's carried handle was released: the Vmar's
+        // refcount is back to exactly the creator's bootstrap handle.
+        assert_eq!(kernel.objects.snapshot(vmar_obj).expect("live").refs, 1);
+        // The handle VALUE was sent — it left the caller's table at the
+        // send and stays dead; the OBJECT survives on its process's
+        // structural reference.
+        assert!(kernel.resolve_handle(caller.process, vmar_handle).is_err());
+        assert_eq!(
+            kernel.count_kind(ObjType::VMAR),
+            1,
+            "the object survives the message's death"
+        );
+    }
+
+    #[test]
+    fn a_channel_sent_through_itself_is_reclaimed_not_pinned() {
+        // The security review's HIGH: a channel's last handle sent through
+        // the channel itself leaves refs > 0 with no table handle — the
+        // reachability sweep must reclaim it (16 self-sends would wedge
+        // `channel_create` kernel-wide), and the IN_FLIGHT slot the record
+        // held must come back.
+        let (mut kernel, caller) = booted();
+        let channel = kernel.create_channel(caller.process).expect("channel");
+        let channel_handle = mint_default(&mut kernel, caller.process, channel, ObjType::CHANNEL);
+
+        // The self-send: the channel's own handle travels through the
+        // channel.
+        kernel
+            .channel_send(caller.process, channel, b"self", &[channel_handle])
+            .expect("the self-send is accepted");
+
+        // At the send's drain the sweep finds the channel unreachable: no
+        // table handle names it, and its only record sits in its own
+        // queues.
+        assert_eq!(
+            kernel.count_kind(ObjType::CHANNEL),
+            0,
+            "the self-pinned channel is reclaimed"
+        );
+        let free_records = kernel
+            .in_flight
+            .iter()
+            .filter(|held| held.is_none())
+            .count();
+        assert_eq!(free_records, IN_FLIGHT, "every record slot came back");
+
+        // The pool is usable again — the wedge would refuse here.
+        let again = kernel
+            .create_channel(caller.process)
+            .expect("the pool freed");
+        let _ = again;
+    }
+
+    #[test]
+    fn mutually_pinned_channels_are_reclaimed_together() {
+        // C1's handle queued in C2, C2's handle queued in C1: neither is
+        // table-reachable, and neither alone explains the other. The sweep
+        // walks the cycle and reclaims both.
+        let (mut kernel, caller) = booted();
+        let one = kernel.create_channel(caller.process).expect("one");
+        let two = kernel.create_channel(caller.process).expect("two");
+        let one_handle = mint_default(&mut kernel, caller.process, one, ObjType::CHANNEL);
+        let two_handle = mint_default(&mut kernel, caller.process, two, ObjType::CHANNEL);
+
+        kernel
+            .channel_send(caller.process, two, b"c1 into c2", &[one_handle])
+            .expect("C1's handle queues in C2");
+        kernel
+            .channel_send(caller.process, one, b"c2 into c1", &[two_handle])
+            .expect("C2's handle queues in C1");
+
+        // Both unreachable: reclaimed together, records released.
+        assert_eq!(
+            kernel.count_kind(ObjType::CHANNEL),
+            0,
+            "the cycle is reclaimed"
+        );
+        let free_records = kernel
+            .in_flight
+            .iter()
+            .filter(|held| held.is_none())
+            .count();
+        assert_eq!(free_records, IN_FLIGHT);
+    }
+
+    #[test]
+    fn a_channel_mid_transfer_survives_the_sweep() {
+        // The transient window: the endpoint's only handle is taken and
+        // sits in a bare in-flight record (queued nowhere yet). The sweep
+        // must NOT destroy the channel — the transfer lands in the same
+        // operation, and the landing re-raises the handle count.
+        let (mut kernel, caller) = booted();
+        let job_obj = root_job_obj(&mut kernel, &caller);
+        let (peer, _) = spawn_process(&mut kernel, caller.process, job_obj);
+        let channel = kernel.create_channel(caller.process).expect("channel");
+        let channel_handle = mint_default(&mut kernel, caller.process, channel, ObjType::CHANNEL);
+
+        let flying = kernel
+            .transfer_out(caller.process, channel_handle)
+            .expect("the endpoint transfers");
+        // The bare record: handles == 0, queued nowhere. Land it.
+        let landed = kernel.transfer_in(peer, flying).expect("received");
+        assert!(
+            kernel.resolve_handle(peer, landed).is_ok(),
+            "the channel survived its own transfer"
+        );
+        assert_eq!(kernel.count_kind(ObjType::CHANNEL), 1);
+    }
+
+    #[test]
+    fn a_dying_event_sends_cancelled_packets_to_its_ports() {
+        let (mut kernel, caller) = booted();
+        let event = kernel.create_event(caller.process).expect("event");
+        let port = kernel.create_port(caller.process).expect("port");
+        kernel
+            .event_bind(event, port, 3, 0b0010, true)
+            .expect("armed persistent");
+
+        let event_handle = mint_default(&mut kernel, caller.process, event, ObjType::EVENT);
+        kernel
+            .drop_handle(caller.process, event_handle)
+            .expect("the event closes");
+        assert_eq!(kernel.count_kind(ObjType::EVENT), 0);
+
+        let port_cell = kernel.ipc_cell(port, ObjType::PORT).expect("port");
+        let packet = kernel.ports[port_cell]
+            .as_ref()
+            .expect("port")
+            .queue
+            .iter()
+            .next()
+            .expect("the cancellation packet");
+        assert_eq!(packet.key, 3);
+        assert_eq!(packet.status, crate::ipc::PacketStatus::Cancelled);
+        let _ = caller;
     }
 
     /// What the dispatcher's `handle_duplicate` arm will do: derive a

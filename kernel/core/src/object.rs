@@ -53,6 +53,12 @@ struct ObjSlot {
     /// Handle slots naming the object anywhere, plus structural kernel
     /// references. Zero means nothing can reach the object any more.
     refs: u32,
+    /// The table handles naming the object (in any process's table) —
+    /// user-space reachability, distinct from `refs`: a channel whose
+    /// message queues hold its own records can have `refs > 0` while no
+    /// table handle names it anywhere, which makes it unreachable
+    /// forever unless reachability, not raw refs, drives destruction.
+    handles: u32,
     /// The object's type — the pool the `cell` indexes.
     kind: ObjType,
     /// The object's cell in its kind's pool.
@@ -67,6 +73,7 @@ impl ObjSlot {
         live: false,
         pending: false,
         refs: 0,
+        handles: 0,
         kind: ObjType::PROCESS,
         cell: 0,
         payer: KoId::from_packed(0),
@@ -145,6 +152,7 @@ impl<const N: usize> ObjectTable<N> {
                     live: true,
                     pending: false,
                     refs: 0,
+                    handles: 0,
                     kind,
                     cell,
                     payer,
@@ -197,7 +205,54 @@ impl<const N: usize> ObjectTable<N> {
         }
     }
 
-    /// Re-point a slot's payer (bootstrap only: the initial process pays
+    /// Count one more table handle naming `id` — called by the kernel's
+    /// mint choke point, which is the only path that creates table
+    /// handles.
+    pub(crate) fn note_table_mint(&mut self, id: KoId) -> Result<(), SolError> {
+        if self.snapshot(id).is_none() {
+            return Err(INTERNAL_CORRUPT_STATE.with_detail(id.index()));
+        }
+        self.slots[id.index() as usize].handles += 1;
+        #[cfg(test)]
+        if self.slots[id.index() as usize].kind == ObjType::CHANNEL {
+            std::eprintln!(
+                "PROBE mint channel handles={}",
+                self.slots[id.index() as usize].handles
+            );
+        }
+        Ok(())
+    }
+
+    /// Count one table handle fewer. Returns the remaining count — the
+    /// kernel decides what zero reachability means per kind.
+    pub(crate) fn note_table_drop(&mut self, id: KoId) -> Result<u32, SolError> {
+        if self.snapshot(id).is_none() {
+            return Err(INTERNAL_CORRUPT_STATE.with_detail(id.index()));
+        }
+        let slot = &mut self.slots[id.index() as usize];
+        slot.handles = slot.handles.saturating_sub(1);
+        #[cfg(test)]
+        if slot.kind == ObjType::CHANNEL {
+            std::eprintln!("PROBE drop channel handles={}", slot.handles);
+        }
+        Ok(slot.handles)
+    }
+
+    /// Queue an object for destruction regardless of its reference count —
+    /// the reachability rule: a channel no table handle names anywhere can
+    /// never be reached again (its own in-flight records pin its refs), so
+    /// the kernel destroys it and its records' releases ride the drain.
+    pub(crate) fn mark_pending(&mut self, id: KoId) -> Result<(), SolError> {
+        if self.snapshot(id).is_none() {
+            return Err(INTERNAL_CORRUPT_STATE.with_detail(id.index()));
+        }
+        self.slots[id.index() as usize].pending = true;
+        #[cfg(test)]
+        std::eprintln!("PROBE mark_pending id={id:?}");
+        Ok(())
+    }
+
+    /// Live object count — diagnostics and tests. the initial process pays
     /// for itself, and its id did not exist when its slot was allocated).
     pub(crate) fn set_payer(&mut self, id: KoId, payer: KoId) -> Result<(), SolError> {
         if self.snapshot(id).is_none() {
@@ -242,6 +297,10 @@ impl<const N: usize> ObjectTable<N> {
         self.slots[index].refs -= 1;
         if self.slots[index].refs == 0 {
             self.slots[index].pending = true;
+            #[cfg(test)]
+            if self.slots[index].kind == ObjType::CHANNEL {
+                std::eprintln!("PROBE refs-zero channel slot={index}");
+            }
             Ok(Released::Final)
         } else {
             Ok(Released::Alive)
@@ -277,6 +336,17 @@ impl<const N: usize> ObjectTable<N> {
             self.slots[index].live = false;
             self.slots[index].refs = 0;
         }
+    }
+
+    /// The table-handle count of a live object (0 when absent).
+    #[must_use]
+    pub(crate) const fn handles_of(&self, id: KoId) -> u32 {
+        let index = id.index() as usize;
+        if index >= N || !self.slots[index].live || self.slots[index].generation != id.generation()
+        {
+            return 0;
+        }
+        self.slots[index].handles
     }
 
     /// Live objects of one kind.
