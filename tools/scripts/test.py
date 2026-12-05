@@ -1562,10 +1562,14 @@ def run_selftest() -> int:
             ui=PlainUI(reader),
             out=printed.append,
         )
-    assert code == 0 and asked[0].startswith("Select [1-") and asked[-1].startswith("Test plan")
-    assert len(asked) == 1 + len(make_fields(TestOptions())) + 1, len(asked)  # menu, each field, the plan confirm
     plain_text = "\n".join(printed)
-    assert "Tests — sol-abi" in plain_text and "tests passed" in plain_text
+    assert code == 0 and asked[0].startswith("Select [1-") and asked[-1].startswith("Test plan"), (
+        code,
+        asked,
+        plain_text[-800:],
+    )
+    assert len(asked) == 1 + len(make_fields(TestOptions())) + 1, len(asked)  # menu, each field, the plan confirm
+    assert "Tests — sol-abi" in plain_text and "tests passed" in plain_text, plain_text[-800:]
     printed = []
     code = run_plain(
         TestOptions(crates=("sol-abi",), runner="cargo-test"),
