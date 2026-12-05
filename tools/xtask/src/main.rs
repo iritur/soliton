@@ -1,18 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! `cargo xtask` — thin compiled Rust workspace tooling (ADR-020, ADR-025).
 //!
-//! Owns (strictly bounded ≤ ~3,000 LOC, one module per command): kernel
-//! profiles (TOML profile → Cargo features, refusing inconsistent sets with
-//! named conflicts), the toolchain contract (`tools/toolchain-pins.toml`,
-//! ADR-006), `doctor` host-readiness audit (ADR-024), ELF `size` gating
-//! (`minimal` ≤ 2 MiB), `.cargo/config.toml` linker enablement, and the
-//! self-test suite for all of the above.
+//! Owns (strictly bounded ≤ ~3,000 LOC, one module per command): kernel profiles
+//! (TOML profile → Cargo features, refusing inconsistent sets), the toolchain
+//! contract (`tools/toolchain-pins.toml`, ADR-006), `doctor` host audit (ADR-024),
+//! ELF `size` gating (`minimal` ≤ 2 MiB), `.cargo/config.toml` build-accel
+//! enablement (sccache + fast linker), and the self-test suite for all of the above.
 //!
 //! Must not: absorb QEMU/QMP, GDB, disk-image, hook, HIL, or benchmark-stats
-//! scripting (all dev-process scripting lives in Python under `tools/scripts/`,
-//! ADR-025), contain a rule that is not also a check, or grow into a monolith.
-//! Status: first real commands — M0 (`docs/plan/21-roadmap.md` 0.1,
-//! `docs/plan/22-dev-workflow.md`).
+//! scripting (dev-process scripting lives in Python, ADR-025), contain a rule
+//! that is not also a check, or grow into a monolith. Status: M0 commands
+//! (`docs/plan/21-roadmap.md` 0.1, `docs/plan/22-dev-workflow.md`).
 
 mod build;
 mod doctor;
@@ -55,7 +53,7 @@ fn fs_read_dir(dir: &Path) -> Result<Vec<std::path::PathBuf>, String> {
             e.map_err(|e| format!("readdir {}: {e}", e))
                 .map(|e| e.path())
         })
-        .collect::<Result<Vec<_>, String>>()?;
+        .collect::<Result<_, _>>()?;
     out.sort();
     Ok(out)
 }
@@ -75,7 +73,7 @@ COMMANDS:
     build --profile <NAME>  compile soliton-kernel ELF64 for x86_64-unknown-none ([--qemu-exit] [--release] [--out PATH])
     gen-errors [--check]    generate kernel/abi/src/error_gen.rs from kernel/abi/errors.toml (ADR-026)
     size [ELF]              ELF64 PT_LOAD footprint vs the `minimal` ≤ 2 MiB budget (R-EFF-5)
-    setup-cargo [--dry-run] enable the fast host linker in .cargo/config.toml (mold/wild)
+    setup-cargo [--dry-run] enable sccache + the fast host linker in .cargo/config.toml (mold/wild)
     doctor [--json|-v]      audit this host against the ADR-024 development environment
     selftest                run every internal check, including fixtures that must fail
 "
@@ -115,9 +113,12 @@ fn cmd_selftest(root: &Path) -> Result<(), String> {
     if repo_cfg.contains("linker =") {
         return Err("setup-cargo emitted a linker into the committed repo config".into());
     }
-    let snippet = setup::render_user_snippet(Some("mold"));
-    if !snippet.contains("fuse-ld=mold") || !snippet.contains("[target.x86_64-unknown-linux-gnu]") {
-        return Err("setup-cargo user snippet lost its linker block".into());
+    let snippet = setup::render_user_snippet(Some("mold"), true);
+    if !snippet.contains("fuse-ld=mold")
+        || !snippet.contains("[target.x86_64-unknown-linux-gnu]")
+        || !snippet.contains("rustc-wrapper = \"sccache\"")
+    {
+        return Err("setup-cargo user snippet lost its linker or sccache block".into());
     }
     println!("selftest: xtask size budget");
     let pins = toolchain::load(root)?;
@@ -184,8 +185,7 @@ fn run(root: &Path, args: &[String]) -> Result<(), String> {
                 None => Err("usage: cargo xtask size <path-to-elf> (kernel binary)".into()),
             }
         }
-        "setup-cargo" if args.iter().any(|a| a == "--dry-run") => setup::run_dry(root),
-        "setup-cargo" => setup::run(root),
+        "setup-cargo" => setup::run(root, args.iter().any(|a| a == "--dry-run")),
         "doctor" => {
             let verbose = args.iter().any(|a| a == "--verbose" || a == "-v");
             let as_json = args.iter().any(|a| a == "--json");

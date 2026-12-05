@@ -109,7 +109,7 @@ fn build_checks(stable_pin: &str, nightly_pin: &str) -> Vec<Check> {
         Check {
             name: "sccache",
             probe: Probe::Exe("sccache"),
-            why: "multi-worktree & CI compiler cache",
+            why: "rustc compile cache (machine-local wrapper via setup-cargo)",
             required_from: "M0",
             blocking_m0: false,
         },
