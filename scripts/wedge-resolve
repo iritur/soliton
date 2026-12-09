@@ -6,11 +6,15 @@ gone quiet is where each one is: a RIP inside the serial write path means the
 machine is alive with its log wedged, a RIP anywhere else means it is not, and
 a vCPU reported halted means it is waiting rather than spinning.
 """
+import os
 import re
 import subprocess
 import sys
 
-KERNEL = "/home/edgar/dev/edos-v2/kernel/target/x86_64-unknown-none/debug/edos-kernel"
+KERNEL = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "kernel/target/x86_64-unknown-none/debug/edos-kernel",
+)
 
 
 def resolve(addr):

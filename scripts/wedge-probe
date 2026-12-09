@@ -23,7 +23,8 @@ import subprocess
 import sys
 import time
 
-REPO = "/home/edgar/dev/edos-v2"
+# The checkout this script lives in — never a hard-coded home; the tree moves.
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(REPO, os.environ.get("WEDGE_OUT", "logs/2026-08-26-wedge"))
 SERIAL = os.path.join(REPO, "run_log.txt")
 VM = os.path.join(REPO, "scripts/edos-vm")
