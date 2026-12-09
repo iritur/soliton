@@ -491,6 +491,8 @@ def main() -> int:
     parser.add_argument("--base", default="trunk")
     parser.add_argument("--worktree", default=None)
     parser.add_argument("--classify", action="store_true")
+    parser.add_argument("--ci-yaml", action="store_true",
+                        help="Run only the workflow-YAML plain-scalar guard (CI harness job).")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--selftest", action="store_true")
     args = parser.parse_args()
@@ -505,6 +507,14 @@ def main() -> int:
     # Breadcrumbs: if this interpreter ever wedges outside a bounded child, the
     # stack lands in the CI job log every 10 min instead of a silent hang.
     faulthandler.dump_traceback_later(600, repeat=True)
+
+    if args.ci_yaml:
+        problems = check_ci_yaml_plain_scalars(wt)
+        for pr in problems:
+            print(f"ERROR: {pr}", file=sys.stderr)
+        if not problems:
+            print("ci_yaml: no plain-scalar ': ' in .github/workflows")
+        return 1 if problems else 0
 
     if args.classify:
         payload = {"worktree": str(wt), "base": args.base, "changed": changed, **classification}
