@@ -22,7 +22,8 @@ Sequenced waves; each wave's units merge only on a green T3.
       size reporting, selftest; wired into `verify.py` T1.
 - [ ] `.zcode/` — hooks, agents, skills, gated-change/bench workflows.
 - [ ] `AGENTS.md` + `docs/plan/` (this wave) — done alongside.
-- [ ] CI rewrite: PR gate = verify.py T2; merged-gate on trunk; toolchain.yml kept.
+- [x] CI: upstream's six jobs kept (better-scoped, cached); a `harness` job added
+      (Python selftests + classifier smoke + ci_yaml guard + zero-new-shell audit).
 - [ ] Fix upstream's hardcoded `/home/edgar/dev/edos-v2` paths (wedge-probe/resolve/ab).
 
 ## Wave 2 — Soliton rename (ADR-004)
