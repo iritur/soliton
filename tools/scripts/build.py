@@ -118,7 +118,7 @@ def check_artifacts() -> list[str]:
     recorded: dict[str, str] = {}
     for line in PROVENANCE.read_text(encoding="utf-8").splitlines():
         line = line.strip()
-        if line.startswith("#") or "=" not in line or line.startswith(("[", "built_at", "duration", "git_", "command")):
+        if line.startswith(("#", "[", "built_at", "duration", "git_", "command")) or "=" not in line:
             continue
         key, _, val = line.partition("=")
         key = key.strip()
@@ -168,7 +168,7 @@ def run_selftest() -> int:
     parsed = {}
     for line in body.splitlines():
         line = line.strip()
-        if line.startswith("#") or "=" not in line or line.startswith("["):
+        if line.startswith(("#", "[")) or "=" not in line:
             continue
         key, _, val = line.partition("=")
         m = re.search(r'sha256 = [\'"]([0-9a-f]{64})[\'"]', val)

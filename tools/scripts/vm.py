@@ -227,7 +227,7 @@ def build_qemu_args(
             "-vga",
             "none",
             "-device",
-            f"virtio-vga,xres=1920,yres=1080,blob=on",
+            "virtio-vga,xres=1920,yres=1080,blob=on",
             "-display",
             f"{display_s},zoom-to-fit=off" if display_s == "gtk" else display_s,
         ]

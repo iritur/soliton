@@ -30,7 +30,6 @@ from __future__ import annotations
 import argparse
 import faulthandler
 import json
-import os
 import re
 import shutil
 import subprocess
@@ -158,7 +157,7 @@ def classify_diff(paths: list[str]) -> DiffClassification:
             ("tools/", ".zcode/", ".github/")
         ):
             classes.add("policy-workspace")
-        elif p.startswith("doc/") or p.startswith("docs/") or p.endswith(".md"):
+        elif p.startswith(("doc/", "docs/")) or p.endswith(".md"):
             classes.add("docs-only")
         else:
             classes.add("policy-workspace")
