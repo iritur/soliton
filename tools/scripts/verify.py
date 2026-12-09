@@ -33,6 +33,7 @@ import json
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from dataclasses import dataclass
@@ -163,9 +164,13 @@ def classify_diff(paths: list[str]) -> DiffClassification:
             classes.add("policy-workspace")
 
         parts = p.split("/")
-        if len(parts) >= 2 and parts[0] in {"kernel", "programs", "libs", "tools"}:
-            if parts[1] not in {"Makefile", "GNUmakefile", "Cargo.toml"} and not parts[1].startswith("."):
-                touched_crates.add(f"{parts[0]}/{parts[1]}")
+        if (
+            len(parts) >= 2
+            and parts[0] in {"kernel", "programs", "libs", "tools"}
+            and parts[1] not in {"Makefile", "GNUmakefile", "Cargo.toml"}
+            and not parts[1].startswith(".")
+        ):
+            touched_crates.add(f"{parts[0]}/{parts[1]}")
 
     if not classes:
         classes.add("clean")
