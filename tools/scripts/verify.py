@@ -140,7 +140,12 @@ def classify_diff(paths: list[str]) -> DiffClassification:
         elif p.startswith("libs/"):
             classes.add("libs")
         elif p.startswith("tools/") and not p.startswith("tools/scripts/"):
-            classes.add("host-tools")
+            if p.endswith(".txt"):
+                # Harness policy manifests (no_skip.txt, lint-shell-legacy.txt):
+                # they gate the harness, not the guest.
+                classes.add("python-tooling")
+            else:
+                classes.add("host-tools")
         elif p.startswith("scripts/"):
             # The guest-driving Python boots real guests — its failures only
             # show under KVM, same as a kernel change.
