@@ -33,7 +33,10 @@ runs:
       shell: bash
       env:
         GH_TOKEN: ${{ github.token }}
-        GH_REPO: ${{ github.repository }}
+        # The prebuilt asset lives on upstream's releases; a fork has no
+        # releases of its own until its own toolchain workflow publishes one
+        # (flip this to github.repository then).
+        GH_REPO: edg-l/edos
         REV: ${{ steps.pin.outputs.rev }}
       run: |
         set -euo pipefail
