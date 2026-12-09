@@ -1,0 +1,66 @@
+# Per-distro package maps for tools/scripts/setup.py (ADR-003: catalog-driven,
+# no shell logic per distro). Each group lists the distro package names for the
+# same host capability; setup.py probes by capability and installs by group.
+#
+# Capability -> why the tree needs it:
+#   boot-build   ISO/disk construction (xorriso, GPT, FAT ESP, mkfs population)
+#   boot-run     QEMU/KVM boots incl. the virtio-gpu display the desktop needs
+#   rust-host    host-side cargo builds (kernel tools, libs, efs tools)
+#   gdb          rust-gdb / addr2line on kernel ELF dumps and wedge RIPs
+#   net-check    the host ssh client ssh-check drives against the guest
+#   perf         perf-kvm guest profiling + sysctl tuning visibility
+#   fonts        shell outline faces (optional; the guest falls back to bitmap)
+
+[qemu-build]
+why = "ISO/disk image construction (xorriso ISO, GPT partitions, FAT ESP, image conversion)"
+arch = ["xorriso", "dosfstools", "gptfdisk", "mtools", "qemu-img"]
+debian = ["xorriso", "dosfstools", "gdisk", "mtools", "qemu-utils"]
+fedora = ["xorriso", "dosfstools", "gdisk", "mtools", "qemu-img"]
+alpine = ["xorriso", "dosfstools", "sgdisk", "mtools", "qemu-img"]
+
+[qemu-run]
+why = "QEMU/KVM boots — the machine profile needs virtio-gpu, xHCI, e1000e, HDA"
+# Arch splits QEMU devices into sub-packages; missing virtio-vga makes every
+# boot die with rc=1 and an empty serial log (2026-12-09 trap).
+arch = ["qemu-system-x86", "qemu-hw-display-virtio-gpu", "qemu-hw-display-virtio-vga"]
+debian = ["qemu-system-x86"]
+fedora = ["qemu-system-x86"]
+alpine = ["qemu-system-x86"]
+
+[rust-host]
+why = "host-side cargo builds: efs-mkfs/efs-fsck, libs, kernel nightly toolchain"
+arch = ["rustup", "base-devel", "zstd"]
+debian = ["build-essential", "rustup", "zstd"]
+fedora = ["gcc", "cargo", "zstd"]
+alpine = ["build-base", "cargo", "zstd"]
+
+[gdb-tools]
+why = "rust-gdb sessions and addr2line on kernel ELF / wedge dumps"
+arch = ["gdb", "binutils"]
+debian = ["gdb", "binutils"]
+fedora = ["gdb", "binutils"]
+alpine = ["gdb", "binutils"]
+
+[net-check]
+why = "the host OpenSSH client ssh-check drives against the guest's sshd"
+arch = ["openssh"]
+debian = ["openssh-client"]
+fedora = ["openssh-clients"]
+alpine = ["openssh-client"]
+
+[perf-tools]
+why = "perf-kvm guest profiling; needs relaxed perf_event_paranoid to be useful"
+arch = ["perf"]
+debian = ["linux-tools-common", "linux-tools-generic"]
+fedora = ["perf"]
+alpine = ["perf"]
+
+[fonts]
+why = "shell outline faces; optional — the guest falls back to its bitmap font"
+optional = true
+arch = ["ttf-lato", "ttf-jetbrains-mono"]
+debian = ["fonts-lato", "fonts-jetbrains-mono"]
+fedora = ["lato-fonts", "jetbrains-mono-fonts"]
+alpine = ["font-lato", "font-jetbrains-mono"]
+# NOTE (arch): ttf-jetbrains-mono may live in the AUR depending on release;
+# a missing face is a warning, never a failure.

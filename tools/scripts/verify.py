@@ -329,6 +329,7 @@ def run_tier(
             ("guard_bash", ".zcode/hooks/guard_bash.py", ["--selftest"], "policy:guard_bash"),
             ("guard_post_bash", ".zcode/hooks/guard_post_bash.py", ["--selftest"], "policy:guard_post_bash"),
             ("memory_index", ".zcode/memories/gen_index.py", ["--check"], "policy:memory_index_fresh"),
+            ("setup", "tools/scripts/setup.py", ["--selftest"], "policy:setup_dev_selftest"),
             ("lock_selftest", "tools/scripts/lock.py", ["--selftest"], None),
             ("vm_selftest", "tools/scripts/vm.py", ["--selftest"], None),
             ("tui_selftest", "tools/scripts/tui/selftest.py", ["--selftest"], None),

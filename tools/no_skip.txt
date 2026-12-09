@@ -12,3 +12,4 @@ policy:guard_edits
 policy:guard_bash
 policy:guard_post_bash
 policy:memory_index_fresh
+policy:setup_dev_selftest
