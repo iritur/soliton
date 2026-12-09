@@ -1,0 +1,17 @@
+# Shell scripts inherited from the edos adoption (ADR-003 burn-down inventory).
+#
+# The zero-shell rule (ADR-025) applies to all NEW dev scripting; the files
+# below predate it and are tolerated until rewritten in Python (`python3 -I`,
+# stdlib-first, tools/scripts/ or scripts/). When a file is rewritten, delete
+# its line here in the same commit — a line whose file is gone fails the lint,
+# so the inventory cannot grow into a permanent amnesty. New shell files are
+# violations, full stop.
+#
+# One repo-relative path per line. Sorted for reviewability.
+
+scripts/create-filesystem-image.sh
+scripts/host-tests
+scripts/image-sizes
+scripts/release
+scripts/wedge-ab
+scripts/window-lock-soak

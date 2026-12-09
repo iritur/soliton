@@ -1,0 +1,16 @@
+Soliton
+Copyright 2026 the Soliton project (iritur)
+
+This product incorporates substantial code from EDOS (https://github.com/edg-l/edos),
+Copyright the EDOS authors, licensed under the Apache License, Version 2.0
+(http://www.apache.org/licenses/LICENSE-2.0; see LICENSE). The userspace toolchain is
+built from a fork of the Rust compiler (https://github.com/edg-l/rust, branch edos_std_v3),
+itself licensed under the Apache License, Version 2.0 WITH LLVM exception.
+
+Adoption lineage (Apache-2.0 §4(b) change record):
+  - 2026-12-09: adopted from edg-l/edos trunk commit 3580f7d4, unmodified.
+  - Changes since adoption are recorded in this repository's git history, which is the
+    authoritative statement of what differs from upstream.
+  - Planned divergence: staged rename to the Soliton identity (sol-* libraries,
+    soliton-* binaries) per docs/plan/18-decisions.md ADR-004. Attribution and the
+    license are never removed by that wave.

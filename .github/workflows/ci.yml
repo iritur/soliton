@@ -58,6 +58,40 @@ jobs:
           RUSTFLAGS: -C relocation-model=static -C force-frame-pointers=yes
         working-directory: kernel
 
+  harness:
+    name: harness selftests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      # The ported Python harness must prove itself on every push: these are
+      # seconds each, and their selftests are the negative-fixture proof the
+      # tools still catch what they claim to catch.
+      - name: Python harness selftests
+        run: |
+          python3 -I tools/scripts/lint_no_shell.py --selftest
+          python3 -I tools/scripts/lock.py --selftest
+          python3 -I tools/scripts/vm.py --selftest
+          python3 -I tools/scripts/tui/selftest.py --selftest
+          python3 -I tools/scripts/verify.py --selftest
+          python3 -I tools/scripts/test.py --selftest
+          python3 -I tools/scripts/build.py --selftest
+
+      - name: Diff classifier smoke
+        run: python3 -I tools/scripts/verify.py --classify --base HEAD~1 --json > /dev/null
+
+      - name: Workflow YAML plain-scalar guard
+        run: python3 -I tools/scripts/verify.py --ci-yaml
+
+# Legacy shell scripts are a declared burn-down inventory; this job fails when a
+# NEW shell file appears or an inventory line goes stale (ADR-003).
+      - name: Zero-new-shell audit
+        run: python3 -I tools/scripts/lint_no_shell.py
+
   host-tests:
     name: host tests
     runs-on: ubuntu-24.04

@@ -33,7 +33,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from vmdrive import serial_mark, type_line, wait_for  # noqa: E402
+from vmdrive import serial_mark, type_line, wait_for
 
 # What `scripts/edos-vm` forwards to guest port 23 by default.
 PORT = 2323

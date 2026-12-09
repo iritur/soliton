@@ -1,0 +1,14 @@
+# Checks that may never be skipped silently (the anti-green-wash manifest).
+#
+# Every entry names a check id that a green `verify.py --tier 2` must have
+# actually executed on this tree; a missing id fails the tier even when every
+# reported check is green. Add an entry in the same commit that lands the
+# check. `xtask:` ids are Rust test names; `policy:` ids are the harness
+# policy selftests. Comments are prose, stripped by the loader.
+
+policy:lint_no_shell
+policy:ci_yaml_plain_scalars
+policy:guard_edits
+policy:guard_bash
+policy:guard_post_bash
+policy:memory_index_fresh
