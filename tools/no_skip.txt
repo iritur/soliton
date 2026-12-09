@@ -8,3 +8,7 @@
 
 policy:lint_no_shell
 policy:ci_yaml_plain_scalars
+policy:guard_edits
+policy:guard_bash
+policy:guard_post_bash
+policy:memory_index_fresh

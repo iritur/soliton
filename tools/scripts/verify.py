@@ -321,6 +321,10 @@ def run_tier(
     if tier >= 1:
         policy_scripts: list[tuple[str, str, list[str], str | None]] = [
             ("lint_no_shell", "tools/scripts/lint_no_shell.py", ["--selftest"], "policy:lint_no_shell"),
+            ("guard_edits", ".zcode/hooks/guard_edits.py", ["--selftest"], "policy:guard_edits"),
+            ("guard_bash", ".zcode/hooks/guard_bash.py", ["--selftest"], "policy:guard_bash"),
+            ("guard_post_bash", ".zcode/hooks/guard_post_bash.py", ["--selftest"], "policy:guard_post_bash"),
+            ("memory_index", ".zcode/memories/gen_index.py", ["--check"], "policy:memory_index_fresh"),
             ("lock_selftest", "tools/scripts/lock.py", ["--selftest"], None),
             ("vm_selftest", "tools/scripts/vm.py", ["--selftest"], None),
             ("tui_selftest", "tools/scripts/tui/selftest.py", ["--selftest"], None),
