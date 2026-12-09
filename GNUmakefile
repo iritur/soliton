@@ -363,16 +363,16 @@ run-hdd-bios: $(IMAGE_NAME).hdd
 		-hda $(IMAGE_NAME).hdd \
 		$(QEMUFLAGS)
 
-override OVMF_URL := https://github.com/osdev0/edk2-ovmf-nightly/releases/latest/download/edk2-ovmf.tar.xz
+override OVMF_URL := https://github.com/osdev0/edk2-ovmf-nightly-bins/releases/latest/download/edk2-ovmf-bins.tar.xz
 
 # Upstream ships every architecture in one tarball; extract just this one.
 ovmf/edk2-ovmf.tar.xz:
 	mkdir -p ovmf
-	curl -Lo $@ $(OVMF_URL)
+	curl -LsSo $@ $(OVMF_URL)
 
 ovmf/ovmf-code-$(KARCH).fd ovmf/ovmf-vars-$(KARCH).fd: ovmf/edk2-ovmf.tar.xz
 	tar -xJf $< -C ovmf --strip-components=1 \
-		edk2-ovmf/ovmf-code-$(KARCH).fd edk2-ovmf/ovmf-vars-$(KARCH).fd
+		edk2-ovmf-bins/ovmf-code-$(KARCH).fd edk2-ovmf-bins/ovmf-vars-$(KARCH).fd
 	touch ovmf/ovmf-code-$(KARCH).fd ovmf/ovmf-vars-$(KARCH).fd
 
 # Limine 12 ships its binary distribution as a release tarball; the
